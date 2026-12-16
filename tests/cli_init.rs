@@ -20,7 +20,7 @@ fn cli_init_scaffolds_sdl3_project_and_compiles_main_out_of_the_box() {
         String::from_utf8_lossy(&init_out.stderr)
     );
 
-    // Verify all embedded SDL3 bridge files, manifest, spec, starter, and .gitignore exist
+    // Verify all embedded SDL3 bridge files (including Windows MinGW SDK), manifest, spec, starter, and .gitignore exist
     for rel in [
         "os_bridge/sdl3_bridge.h",
         "os_bridge/sdl3_bridge.c",
@@ -28,6 +28,9 @@ fn cli_init_scaffolds_sdl3_project_and_compiles_main_out_of_the_box() {
         "os_bridge/io.aware",
         "os_bridge/fs.aware",
         "os_bridge/proc.aware",
+        "os_bridge/win32/include/SDL3/SDL.h",
+        "os_bridge/win32/lib/libSDL3.dll.a",
+        "os_bridge/win32/bin/SDL3.dll",
         "bridge.lock",
         "GEMINI.md",
         "main.aware",
@@ -86,6 +89,53 @@ fn cli_init_scaffolds_sdl3_project_and_compiles_main_out_of_the_box() {
         "unexpected ./main stdout: {}",
         String::from_utf8_lossy(&run_out.stdout)
     );
+
+    // 5. Cross-compile an SDL3 app using the scaffolded os_bridge/win32/ SDK
+    let sdl_app = dir.join("win_sdl.aware");
+    fs::write(
+        &sdl_app,
+        r#"
+            import "os_bridge/sdl3.aware";
+
+            const WIN_W: Int = 640;
+            const WIN_H: Int = 480;
+            const WIN_TITLE: String = "Aware Win32 Test";
+
+            fn main() -> Int r [Input] w [Display] {
+                let opened: Int = display_open(WIN_TITLE, WIN_W, WIN_H);
+                if (opened == 0) {
+                    return 1;
+                }
+                for frame in 0..3 {
+                    if (input_poll() == 1) {
+                        break;
+                    }
+                    if (frame == 1) {
+                        continue;
+                    }
+                    display_clear(10, 20, 30);
+                    display_present();
+                }
+                display_close();
+                return 0;
+            }
+        "#,
+    )
+    .unwrap();
+
+    let win_out = Command::new(bin)
+        .args(["win_sdl.aware", "--target", "windows", "-o", "dist/game.exe"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to cross-compile win_sdl.aware");
+    assert!(
+        win_out.status.success(),
+        "Windows SDL3 cross-compile failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&win_out.stdout),
+        String::from_utf8_lossy(&win_out.stderr)
+    );
+    assert!(dir.join("dist").join("game.exe").is_file());
+    assert!(dir.join("dist").join("SDL3.dll").is_file());
 
     let _ = fs::remove_dir_all(&dir);
 }

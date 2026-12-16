@@ -878,6 +878,7 @@ struct Auditor<'a> {
     enums: HashMap<String, &'a EnumDecl>,
     struct_field_types: HashMap<(String, String), Type>,
     enum_variants: HashMap<(String, String), Option<Type>>,
+    const_types: HashMap<String, Type>,
     fn_decls: HashMap<String, &'a FnDecl>,
     extern_decls: HashSet<String>,
     extern_fn_decls: HashMap<String, &'a ExternFnDecl>,
@@ -927,6 +928,7 @@ impl<'a> Auditor<'a> {
         let mut enums = HashMap::new();
         let mut struct_field_types = HashMap::new();
         let mut enum_variants = HashMap::new();
+        let mut const_types = HashMap::new();
         let mut fn_decls = HashMap::new();
         let mut extern_decls = HashSet::new();
         let mut extern_fn_decls = HashMap::new();
@@ -966,6 +968,9 @@ impl<'a> Auditor<'a> {
                     extra_fn_return_types.insert(e.name.clone(), e.return_type.clone());
                 }
                 Item::Import(_) => {}
+                Item::Const(c) => {
+                    const_types.insert(c.name.clone(), c.ty.clone());
+                }
                 Item::Fn(f) => {
                     fn_decls.insert(f.name.clone(), f);
                 }
@@ -1009,6 +1014,9 @@ impl<'a> Auditor<'a> {
                     Item::ExternFn(e) => {
                         extra_fn_return_types.insert(e.name.clone(), e.return_type.clone());
                     }
+                    Item::Const(c) => {
+                        const_types.insert(c.name.clone(), c.ty.clone());
+                    }
                     Item::Import(_) => {}
                 }
             }
@@ -1031,6 +1039,7 @@ impl<'a> Auditor<'a> {
             enums,
             struct_field_types,
             enum_variants,
+            const_types,
             fn_decls,
             extern_decls,
             extern_fn_decls,
@@ -1074,6 +1083,9 @@ impl<'a> Auditor<'a> {
         // List<T> element type safety
         self.check_list_type_safety();
 
+        // Top-level const validation, immutability, and break/continue loop checks
+        self.check_consts_and_loop_control();
+
         // Rule 2: Unread Variables & Dead-End Writes
         self.check_rule2_unread_and_dead_writes();
 
@@ -1086,6 +1098,7 @@ impl<'a> Auditor<'a> {
             f,
             &self.fn_decls,
             &self.extra_fn_return_types,
+            &self.const_types,
             &self.comp_field_types,
             &self.struct_field_types,
             &self.enum_variants,
@@ -1291,6 +1304,7 @@ impl<'a> Auditor<'a> {
                     self.scan_expr_accesses(expr, env, reads, writes, calls);
                 }
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Fail { message, .. } => {
                 if let Some(expr) = message {
                     self.scan_expr_accesses(expr, env, reads, writes, calls);
@@ -2066,7 +2080,12 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Assign { .. } | Stmt::Return { .. } | Stmt::Fail { .. } | Stmt::Expr { .. } => {}
+            Stmt::Assign { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Expr { .. } => {}
         }
     }
 
@@ -2405,6 +2424,7 @@ impl<'a> Auditor<'a> {
                     );
                 }
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Fail { message, .. } => {
                 if let Some(e) = message {
                     self.verify_try_expr_purity(
@@ -2739,6 +2759,7 @@ impl<'a> Auditor<'a> {
     ) -> bool {
         match stmt {
             Stmt::Fail { .. } | Stmt::Return { .. } => true,
+            Stmt::Break { .. } | Stmt::Continue { .. } => false,
             Stmt::Assign { target, .. } => self
                 .resolve_expr_component(target, env)
                 .is_some_and(|(c, _)| scoped_comps.contains(&c)),
@@ -3005,6 +3026,7 @@ impl<'a> Auditor<'a> {
                     self.check_alive_expr(e, env, guarded);
                 }
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Fail { message, .. } => {
                 if let Some(e) = message {
                     self.check_alive_expr(e, env, guarded);
@@ -3505,6 +3527,7 @@ impl<'a> Auditor<'a> {
                     self.check_list_types_expr(e, env);
                 }
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Fail { message, .. } => {
                 if let Some(e) = message {
                     self.check_list_types_expr(e, env);
@@ -4210,6 +4233,7 @@ impl<'a> Auditor<'a> {
                 &self.enum_variants,
                 &self.fn_decls,
                 &self.extra_fn_return_types,
+                &self.const_types,
                 &self.effective_reads,
             );
             tracker.analyze_function();
@@ -4266,6 +4290,206 @@ impl<'a> Auditor<'a> {
                     ),
                 );
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Top-Level Const Validation, Immutability & Loop Control (break/continue)
+    // ------------------------------------------------------------------------
+
+    fn check_consts_and_loop_control(&mut self) {
+        let mut seen_consts: HashSet<String> = HashSet::new();
+        for item in &self.program.items {
+            let Item::Const(c) = item else { continue };
+            if !seen_consts.insert(c.name.clone()) {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(c.span),
+                    format!("duplicate top-level constant '{}'", c.name),
+                );
+            }
+            if !matches!(c.ty, Type::Int | Type::Float | Type::Bool | Type::String) {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(c.span),
+                    format!(
+                        "const '{}' has unsupported type '{}'; constants must be Int, Float, Bool, or String",
+                        c.name, c.ty
+                    ),
+                );
+                continue;
+            }
+            match const_literal_type(&c.value) {
+                Some(lit_ty) => {
+                    if lit_ty != c.ty {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(c.value.span()),
+                            format!(
+                                "type mismatch for const '{}': annotated '{}' but literal has type '{}'",
+                                c.name, c.ty, lit_ty
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(c.value.span()),
+                        format!(
+                            "const '{}' initializer must be a literal value (Int, Float, Bool, or String)",
+                            c.name
+                        ),
+                    );
+                }
+            }
+        }
+
+        let fns: Vec<&'a FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        for f in fns {
+            let mut locals: Vec<HashSet<String>> = vec![f.params.iter().map(|p| p.name.clone()).collect()];
+            self.check_loop_and_const_in_block(&f.body, 0, &mut locals);
+        }
+    }
+
+    fn check_loop_and_const_in_block(
+        &mut self,
+        block: &Block,
+        loop_depth: usize,
+        locals: &mut Vec<HashSet<String>>,
+    ) {
+        locals.push(HashSet::new());
+        for stmt in &block.stmts {
+            self.check_loop_and_const_in_stmt(stmt, loop_depth, locals);
+        }
+        locals.pop();
+    }
+
+    fn check_loop_and_const_in_stmt(
+        &mut self,
+        stmt: &Stmt,
+        loop_depth: usize,
+        locals: &mut Vec<HashSet<String>>,
+    ) {
+        match stmt {
+            Stmt::Let { name, .. } => {
+                if let Some(top) = locals.last_mut() {
+                    top.insert(name.clone());
+                }
+            }
+            Stmt::Assign { target, span, .. } => {
+                if let Some(root) = root_ident_name(target) {
+                    let is_shadowed = locals.iter().any(|s| s.contains(root));
+                    if !is_shadowed && self.const_types.contains_key(root) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!("cannot assign to immutable constant '{root}'"),
+                        );
+                    }
+                }
+            }
+            Stmt::Break { span } => {
+                if loop_depth == 0 {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        "'break' is only valid inside a 'while' or 'for' loop",
+                    );
+                }
+            }
+            Stmt::Continue { span } => {
+                if loop_depth == 0 {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        "'continue' is only valid inside a 'while' or 'for' loop",
+                    );
+                }
+            }
+            Stmt::While { body, .. } => {
+                self.check_loop_and_const_in_block(body, loop_depth + 1, locals);
+            }
+            Stmt::ForRange { var, body, .. } => {
+                locals.push(HashSet::from([var.clone()]));
+                for s in &body.stmts {
+                    self.check_loop_and_const_in_stmt(s, loop_depth + 1, locals);
+                }
+                locals.pop();
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_loop_and_const_in_block(then_branch, loop_depth, locals);
+                self.check_loop_and_const_in_block(else_branch, loop_depth, locals);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_loop_and_const_in_block(then_branch, loop_depth, locals);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            self.check_loop_and_const_in_block(b, loop_depth, locals)
+                        }
+                        ElseBranch::If(nested) => {
+                            self.check_loop_and_const_in_stmt(nested, loop_depth, locals)
+                        }
+                    }
+                }
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    let mut scope = HashSet::new();
+                    if let Some(binding) = &arm.binding {
+                        scope.insert(binding.clone());
+                    }
+                    locals.push(scope);
+                    for s in &arm.body.stmts {
+                        self.check_loop_and_const_in_stmt(s, loop_depth, locals);
+                    }
+                    locals.pop();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.check_loop_and_const_in_block(try_block, loop_depth, locals);
+                if let Some(cb) = catch_block {
+                    let mut scope = HashSet::new();
+                    if let Some(binding) = catch_binding {
+                        scope.insert(binding.clone());
+                    }
+                    locals.push(scope);
+                    for s in &cb.stmts {
+                        self.check_loop_and_const_in_stmt(s, loop_depth, locals);
+                    }
+                    locals.pop();
+                }
+            }
+            Stmt::Return { .. } | Stmt::Fail { .. } | Stmt::Expr { .. } => {}
         }
     }
 
@@ -4352,10 +4576,39 @@ impl<'a> Auditor<'a> {
             }
             Stmt::Let { .. }
             | Stmt::Assign { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
             | Stmt::Return { .. }
             | Stmt::Fail { .. }
             | Stmt::Expr { .. } => {}
         }
+    }
+}
+
+fn const_literal_type(expr: &Expr) -> Option<Type> {
+    match expr {
+        Expr::IntLit(_, _) => Some(Type::Int),
+        Expr::FloatLit(_, _) => Some(Type::Float),
+        Expr::BoolLit(_, _) => Some(Type::Bool),
+        Expr::StringLit(_, _) => Some(Type::String),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::IntLit(_, _) => Some(Type::Int),
+            Expr::FloatLit(_, _) => Some(Type::Float),
+            _ => None,
+        },
+        Expr::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::BoolLit(_, _) => Some(Type::Bool),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -4385,11 +4638,12 @@ impl TypeEnv {
         f: &FnDecl,
         fn_decls: &HashMap<String, &FnDecl>,
         extra_fn_return_types: &HashMap<String, Type>,
+        const_types: &HashMap<String, Type>,
         comp_field_types: &HashMap<(String, String), Type>,
         struct_field_types: &HashMap<(String, String), Type>,
         enum_variants: &HashMap<(String, String), Option<Type>>,
     ) -> Self {
-        let mut root = HashMap::new();
+        let mut root = const_types.clone();
         for p in &f.params {
             root.insert(p.name.clone(), p.ty.clone());
         }
@@ -4714,6 +4968,7 @@ impl<'a> LivenessTracker<'a> {
         enum_variants: &'a HashMap<(String, String), Option<Type>>,
         fn_decls: &'a HashMap<String, &'a FnDecl>,
         extra_fn_return_types: &HashMap<String, Type>,
+        const_types: &HashMap<String, Type>,
         effective_reads: &'a HashMap<String, BTreeSet<String>>,
     ) -> Self {
         let mut tracker = Self {
@@ -4726,6 +4981,7 @@ impl<'a> LivenessTracker<'a> {
                 func,
                 fn_decls,
                 extra_fn_return_types,
+                const_types,
                 comp_field_types,
                 struct_field_types,
                 enum_variants,
@@ -5188,6 +5444,9 @@ impl<'a> LivenessTracker<'a> {
                 }
                 self.escape_live_fields(state);
                 state.diverged = true;
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {
+                self.escape_live_fields(state);
             }
             Stmt::Fail { message, .. } => {
                 if let Some(e) = message {
@@ -5705,6 +5964,7 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
                 collect_raw_calls_in_expr(e, calls);
             }
         }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
         Stmt::Fail { message, .. } => {
             if let Some(e) = message {
                 collect_raw_calls_in_expr(e, calls);
@@ -7243,5 +7503,78 @@ mod tests {
                 .expect("for loop with rollback should warn without blocking");
         assert_eq!(for_warns.len(), 1);
         assert!(for_warns[0].to_string().contains("try rollback (Health)"));
+    }
+
+    #[test]
+    fn const_immutability_and_break_continue_loop_rules() {
+        // 1. Valid consts + break/continue inside for & while loops (zero r/w permissions needed)
+        let ok_src = r#"
+            const LIMIT: Int = 10;
+            const SCALE: Float = -2.5;
+            const ACTIVE: Bool = true;
+            const LABEL: String = "ok";
+
+            fn main() -> Int r [] w [] {
+                let mut total: Int = 0;
+                for i in 0..LIMIT {
+                    if (i == 2) {
+                        continue;
+                    }
+                    if (i == 6) {
+                        break;
+                    }
+                    total += i;
+                }
+                let mut k: Int = 0;
+                while (ACTIVE) {
+                    k += 1;
+                    if (k < 3) {
+                        continue;
+                    }
+                    break;
+                }
+                if (LABEL == "ok" && SCALE < 0.0) {
+                    return total + k;
+                }
+                return 0;
+            }
+        "#;
+        audit_in_memory("game/const_loop_ok.aware", &parse(ok_src), None, &[])
+            .expect("valid consts and loop break/continue should pass Stage 3");
+
+        // 2. Standalone break/continue outside loops, mutating const, and bad const initializer
+        let bad_src = r#"
+            const MAX: Int = 10;
+            const BAD_LIT: Int = 1 + 2;
+            const BAD_TY: Int = "oops";
+
+            fn main() -> Int r [] w [] {
+                MAX = 20;
+                break;
+                continue;
+                return MAX + BAD_LIT + BAD_TY;
+            }
+        "#;
+        let errs = audit_in_memory("game/const_loop_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("cannot assign to immutable constant 'MAX'")),
+            "expected const immutability error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("'break' is only valid inside a 'while' or 'for' loop")),
+            "expected standalone break error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("'continue' is only valid inside a 'while' or 'for' loop")),
+            "expected standalone continue error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("BAD_LIT") && e.message.contains("literal value")),
+            "expected non-literal const error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("BAD_TY") && e.message.contains("type mismatch")),
+            "expected const type mismatch error, got: {errs:?}"
+        );
     }
 }

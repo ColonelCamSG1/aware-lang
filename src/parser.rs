@@ -12,12 +12,21 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Import(ImportDecl),
+    Const(ConstDecl),
     Component(ComponentDecl),
     LeaseComponent(ComponentDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     ExternFn(ExternFnDecl),
     Fn(FnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstDecl {
+    pub name: String,
+    pub ty: Type,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -201,6 +210,12 @@ pub enum Stmt {
         start: Expr,
         end: Expr,
         body: Block,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
         span: Span,
     },
     /// Exhaustive `match expr { Enum.Var => { ... }, Enum.Var(v) => { ... } }` statement.
@@ -390,6 +405,7 @@ impl Parser {
     fn parse_item(&mut self) -> Result<Item, ParseError> {
         match self.peek_kind() {
             TokenKind::Import => Ok(Item::Import(self.parse_import_decl()?)),
+            TokenKind::Const => Ok(Item::Const(self.parse_const_decl()?)),
             TokenKind::Comp => Ok(Item::Component(self.parse_component_decl(false)?)),
             TokenKind::Lease => Ok(Item::LeaseComponent(self.parse_component_decl(true)?)),
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct_decl()?)),
@@ -397,9 +413,27 @@ impl Parser {
             TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn()?)),
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn()?)),
             _ => Err(self.error_here(
-                "expected top-level item ('import', 'comp', 'lease comp', 'struct', 'enum', 'extern fn', or 'fn')",
+                "expected top-level item ('import', 'const', 'comp', 'lease comp', 'struct', 'enum', 'extern fn', or 'fn')",
             )),
         }
+    }
+
+    fn parse_const_decl(&mut self) -> Result<ConstDecl, ParseError> {
+        let start_span = self.expect(&TokenKind::Const, "expected 'const'")?.span;
+        let (name, _) = self.expect_ident("expected constant name after 'const'")?;
+        self.expect(&TokenKind::Colon, "expected ':' after constant name")?;
+        let (ty, _) = self.parse_type()?;
+        self.expect(&TokenKind::Eq, "expected '=' in const declaration")?;
+        let value = self.parse_expr()?;
+        let end_span = self
+            .expect(&TokenKind::Semicolon, "expected ';' after const declaration")?
+            .span;
+        Ok(ConstDecl {
+            name,
+            ty,
+            value,
+            span: start_span.merge(end_span),
+        })
     }
 
     fn parse_import_decl(&mut self) -> Result<ImportDecl, ParseError> {
@@ -751,6 +785,20 @@ impl Parser {
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::For => self.parse_for_stmt(),
+            TokenKind::Break => {
+                let s = self.advance().span;
+                let e = self
+                    .expect(&TokenKind::Semicolon, "expected ';' after 'break'")?
+                    .span;
+                Ok(Stmt::Break { span: s.merge(e) })
+            }
+            TokenKind::Continue => {
+                let s = self.advance().span;
+                let e = self
+                    .expect(&TokenKind::Semicolon, "expected ';' after 'continue'")?
+                    .span;
+                Ok(Stmt::Continue { span: s.merge(e) })
+            }
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Try => self.parse_try_catch_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
@@ -1753,5 +1801,33 @@ mod tests {
         } else {
             panic!("expected Fn");
         }
+    }
+
+    #[test]
+    fn parses_const_decls_and_break_continue_stmts() {
+        let src = r#"
+            const WIDTH: Int = 800;
+            const GRAVITY: Float = -9.8;
+            const ENABLED: Bool = true;
+            const TITLE: String = "Aware";
+
+            fn main() -> Int r [] w [] {
+                for i in 0..WIDTH {
+                    if (i == 2) {
+                        continue;
+                    }
+                    if (i == 5) {
+                        break;
+                    }
+                }
+                return 0;
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse const declarations and break/continue");
+        assert_eq!(prog.items.len(), 5);
+        assert!(matches!(&prog.items[0], Item::Const(c) if c.name == "WIDTH"));
+        assert!(matches!(&prog.items[1], Item::Const(c) if c.name == "GRAVITY"));
+        assert!(matches!(&prog.items[2], Item::Const(c) if c.name == "ENABLED"));
+        assert!(matches!(&prog.items[3], Item::Const(c) if c.name == "TITLE"));
     }
 }

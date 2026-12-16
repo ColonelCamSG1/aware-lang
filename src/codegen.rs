@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 use crate::parser::{
-    AssignOp, BinaryOp, Block, ComponentDecl, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl,
-    Item, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    AssignOp, BinaryOp, Block, ComponentDecl, ConstDecl, ElseBranch, EnumDecl, Expr, ExternFnDecl,
+    FnDecl, Item, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +89,42 @@ pub struct BuildOptions {
     pub extra_include_dirs: Vec<PathBuf>,
     pub extra_link_flags: Vec<String>,
     pub requires_sdl3: bool,
+    pub sdl3_dll_path: Option<PathBuf>,
+}
+
+/// Populates Windows SDL3 cross-compilation include/lib/flag/DLL options from
+/// `<project_root>/os_bridge/win32/` when targeting `x86_64` Windows.
+pub fn configure_windows_sdl3_options(project_root: Option<&Path>, opts: &mut BuildOptions) {
+    if let Some(root) = project_root {
+        let win32_dir = root.join("os_bridge").join("win32");
+        let inc_dir = win32_dir.join("include");
+        let lib_dir = win32_dir.join("lib");
+        let dll_path = win32_dir.join("bin").join("SDL3.dll");
+
+        if inc_dir.is_dir() && !opts.extra_include_dirs.contains(&inc_dir) {
+            opts.extra_include_dirs.push(inc_dir);
+        }
+        if lib_dir.is_dir() {
+            let lflag = format!("-L{}", lib_dir.display());
+            if !opts.extra_link_flags.contains(&lflag) {
+                opts.extra_link_flags.push(lflag);
+            }
+        }
+        if dll_path.is_file() {
+            opts.sdl3_dll_path = Some(dll_path);
+        }
+    }
+
+    if !opts
+        .extra_link_flags
+        .iter()
+        .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"))
+    {
+        opts.extra_link_flags.push("-lSDL3".to_string());
+    }
+    if !opts.extra_link_flags.iter().any(|f| f == "-mwindows") {
+        opts.extra_link_flags.push("-mwindows".to_string());
+    }
 }
 
 /// Checks whether a program requires the SDL3 bridge and `-lSDL3`.
@@ -200,6 +236,7 @@ fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
                     .is_some_and(|cb| block_calls_any(cb, symbols))
         }
         Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
+        Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Fail { message, .. } => message.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
         Stmt::Expr { expr, .. } => expr_calls_any(expr, symbols),
     }
@@ -353,6 +390,12 @@ pub fn compile_c_to_binary_with_options(
     {
         post_flags.push("-lSDL3".to_string());
     }
+    if needs_sdl3
+        && target == TargetPlatform::WindowsX86_64
+        && !post_flags.iter().any(|f| f == "-mwindows")
+    {
+        post_flags.push("-mwindows".to_string());
+    }
 
     for f in &pre_flags {
         cmd.arg(f);
@@ -385,6 +428,28 @@ pub fn compile_c_to_binary_with_options(
                 stderr.trim()
             ),
         });
+    }
+
+    // For Windows SDL3 builds, automatically deploy SDL3.dll next to the output .exe.
+    if target == TargetPlatform::WindowsX86_64 && needs_sdl3 {
+        if let Some(dll_src) = &options.sdl3_dll_path {
+            if dll_src.is_file() {
+                let out_dir = match output_binary.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                let dll_dst = out_dir.join("SDL3.dll");
+                if dll_dst != *dll_src {
+                    fs::copy(dll_src, &dll_dst).map_err(|err| CodegenError {
+                        message: format!(
+                            "failed to copy '{}' to '{}': {err}",
+                            dll_src.display(),
+                            dll_dst.display()
+                        ),
+                    })?;
+                }
+            }
+        }
     }
 
     Ok(cc)
@@ -429,7 +494,7 @@ pub fn check_sdl3_available(
     for flag in pkg_flags.iter().chain(extra_flags.iter()) {
         if flag.starts_with("-I") || flag.starts_with("-D") || flag == "-nostdinc" {
             cmd.arg(flag);
-        } else {
+        } else if flag != "-mwindows" {
             link_tail.push(flag.clone());
         }
     }
@@ -520,6 +585,7 @@ struct CGenerator<'a> {
 
     soa_components: Vec<&'a ComponentDecl>,
     lease_components: Vec<&'a ComponentDecl>,
+    consts: Vec<&'a ConstDecl>,
     user_structs: Vec<&'a StructDecl>,
     user_enums: Vec<&'a EnumDecl>,
     extern_fns: Vec<&'a ExternFnDecl>,
@@ -528,6 +594,7 @@ struct CGenerator<'a> {
 
     soa_names: HashSet<String>,
     lease_names: HashSet<String>,
+    const_types: HashMap<String, Type>,
     struct_names: HashSet<String>,
     enum_names: HashSet<String>,
     extern_names: HashSet<String>,
@@ -540,6 +607,7 @@ struct CGenerator<'a> {
     /// Per-function state during body emission.
     var_scopes: Vec<HashMap<String, Type>>,
     active_try_frames: Vec<ActiveTryFrame>,
+    loop_try_depth_stack: Vec<usize>,
     try_counter: usize,
     match_counter: usize,
     for_counter: usize,
@@ -553,6 +621,7 @@ impl<'a> CGenerator<'a> {
     ) -> Self {
         let mut soa_components = Vec::new();
         let mut lease_components = Vec::new();
+        let mut consts = Vec::new();
         let mut user_structs = Vec::new();
         let mut user_enums = Vec::new();
         let mut extern_fns = Vec::new();
@@ -561,6 +630,7 @@ impl<'a> CGenerator<'a> {
 
         let mut soa_names = HashSet::new();
         let mut lease_names = HashSet::new();
+        let mut const_types = HashMap::new();
         let mut struct_names = HashSet::new();
         let mut enum_names = HashSet::new();
         let mut extern_names = HashSet::new();
@@ -611,6 +681,12 @@ impl<'a> CGenerator<'a> {
                         }
                     }
                     Item::Import(_) => {}
+                    Item::Const(c) => {
+                        if !const_types.contains_key(&c.name) {
+                            const_types.insert(c.name.clone(), c.ty.clone());
+                            consts.push(c);
+                        }
+                    }
                     Item::ExternFn(e) => {
                         if extern_names.insert(e.name.clone()) {
                             fn_return_types.insert(e.name.clone(), e.return_type.clone());
@@ -667,6 +743,12 @@ impl<'a> CGenerator<'a> {
                     }
                 }
                 Item::Import(_) => {}
+                Item::Const(c) => {
+                    if !const_types.contains_key(&c.name) {
+                        const_types.insert(c.name.clone(), c.ty.clone());
+                        consts.push(c);
+                    }
+                }
                 Item::ExternFn(e) => {
                     if extern_names.insert(e.name.clone()) {
                         fn_return_types.insert(e.name.clone(), e.return_type.clone());
@@ -695,6 +777,7 @@ impl<'a> CGenerator<'a> {
             target,
             soa_components,
             lease_components,
+            consts,
             user_structs,
             user_enums,
             extern_fns,
@@ -702,6 +785,7 @@ impl<'a> CGenerator<'a> {
             core_fns,
             soa_names,
             lease_names,
+            const_types,
             struct_names,
             enum_names,
             extern_names,
@@ -712,6 +796,7 @@ impl<'a> CGenerator<'a> {
             list_elem_types,
             var_scopes: Vec::new(),
             active_try_frames: Vec::new(),
+            loop_try_depth_stack: Vec::new(),
             try_counter: 0,
             match_counter: 0,
             for_counter: 0,
@@ -720,6 +805,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_translation_unit(&mut self) -> Result<(), CodegenError> {
         self.emit_preamble();
+        self.emit_consts()?;
         self.emit_soa_components();
         self.emit_lease_runtime();
         self.emit_try_runtime();
@@ -830,6 +916,30 @@ static char **aware_g_argv = NULL;
 
 "#,
         );
+    }
+
+    fn emit_consts(&mut self) -> Result<(), CodegenError> {
+        if self.consts.is_empty() {
+            return Ok(());
+        }
+        self.out
+            .push_str("/* === Top-Level Immutable Constants === */\n");
+        let consts = self.consts.clone();
+        for c in consts {
+            let val_code = match (&c.ty, &c.value) {
+                (Type::String, Expr::StringLit(s, _)) => {
+                    format!(
+                        "((AwareString){{ .ptr = \"{}\", .len = {}u }})",
+                        escape_c_string(s),
+                        s.len()
+                    )
+                }
+                _ => format!("({})", self.emit_expr(&c.value)?),
+            };
+            let _ = writeln!(self.out, "#define aware_c_{} {val_code}", c.name);
+        }
+        self.out.push('\n');
+        Ok(())
     }
 
     fn emit_soa_components(&mut self) {
@@ -1688,6 +1798,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
         self.var_scopes.clear();
         self.active_try_frames.clear();
+        self.loop_try_depth_stack.clear();
         let mut root = HashMap::new();
         for p in &f.params {
             root.insert(p.name.clone(), p.ty.clone());
@@ -1897,7 +2008,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 let _ = writeln!(self.out, "while ({cond_code}) {{");
                 self.indent += 1;
+                self.loop_try_depth_stack.push(self.active_try_frames.len());
                 self.emit_block(body)?;
+                self.loop_try_depth_stack.pop();
                 self.indent -= 1;
                 self.write_indent();
                 self.out.push_str("}\n");
@@ -1921,6 +2034,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     "for (int64_t aware_v_{var} = ({start_code}), {end_var} = ({end_code}); aware_v_{var} < {end_var}; ++aware_v_{var}) {{"
                 );
                 self.indent += 1;
+                self.loop_try_depth_stack.push(self.active_try_frames.len());
                 self.var_scopes.push(HashMap::new());
                 if let Some(top) = self.var_scopes.last_mut() {
                     top.insert(var.clone(), Type::Int);
@@ -1929,9 +2043,20 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.emit_stmt(s)?;
                 }
                 self.var_scopes.pop();
+                self.loop_try_depth_stack.pop();
                 self.indent -= 1;
                 self.write_indent();
                 self.out.push_str("}\n");
+            }
+            Stmt::Break { .. } => {
+                self.emit_loop_try_unwind();
+                self.write_indent();
+                self.out.push_str("break;\n");
+            }
+            Stmt::Continue { .. } => {
+                self.emit_loop_try_unwind();
+                self.write_indent();
+                self.out.push_str("continue;\n");
             }
             Stmt::Match {
                 scrutinee, arms, ..
@@ -2245,7 +2370,15 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Expr::FloatLit(v, _) => Ok(format!("{v:?}")),
             Expr::BoolLit(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
             Expr::StringLit(s, _) => Ok(format!("aware_str(\"{}\")", escape_c_string(s))),
-            Expr::Ident(name, _) => Ok(format!("aware_v_{name}")),
+            Expr::Ident(name, _) => {
+                if self.lookup_local_var_type(name).is_some() {
+                    Ok(format!("aware_v_{name}"))
+                } else if self.const_types.contains_key(name) {
+                    Ok(format!("aware_c_{name}"))
+                } else {
+                    Ok(format!("aware_v_{name}"))
+                }
+            }
             Expr::ListNew { elem_ty, .. } => match elem_ty {
                 Some(inner) => Ok(format!("aware_list_{}_new()", c_list_suffix(inner))),
                 None => Err(CodegenError {
@@ -2618,6 +2751,24 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         }
     }
 
+    fn emit_loop_try_unwind(&mut self) {
+        let base_depth = self.loop_try_depth_stack.last().copied().unwrap_or(0);
+        if self.active_try_frames.len() <= base_depth {
+            return;
+        }
+        let inner_frames: Vec<ActiveTryFrame> = self.active_try_frames[base_depth..].to_vec();
+        if let Some(outer_in_loop) = inner_frames.iter().find(|f| !f.frame_var.is_empty()) {
+            self.write_indent();
+            let _ = writeln!(self.out, "aware_try_top = {}.prev;", outer_in_loop.frame_var);
+        }
+        for frame in inner_frames.iter().rev() {
+            for snap in &frame.snap_vars {
+                self.write_indent();
+                let _ = writeln!(self.out, "free({snap});");
+            }
+        }
+    }
+
     fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
@@ -2679,13 +2830,18 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             .join(", ")
     }
 
-    fn lookup_var_type(&self, name: &str) -> Option<&Type> {
+    fn lookup_local_var_type(&self, name: &str) -> Option<&Type> {
         for scope in self.var_scopes.iter().rev() {
             if let Some(t) = scope.get(name) {
                 return Some(t);
             }
         }
         None
+    }
+
+    fn lookup_var_type(&self, name: &str) -> Option<&Type> {
+        self.lookup_local_var_type(name)
+            .or_else(|| self.const_types.get(name))
     }
 
     fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
@@ -2853,7 +3009,12 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
             block_has_fail_stmt(try_block)
                 || catch_block.as_ref().is_some_and(block_has_fail_stmt)
         }
-        Stmt::Let { .. } | Stmt::Assign { .. } | Stmt::Return { .. } | Stmt::Expr { .. } => false,
+        Stmt::Let { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Return { .. }
+        | Stmt::Expr { .. } => false,
     }
 }
 
@@ -2887,7 +3048,7 @@ fn collect_list_types_in_program(
 ) {
     for item in &program.items {
         match item {
-            Item::Import(_) => {}
+            Item::Import(_) | Item::Const(_) => {}
             Item::Component(c) | Item::LeaseComponent(c) => {
                 for f in &c.fields {
                     register_list_type(&f.ty, seen, out);
@@ -3001,6 +3162,7 @@ fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut
                 collect_list_types_in_expr(e, seen, out);
             }
         }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
         Stmt::Fail { message, .. } => {
             if let Some(e) = message {
                 collect_list_types_in_expr(e, seen, out);
@@ -4134,6 +4296,105 @@ mod tests {
         assert!(
             stdout.contains("[aware] pure_math_total: 99"),
             "expected pure_math_total: 99, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_top_level_consts_and_break_continue() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            const MAX_ITEMS: Int = 10;
+            const SKIP_IDX: Int = 3;
+            const STOP_IDX: Int = 6;
+            const FACTOR: Float = 1.5;
+            const USE_LOOP: Bool = true;
+            const TAG: String = "const_loop_sum";
+
+            fn main() -> Int r [] w [OsConsole] {
+                let mut sum: Int = 0;
+                for i in 0..MAX_ITEMS {
+                    if (i == SKIP_IDX) {
+                        continue;
+                    }
+                    if (i == STOP_IDX) {
+                        break;
+                    }
+                    sum += i;
+                }
+
+                let mut steps: Int = 0;
+                while (USE_LOOP) {
+                    steps += 1;
+                    if (steps < 4) {
+                        continue;
+                    }
+                    break;
+                }
+
+                let scaled: Int = ((sum as Float) * FACTOR) as Int;
+                os_log(TAG, scaled + steps);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/const_ctrl_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("#define aware_c_MAX_ITEMS (10LL)"));
+        assert!(c_code.contains("continue;"));
+        assert!(c_code.contains("break;"));
+
+        let bin_path = env::temp_dir().join(format!("awarec_const_ctrl_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        // i in 0..6 skipping 3 -> 0+1+2+4+5 = 12; scaled = (12 * 1.5) as Int = 18; steps = 4 -> 22
+        assert!(
+            stdout.contains("[aware] const_loop_sum: 22"),
+            "expected const_loop_sum: 22, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn windows_sdl3_options_configures_mingw_include_lib_flags_and_dll() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut opts = BuildOptions {
+            requires_sdl3: true,
+            ..BuildOptions::default()
+        };
+        configure_windows_sdl3_options(Some(root), &mut opts);
+
+        assert!(
+            opts.extra_include_dirs
+                .iter()
+                .any(|p| p.ends_with("os_bridge/win32/include")),
+            "expected os_bridge/win32/include in include dirs: {:?}",
+            opts.extra_include_dirs
+        );
+        assert!(
+            opts.extra_link_flags
+                .iter()
+                .any(|f| f.starts_with("-L") && f.ends_with("os_bridge/win32/lib")),
+            "expected -L.../os_bridge/win32/lib in link flags: {:?}",
+            opts.extra_link_flags
+        );
+        assert!(opts.extra_link_flags.iter().any(|f| f == "-lSDL3"));
+        assert!(opts.extra_link_flags.iter().any(|f| f == "-mwindows"));
+        assert!(
+            opts.sdl3_dll_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("os_bridge/win32/bin/SDL3.dll")),
+            "expected SDL3.dll path, got: {:?}",
+            opts.sdl3_dll_path
         );
     }
 }

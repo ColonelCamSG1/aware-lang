@@ -49,14 +49,30 @@ Built-in pure math expressions have zero side effects and require no `r [...]` o
 | `max(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Maximum of two matching numeric values |
 | `clamp(val, lo, hi)` | `(T, T, T) -> T` (`Int` or `Float`) | Clamps `val` into `[lo, hi]` |
 
-### Range Loops (`for i in start..end`)
+### Range Loops (`for i in start..end`) & Loop Control (`break`, `continue`)
 Zero-allocation integer range loops iterate with an exclusive upper bound (`start <= i < end`), lowering directly to a C11 `for` loop:
 ```aware
 for i in 0..count {
+    if (i == skip_id) {
+        continue;
+    }
+    if (i >= limit) {
+        break;
+    }
     Position[i].x = (i as Float) * 1.5;
 }
 ```
-Both `start` and `end` must evaluate to `Int`.
+Both `start` and `end` must evaluate to `Int`. `break` and `continue` are valid only inside `while` or `for` loops (standalone usage outside a loop is a **hard compile error**).
+
+### Top-Level Constants (`const`)
+Immutable compile-time constants may be declared at top level for `Int`, `Float`, `Bool`, and `String` literal values:
+```aware
+const SCREEN_W: Int = 800;
+const GRAVITY: Float = -9.81;
+const DEBUG_HUD: Bool = true;
+const TITLE: String = "Aware Game";
+```
+Constants are strictly immutable (assigning to a `const` is a **hard compile error**) and may be read inside any function without declaring `r [...]` contract permissions.
 
 ---
 
@@ -133,6 +149,9 @@ Backed by the zero-boilerplate C11 wrapper (`os_bridge/sdl3_bridge.h`, `os_bridg
 | **`r [Input]`** | `input_poll() -> Int`, `input_key_down(scancode) -> Int`, `input_mouse_x() -> Int`, `input_mouse_y() -> Int`, `input_mouse_down(button) -> Int` | Event polling (`1` on quit/close), SDL3 scancode keyboard queries, and mouse coordinates/buttons (`1`=left, `2`=middle, `3`=right). |
 | **`w [Audio]`** | `audio_beep(freq, duration_ms) -> Int`, `audio_play_wav(path) -> Int` | SDL3 audio stream tone synthesis and WAV playback. |
 | **`r [Time]`** | `time_ticks_ms() -> Int`, `time_delta() -> Float`, `time_sleep_ms(ms)` | Monotonic millisecond ticks (`SDL_GetTicks`), clamped frame delta seconds (`time_delta()`), and millisecond sleep (`SDL_Delay`). |
+
+#### Windows Cross-Compilation (`--target windows`)
+`awarec init` bundles the official MinGW `x86_64` SDL3 SDK under `os_bridge/win32/` (`include/`, `lib/libSDL3.dll.a`, and `bin/SDL3.dll`). When compiling an SDL3 project with `--target windows`, `awarec` automatically passes `-Ios_bridge/win32/include -Los_bridge/win32/lib -lSDL3 -mwindows` to `x86_64-w64-mingw32-gcc` and copies `os_bridge/win32/bin/SDL3.dll` next to the output `.exe` so it runs standalone on Windows.
 
 ### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.
@@ -220,9 +239,10 @@ Stage 3 also runs a non-blocking warning pass (printing `warning: <file>:<line>:
 
 ```ebnf
 program        := item* EOF ;
-item           := import_decl | comp_decl | lease_decl | struct_decl | enum_decl | extern_fn_decl | fn_decl ;
+item           := import_decl | const_decl | comp_decl | lease_decl | struct_decl | enum_decl | extern_fn_decl | fn_decl ;
 
 import_decl    := "import" STRING ";" ;
+const_decl     := "const" IDENT ":" ( "Int" | "Float" | "Bool" | "String" ) "=" literal_expr ";" ;
 comp_decl      := "comp" IDENT "{" field_list? "}" ;
 lease_decl     := "lease" "comp" IDENT "{" field_list? "}" ;
 struct_decl    := "struct" IDENT "{" field_list? "}" ;
@@ -249,6 +269,8 @@ stmt           := let_stmt
                 | if_stmt
                 | while_stmt
                 | for_stmt
+                | break_stmt
+                | continue_stmt
                 | match_stmt
                 | try_stmt
                 | return_stmt
@@ -260,6 +282,8 @@ if_alive_stmt  := "if" "alive" "(" expr ")" block "else" block ;
 if_stmt        := "if" expr block ( "else" ( if_alive_stmt | if_stmt | block ) )? ;
 while_stmt     := "while" expr block ;
 for_stmt       := "for" IDENT "in" expr ".." expr block ;
+break_stmt     := "break" ";" ;
+continue_stmt  := "continue" ";" ;
 match_stmt     := "match" expr "{" match_arm* "}" ;
 match_arm      := IDENT "." IDENT ( "(" IDENT ")" )? "=>" block ","? ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;

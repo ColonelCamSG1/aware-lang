@@ -55,6 +55,9 @@ pub enum TokenKind {
     While,
     For,
     In,
+    Break,
+    Continue,
+    Const,
     As,
     Let,
     Mut,
@@ -532,6 +535,9 @@ impl<'a> Lexer<'a> {
             "while" => TokenKind::While,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "const" => TokenKind::Const,
             "as" => TokenKind::As,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,
@@ -667,6 +673,15 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn lexes_const_break_continue_tokens() {
+        let src = "const MAX: Int = 10; while (true) { continue; break; }";
+        let tokens = Lexer::new(src).tokenize().expect("should lex cleanly");
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Const));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Continue));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Break));
     }
 
     #[test]
