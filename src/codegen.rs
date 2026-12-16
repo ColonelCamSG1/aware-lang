@@ -806,14 +806,15 @@ impl<'a> CGenerator<'a> {
     fn emit_translation_unit(&mut self) -> Result<(), CodegenError> {
         self.emit_preamble();
         self.emit_consts()?;
-        self.emit_soa_components();
-        self.emit_lease_runtime();
+        self.emit_lease_handles();
         self.emit_try_runtime();
         self.emit_string_runtime();
         self.emit_list_bounds_helper();
         self.emit_list_runtime_filtered(false);
-        self.emit_user_structs_and_enums();
-        self.emit_list_runtime_filtered(true);
+        let emitted_lists = self.emit_user_structs_and_enums();
+        self.emit_list_runtime_remaining_user_defs(&emitted_lists);
+        self.emit_soa_components();
+        self.emit_lease_pools();
         self.emit_os_bridge_externs();
         self.emit_runtime_init();
         self.emit_fn_prototypes();
@@ -970,12 +971,12 @@ static char **aware_g_argv = NULL;
         }
     }
 
-    fn emit_lease_runtime(&mut self) {
+    fn emit_lease_handles(&mut self) {
         if self.lease_components.is_empty() {
             return;
         }
         self.out
-            .push_str("/* === Stage 4.2: Timing-Wheel Lease Component Runtime === */\n");
+            .push_str("/* === Stage 4.2a: Timing-Wheel Lease Component Handles === */\n");
         let leases = self.lease_components.clone();
         for lease in &leases {
             let name = &lease.name;
@@ -983,6 +984,18 @@ static char **aware_g_argv = NULL;
                 self.out,
                 "typedef struct {{\n    uint32_t slot;\n    uint32_t gen;\n}} AwareLeaseHandle_{name};\n"
             );
+        }
+    }
+
+    fn emit_lease_pools(&mut self) {
+        if self.lease_components.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Stage 4.2b: Timing-Wheel Lease Component Runtime === */\n");
+        let leases = self.lease_components.clone();
+        for lease in &leases {
+            let name = &lease.name;
 
             let _ = writeln!(self.out, "typedef struct {{");
             let _ = writeln!(self.out, "    uint32_t gen[AWARE_LEASE_CAPACITY];");
@@ -1419,15 +1432,127 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         }
     }
 
-    fn emit_user_structs_and_enums(&mut self) {
+    /// Emits all user-defined stack-allocated value `struct`s and tagged-union
+    /// `enum`s in topological dependency order (before SoA tables and function
+    /// prototypes) so nested structs/enums compile cleanly in C11 regardless of
+    /// declaration order. Returns the set of `List<UserDef>` suffixes already emitted.
+    fn emit_user_structs_and_enums(&mut self) -> HashSet<String> {
+        let mut emitted_lists: HashSet<String> = HashSet::new();
         if self.user_structs.is_empty() && self.user_enums.is_empty() {
-            return;
+            return emitted_lists;
         }
         self.out
-            .push_str("/* === Stage 4.3c: User-Defined Structs & Tagged-Union Enums === */\n");
+            .push_str("/* === Stage 4.3c: User-Defined Stack Value Structs & Tagged-Union Enums === */\n");
 
-        let structs = self.user_structs.clone();
-        for s in structs {
+        let struct_map: HashMap<String, &'a StructDecl> = self
+            .user_structs
+            .iter()
+            .map(|&s| (s.name.clone(), s))
+            .collect();
+        let enum_map: HashMap<String, &'a EnumDecl> = self
+            .user_enums
+            .iter()
+            .map(|&e| (e.name.clone(), e))
+            .collect();
+
+        let mut emitted_types: HashSet<String> = HashSet::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+
+        let struct_names_order: Vec<String> =
+            self.user_structs.iter().map(|s| s.name.clone()).collect();
+        for name in struct_names_order {
+            self.emit_user_type_topo(
+                &name,
+                &struct_map,
+                &enum_map,
+                &mut emitted_types,
+                &mut visiting,
+                &mut emitted_lists,
+            );
+        }
+
+        let enum_names_order: Vec<String> =
+            self.user_enums.iter().map(|e| e.name.clone()).collect();
+        for name in enum_names_order {
+            self.emit_user_type_topo(
+                &name,
+                &struct_map,
+                &enum_map,
+                &mut emitted_types,
+                &mut visiting,
+                &mut emitted_lists,
+            );
+        }
+
+        emitted_lists
+    }
+
+    fn emit_type_dependencies_topo(
+        &mut self,
+        ty: &Type,
+        struct_map: &HashMap<String, &'a StructDecl>,
+        enum_map: &HashMap<String, &'a EnumDecl>,
+        emitted_types: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        emitted_lists: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Named(dep) => {
+                if struct_map.contains_key(dep) || enum_map.contains_key(dep) {
+                    self.emit_user_type_topo(
+                        dep,
+                        struct_map,
+                        enum_map,
+                        emitted_types,
+                        visiting,
+                        emitted_lists,
+                    );
+                }
+            }
+            Type::List(inner) => {
+                self.emit_type_dependencies_topo(
+                    inner,
+                    struct_map,
+                    enum_map,
+                    emitted_types,
+                    visiting,
+                    emitted_lists,
+                );
+                if self.type_references_user_def(inner) {
+                    let suffix = c_list_suffix(inner);
+                    if emitted_lists.insert(suffix) {
+                        self.emit_single_list_runtime(inner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_user_type_topo(
+        &mut self,
+        name: &str,
+        struct_map: &HashMap<String, &'a StructDecl>,
+        enum_map: &HashMap<String, &'a EnumDecl>,
+        emitted_types: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        emitted_lists: &mut HashSet<String>,
+    ) {
+        if emitted_types.contains(name) || !visiting.insert(name.to_string()) {
+            return;
+        }
+
+        if let Some(&s) = struct_map.get(name) {
+            for field in &s.fields {
+                self.emit_type_dependencies_topo(
+                    &field.ty,
+                    struct_map,
+                    enum_map,
+                    emitted_types,
+                    visiting,
+                    emitted_lists,
+                );
+            }
             let _ = writeln!(self.out, "typedef struct {{");
             if s.fields.is_empty() {
                 let _ = writeln!(self.out, "    int _aware_empty_struct;");
@@ -1438,10 +1563,19 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 }
             }
             let _ = writeln!(self.out, "}} AwareStruct_{};\n", s.name);
-        }
-
-        let enums = self.user_enums.clone();
-        for e in enums {
+        } else if let Some(&e) = enum_map.get(name) {
+            for v in &e.variants {
+                if let Some(pty) = &v.payload {
+                    self.emit_type_dependencies_topo(
+                        pty,
+                        struct_map,
+                        enum_map,
+                        emitted_types,
+                        visiting,
+                        emitted_lists,
+                    );
+                }
+            }
             let _ = writeln!(self.out, "typedef enum {{");
             for (idx, v) in e.variants.iter().enumerate() {
                 let comma = if idx + 1 < e.variants.len() { "," } else { "" };
@@ -1466,6 +1600,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             let _ = writeln!(self.out, "    }} payload;");
             let _ = writeln!(self.out, "}} AwareEnum_{};\n", e.name);
         }
+
+        visiting.remove(name);
+        emitted_types.insert(name.to_string());
     }
 
     fn emit_list_runtime_filtered(&mut self, user_defs_only: bool) {
@@ -1476,98 +1613,116 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             .cloned()
             .collect();
         for elem_ty in elem_types {
-            let suffix = c_list_suffix(&elem_ty);
-            let c_elem = self.c_type(&elem_ty);
-            let display_ty = elem_ty.to_string();
-
-            let _ = writeln!(self.out, "typedef struct {{");
-            let _ = writeln!(self.out, "    {c_elem} *data;");
-            let _ = writeln!(self.out, "    size_t len;");
-            let _ = writeln!(self.out, "    size_t cap;");
-            let _ = writeln!(self.out, "}} AwareList_{suffix};\n");
-
-            let _ = writeln!(
-                self.out,
-                "static inline AwareList_{suffix} aware_list_{suffix}_new(void) {{"
-            );
-            let _ = writeln!(self.out, "    AwareList_{suffix} list;");
-            let _ = writeln!(self.out, "    list.data = NULL;");
-            let _ = writeln!(self.out, "    list.len = 0u;");
-            let _ = writeln!(self.out, "    list.cap = 0u;");
-            let _ = writeln!(self.out, "    return list;");
-            let _ = writeln!(self.out, "}}\n");
-
-            let _ = writeln!(
-                self.out,
-                "static inline void aware_list_{suffix}_push(AwareList_{suffix} *list, {c_elem} val) {{"
-            );
-            let _ = writeln!(self.out, "    if (list->len >= list->cap) {{");
-            let _ = writeln!(
-                self.out,
-                "        size_t new_cap = (list->cap == 0u) ? 8u : (list->cap * 2u);"
-            );
-            let _ = writeln!(
-                self.out,
-                "        {c_elem} *new_data = ({c_elem} *)realloc(list->data, new_cap * sizeof({c_elem}));"
-            );
-            let _ = writeln!(self.out, "        if (new_data == NULL) {{");
-            let _ = writeln!(
-                self.out,
-                "            aware_fail(aware_str(\"List<{display_ty}> out of memory\"));"
-            );
-            let _ = writeln!(self.out, "        }}");
-            let _ = writeln!(self.out, "        list->data = new_data;");
-            let _ = writeln!(self.out, "        list->cap = new_cap;");
-            let _ = writeln!(self.out, "    }}");
-            let _ = writeln!(self.out, "    list->data[list->len++] = val;");
-            let _ = writeln!(self.out, "}}\n");
-
-            let _ = writeln!(
-                self.out,
-                "static inline {c_elem} aware_list_{suffix}_get(const AwareList_{suffix} *list, int64_t index, int line) {{"
-            );
-            let _ = writeln!(
-                self.out,
-                "    if (index < 0 || (size_t)index >= list->len) {{"
-            );
-            let _ = writeln!(
-                self.out,
-                "        aware_bounds_fail(\"List<{display_ty}>.get\", index, list->len, line);"
-            );
-            let _ = writeln!(self.out, "    }}");
-            let _ = writeln!(self.out, "    return list->data[(size_t)index];");
-            let _ = writeln!(self.out, "}}\n");
-
-            let _ = writeln!(
-                self.out,
-                "static inline void aware_list_{suffix}_set(AwareList_{suffix} *list, int64_t index, {c_elem} val, int line) {{"
-            );
-            let _ = writeln!(
-                self.out,
-                "    if (index < 0 || (size_t)index >= list->len) {{"
-            );
-            let _ = writeln!(
-                self.out,
-                "        aware_bounds_fail(\"List<{display_ty}>.set\", index, list->len, line);"
-            );
-            let _ = writeln!(self.out, "    }}");
-            let _ = writeln!(self.out, "    list->data[(size_t)index] = val;");
-            let _ = writeln!(self.out, "}}\n");
-
-            let _ = writeln!(
-                self.out,
-                "static inline int64_t aware_list_{suffix}_len(const AwareList_{suffix} *list) {{"
-            );
-            let _ = writeln!(self.out, "    return (int64_t)list->len;");
-            let _ = writeln!(self.out, "}}\n");
-
-            let _ = writeln!(
-                self.out,
-                "static inline void aware_list_{suffix}_clear(AwareList_{suffix} *list) {{"
-            );
-            let _ = writeln!(self.out, "    list->len = 0u;");
-            let _ = writeln!(self.out, "}}\n");
+            self.emit_single_list_runtime(&elem_ty);
         }
+    }
+
+    fn emit_list_runtime_remaining_user_defs(&mut self, already_emitted: &HashSet<String>) {
+        let elem_types: Vec<Type> = self
+            .list_elem_types
+            .iter()
+            .filter(|t| {
+                self.type_references_user_def(t) && !already_emitted.contains(&c_list_suffix(t))
+            })
+            .cloned()
+            .collect();
+        for elem_ty in elem_types {
+            self.emit_single_list_runtime(&elem_ty);
+        }
+    }
+
+    fn emit_single_list_runtime(&mut self, elem_ty: &Type) {
+        let suffix = c_list_suffix(elem_ty);
+        let c_elem = self.c_type(elem_ty);
+        let display_ty = elem_ty.to_string();
+
+        let _ = writeln!(self.out, "typedef struct {{");
+        let _ = writeln!(self.out, "    {c_elem} *data;");
+        let _ = writeln!(self.out, "    size_t len;");
+        let _ = writeln!(self.out, "    size_t cap;");
+        let _ = writeln!(self.out, "}} AwareList_{suffix};\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline AwareList_{suffix} aware_list_{suffix}_new(void) {{"
+        );
+        let _ = writeln!(self.out, "    AwareList_{suffix} list;");
+        let _ = writeln!(self.out, "    list.data = NULL;");
+        let _ = writeln!(self.out, "    list.len = 0u;");
+        let _ = writeln!(self.out, "    list.cap = 0u;");
+        let _ = writeln!(self.out, "    return list;");
+        let _ = writeln!(self.out, "}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline void aware_list_{suffix}_push(AwareList_{suffix} *list, {c_elem} val) {{"
+        );
+        let _ = writeln!(self.out, "    if (list->len >= list->cap) {{");
+        let _ = writeln!(
+            self.out,
+            "        size_t new_cap = (list->cap == 0u) ? 8u : (list->cap * 2u);"
+        );
+        let _ = writeln!(
+            self.out,
+            "        {c_elem} *new_data = ({c_elem} *)realloc(list->data, new_cap * sizeof({c_elem}));"
+        );
+        let _ = writeln!(self.out, "        if (new_data == NULL) {{");
+        let _ = writeln!(
+            self.out,
+            "            aware_fail(aware_str(\"List<{display_ty}> out of memory\"));"
+        );
+        let _ = writeln!(self.out, "        }}");
+        let _ = writeln!(self.out, "        list->data = new_data;");
+        let _ = writeln!(self.out, "        list->cap = new_cap;");
+        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "    list->data[list->len++] = val;");
+        let _ = writeln!(self.out, "}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline {c_elem} aware_list_{suffix}_get(const AwareList_{suffix} *list, int64_t index, int line) {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "    if (index < 0 || (size_t)index >= list->len) {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "        aware_bounds_fail(\"List<{display_ty}>.get\", index, list->len, line);"
+        );
+        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "    return list->data[(size_t)index];");
+        let _ = writeln!(self.out, "}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline void aware_list_{suffix}_set(AwareList_{suffix} *list, int64_t index, {c_elem} val, int line) {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "    if (index < 0 || (size_t)index >= list->len) {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "        aware_bounds_fail(\"List<{display_ty}>.set\", index, list->len, line);"
+        );
+        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "    list->data[(size_t)index] = val;");
+        let _ = writeln!(self.out, "}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline int64_t aware_list_{suffix}_len(const AwareList_{suffix} *list) {{"
+        );
+        let _ = writeln!(self.out, "    return (int64_t)list->len;");
+        let _ = writeln!(self.out, "}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline void aware_list_{suffix}_clear(AwareList_{suffix} *list) {{"
+        );
+        let _ = writeln!(self.out, "    list->len = 0u;");
+        let _ = writeln!(self.out, "}}\n");
     }
 
     fn emit_os_bridge_externs(&mut self) {
@@ -4395,6 +4550,97 @@ mod tests {
                 .is_some_and(|p| p.ends_with("os_bridge/win32/bin/SDL3.dll")),
             "expected SDL3.dll path, got: {:?}",
             opts.sdl3_dll_path
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_inferred_locals_and_nested_stack_value_structs() {
+        let (lock, bridge_mods) = bridge_fixture();
+        // Deliberately declare outer struct `Rect` BEFORE inner struct `Vec2`
+        // to verify topological C11 typedef ordering before function prototypes.
+        let src = r#"
+            struct Rect {
+                pos: Vec2,
+                size: Vec2,
+            }
+
+            struct Vec2 {
+                x: Float,
+                y: Float,
+            }
+
+            fn make_vec(x: Float, y: Float) -> Vec2 r [] w [] {
+                return Vec2 { x: x, y: y };
+            }
+
+            fn translate_and_scale(rect: Rect, dx: Float, dy: Float, scale: Float) -> Rect r [] w [] {
+                let mut out = rect;
+                out.pos.x += dx;
+                out.pos.y += dy;
+                out.size.x = out.size.x * scale;
+                out.size.y = out.size.y * scale;
+                return out;
+            }
+
+            fn main() -> Int r [] w [OsConsole] {
+                let count = 3;
+                let mut speed = 10.0;
+                speed += 5.0;
+                let dist = 12.0;
+                let hit = dist < 18.0;
+
+                let mut box_a = Rect {
+                    pos: make_vec(1.0, 2.0),
+                    size: Vec2 { x: 4.0, y: 5.0 },
+                };
+                box_a.pos.x = box_a.pos.x + (count as Float);
+
+                let box_b = translate_and_scale(box_a, 2.0, 3.0, 2.0);
+                // box_a.pos = (4, 2) -> box_b.pos = (6, 5), box_b.size = (8, 10)
+                // sum = 6 + 5 + 8 + 10 + 15 = 44
+                let total = box_b.pos.x + box_b.pos.y + box_b.size.x + box_b.size.y + speed;
+                if (hit) {
+                    os_log("struct_total", total as Int);
+                    return 0;
+                }
+                return 1;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/value_struct_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        // Verify topological C11 ordering: Vec2 must be emitted before Rect, and both before prototypes.
+        let vec2_pos = c_code
+            .find("} AwareStruct_Vec2;")
+            .expect("expected AwareStruct_Vec2 typedef");
+        let rect_pos = c_code
+            .find("} AwareStruct_Rect;")
+            .expect("expected AwareStruct_Rect typedef");
+        let proto_pos = c_code
+            .find("static AwareStruct_Rect aware_fn_translate_and_scale")
+            .expect("expected function prototype using AwareStruct_Rect");
+        assert!(
+            vec2_pos < rect_pos && rect_pos < proto_pos,
+            "expected topological order Vec2 < Rect < prototypes"
+        );
+
+        let bin_path = env::temp_dir().join(format!("awarec_value_struct_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] struct_total: 44"),
+            "expected struct_total: 44, got:\n{stdout}"
         );
     }
 }

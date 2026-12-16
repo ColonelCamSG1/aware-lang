@@ -818,7 +818,16 @@ impl Parser {
             None
         };
 
-        self.expect(&TokenKind::Eq, "expected '=' in let binding")?;
+        if !self.eat(&TokenKind::Eq) {
+            if ty.is_none() {
+                return Err(self.error_here(&format!(
+                    "cannot infer type for '{name}': untyped 'let' declaration requires an initializer ('= <expr>')"
+                )));
+            }
+            return Err(self.error_here(&format!(
+                "expected '=' after type annotation for '{name}': 'let' declarations require an initializer"
+            )));
+        }
         let value = self.parse_expr()?;
         let end_span = self
             .expect(&TokenKind::Semicolon, "expected ';' after let binding")?
@@ -1829,5 +1838,43 @@ mod tests {
         assert!(matches!(&prog.items[1], Item::Const(c) if c.name == "GRAVITY"));
         assert!(matches!(&prog.items[2], Item::Const(c) if c.name == "ENABLED"));
         assert!(matches!(&prog.items[3], Item::Const(c) if c.name == "TITLE"));
+    }
+
+    #[test]
+    fn parses_inferred_let_and_rejects_untyped_without_initializer() {
+        let ok_src = r#"
+            fn main() -> Int r [] w [] {
+                let x = 10;
+                let mut speed = 250.0;
+                let hit = speed > 18.0;
+                let explicit: Int = x;
+                if (hit) {
+                    return explicit;
+                }
+                return 0;
+            }
+        "#;
+        let prog = parse_src(ok_src).expect("should parse inferred and explicit let bindings");
+        if let Item::Fn(f) = &prog.items[0] {
+            assert!(matches!(&f.body.stmts[0], Stmt::Let { name, mutable: false, ty: None, .. } if name == "x"));
+            assert!(matches!(&f.body.stmts[1], Stmt::Let { name, mutable: true, ty: None, .. } if name == "speed"));
+            assert!(matches!(&f.body.stmts[2], Stmt::Let { name, mutable: false, ty: None, .. } if name == "hit"));
+            assert!(matches!(&f.body.stmts[3], Stmt::Let { name, mutable: false, ty: Some(Type::Int), .. } if name == "explicit"));
+        } else {
+            panic!("expected Fn");
+        }
+
+        let bad_untyped = r#"
+            fn main() -> Int r [] w [] {
+                let x;
+                return 0;
+            }
+        "#;
+        let err = parse_src(bad_untyped).unwrap_err();
+        assert!(
+            err.message.contains("cannot infer type for 'x'")
+                && err.message.contains("requires an initializer"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -1080,10 +1080,13 @@ impl<'a> Auditor<'a> {
         // Rule 6: Mandatory alive() Guards
         self.check_rule6_alive_guards();
 
-        // List<T> element type safety
+        // Struct & enum definition checks (duplicate fields, cyclic value containment)
+        self.check_struct_and_enum_defs();
+
+        // List<T>, local type inference, and expression type safety
         self.check_list_type_safety();
 
-        // Top-level const validation, immutability, and break/continue loop checks
+        // Top-level const validation, mutability checks, and break/continue loop checks
         self.check_consts_and_loop_control();
 
         // Rule 2: Unread Variables & Dead-End Writes
@@ -3210,6 +3213,14 @@ impl<'a> Auditor<'a> {
                 span,
                 ..
             } => {
+                if matches!(ty, Some(Type::Void)) {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!("local variable '{name}' cannot have type 'Void'"),
+                    );
+                }
                 if let Expr::ListNew { elem_ty, .. } = value {
                     match (ty, elem_ty) {
                         (None, None) => {
@@ -3246,17 +3257,39 @@ impl<'a> Auditor<'a> {
                     }
                 } else {
                     self.check_list_types_expr(value, env);
-                    if let (Some(ann), Some(inferred)) = (ty, env.infer_expr_type(value)) {
-                        if *ann != inferred {
+                    let inferred = env.infer_expr_type(value);
+                    match (ty, &inferred) {
+                        (Some(ann), Some(inf)) if ann != inf => {
                             self.push_error(
                                 AuditRule::TypeSafety,
                                 self.source_path.clone(),
                                 Some(*span),
                                 format!(
-                                    "type mismatch for '{name}': annotated '{ann}' but initializer has type '{inferred}'"
+                                    "type mismatch for '{name}': annotated '{ann}' but initializer has type '{inf}'"
                                 ),
                             );
                         }
+                        (None, None) => {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "cannot infer type for local variable '{name}' from initializer expression"
+                                ),
+                            );
+                        }
+                        (None, Some(Type::Void)) => {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "cannot bind 'Void' expression to local variable '{name}'"
+                                ),
+                            );
+                        }
+                        _ => {}
                     }
                 }
 
@@ -3273,25 +3306,54 @@ impl<'a> Auditor<'a> {
             } => {
                 self.check_list_types_expr(target, env);
                 self.check_list_types_expr(value, env);
-                if let Expr::FieldAccess { object, field, .. } = target {
-                    if let Some(Type::Named(sname)) = env.infer_expr_type(object) {
-                        if let Some(expected_ty) =
-                            self.struct_field_types.get(&(sname.clone(), field.clone()))
+                match target {
+                    Expr::Ident(var_name, _) => {
+                        if let (Some(expected_ty), Some(actual_ty)) =
+                            (env.lookup(var_name), env.infer_expr_type(value))
                         {
-                            if let Some(actual_ty) = env.infer_expr_type(value) {
-                                if actual_ty != *expected_ty {
-                                    self.push_error(
-                                        AuditRule::TypeSafety,
-                                        self.source_path.clone(),
-                                        Some(*span),
-                                        format!(
-                                            "type mismatch assigning to '{sname}.{field}': expected '{expected_ty}', found '{actual_ty}'"
-                                        ),
-                                    );
+                            if actual_ty != *expected_ty {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "type mismatch assigning to '{var_name}': expected '{expected_ty}', found '{actual_ty}'"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Expr::FieldAccess { object, field, .. } => {
+                        if root_ident_name(target).is_none() {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "cannot assign to field '{field}' of temporary expression"
+                                ),
+                            );
+                        }
+                        if let Some(Type::Named(sname)) = env.infer_expr_type(object) {
+                            if let Some(expected_ty) =
+                                self.struct_field_types.get(&(sname.clone(), field.clone()))
+                            {
+                                if let Some(actual_ty) = env.infer_expr_type(value) {
+                                    if actual_ty != *expected_ty {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "type mismatch assigning to '{sname}.{field}': expected '{expected_ty}', found '{actual_ty}'"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                    _ => {}
                 }
             }
             Stmt::IfAlive {
@@ -4294,6 +4356,109 @@ impl<'a> Auditor<'a> {
     }
 
     // ------------------------------------------------------------------------
+    // Struct & Enum Definition Validation (Duplicate Fields & Value Cycles)
+    // ------------------------------------------------------------------------
+
+    fn check_struct_and_enum_defs(&mut self) {
+        let mut type_deps: HashMap<String, Vec<(String, Span)>> = HashMap::new();
+        let mut type_order: Vec<String> = Vec::new();
+        let mut seen_types: HashSet<String> = HashSet::new();
+
+        for item in &self.program.items {
+            match item {
+                Item::Struct(s) => {
+                    let mut seen_fields = HashSet::new();
+                    let mut deps = Vec::new();
+                    for f in &s.fields {
+                        if !seen_fields.insert(f.name.clone()) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(f.span),
+                                format!("duplicate field '{}' in struct '{}'", f.name, s.name),
+                            );
+                        }
+                        collect_user_type_deps(&f.ty, &self.structs, &self.enums, f.span, &mut deps);
+                    }
+                    if seen_types.insert(s.name.clone()) {
+                        type_order.push(s.name.clone());
+                    }
+                    type_deps.insert(s.name.clone(), deps);
+                }
+                Item::Enum(e) => {
+                    let mut deps = Vec::new();
+                    for v in &e.variants {
+                        if let Some(pty) = &v.payload {
+                            collect_user_type_deps(pty, &self.structs, &self.enums, v.span, &mut deps);
+                        }
+                    }
+                    if seen_types.insert(e.name.clone()) {
+                        type_order.push(e.name.clone());
+                    }
+                    type_deps.insert(e.name.clone(), deps);
+                }
+                _ => {}
+            }
+        }
+
+        let mut color: HashMap<String, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
+        let mut stack: Vec<String> = Vec::new();
+        let mut reported_cycles: HashSet<String> = HashSet::new();
+
+        for name in &type_order {
+            if color.get(name).copied().unwrap_or(0) == 0 {
+                self.dfs_check_value_type_cycle(
+                    name,
+                    &type_deps,
+                    &mut color,
+                    &mut stack,
+                    &mut reported_cycles,
+                );
+            }
+        }
+    }
+
+    fn dfs_check_value_type_cycle(
+        &mut self,
+        node: &str,
+        type_deps: &HashMap<String, Vec<(String, Span)>>,
+        color: &mut HashMap<String, u8>,
+        stack: &mut Vec<String>,
+        reported: &mut HashSet<String>,
+    ) {
+        color.insert(node.to_string(), 1);
+        stack.push(node.to_string());
+
+        if let Some(deps) = type_deps.get(node) {
+            for (dep, span) in deps {
+                let state = color.get(dep).copied().unwrap_or(0);
+                if state == 1 {
+                    if let Some(pos) = stack.iter().position(|n| n == dep) {
+                        let mut chain: Vec<String> = stack[pos..].to_vec();
+                        chain.push(dep.clone());
+                        let key = chain.join(" -> ");
+                        if reported.insert(key.clone()) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "cyclic stack-allocated value type definition detected: {key}"
+                                ),
+                            );
+                        }
+                    }
+                } else if state == 0 {
+                    self.dfs_check_value_type_cycle(dep, type_deps, color, stack, reported);
+                }
+            }
+        }
+
+        stack.pop();
+        color.insert(node.to_string(), 2);
+    }
+
+    // ------------------------------------------------------------------------
     // Top-Level Const Validation, Immutability & Loop Control (break/continue)
     // ------------------------------------------------------------------------
 
@@ -4359,8 +4524,20 @@ impl<'a> Auditor<'a> {
             })
             .collect();
         for f in fns {
-            let mut locals: Vec<HashSet<String>> = vec![f.params.iter().map(|p| p.name.clone()).collect()];
-            self.check_loop_and_const_in_block(&f.body, 0, &mut locals);
+            let mut env = self.make_type_env(f);
+            let mut root_scope: HashMap<String, LocalBinding> = HashMap::new();
+            for p in &f.params {
+                root_scope.insert(
+                    p.name.clone(),
+                    LocalBinding {
+                        mutable: false,
+                        is_param: true,
+                        ty: Some(p.ty.clone()),
+                    },
+                );
+            }
+            let mut locals: Vec<HashMap<String, LocalBinding>> = vec![root_scope];
+            self.check_loop_and_const_in_block(&f.body, 0, &mut locals, &mut env);
         }
     }
 
@@ -4368,12 +4545,15 @@ impl<'a> Auditor<'a> {
         &mut self,
         block: &Block,
         loop_depth: usize,
-        locals: &mut Vec<HashSet<String>>,
+        locals: &mut Vec<HashMap<String, LocalBinding>>,
+        env: &mut TypeEnv,
     ) {
-        locals.push(HashSet::new());
+        locals.push(HashMap::new());
+        env.push_scope();
         for stmt in &block.stmts {
-            self.check_loop_and_const_in_stmt(stmt, loop_depth, locals);
+            self.check_loop_and_const_in_stmt(stmt, loop_depth, locals, env);
         }
+        env.pop_scope();
         locals.pop();
     }
 
@@ -4381,24 +4561,89 @@ impl<'a> Auditor<'a> {
         &mut self,
         stmt: &Stmt,
         loop_depth: usize,
-        locals: &mut Vec<HashSet<String>>,
+        locals: &mut Vec<HashMap<String, LocalBinding>>,
+        env: &mut TypeEnv,
     ) {
         match stmt {
-            Stmt::Let { name, .. } => {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = &resolved {
+                    env.insert(name.clone(), t.clone());
+                }
                 if let Some(top) = locals.last_mut() {
-                    top.insert(name.clone());
+                    top.insert(
+                        name.clone(),
+                        LocalBinding {
+                            mutable: *mutable,
+                            is_param: false,
+                            ty: resolved,
+                        },
+                    );
                 }
             }
             Stmt::Assign { target, span, .. } => {
                 if let Some(root) = root_ident_name(target) {
-                    let is_shadowed = locals.iter().any(|s| s.contains(root));
-                    if !is_shadowed && self.const_types.contains_key(root) {
-                        self.push_error(
-                            AuditRule::TypeSafety,
-                            self.source_path.clone(),
-                            Some(*span),
-                            format!("cannot assign to immutable constant '{root}'"),
-                        );
+                    let binding = locals.iter().rev().find_map(|s| s.get(root)).cloned();
+                    match binding {
+                        None => {
+                            if self.const_types.contains_key(root) {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!("cannot assign to immutable constant '{root}'"),
+                                );
+                            }
+                        }
+                        Some(b) => match target {
+                            Expr::Ident(_, _) => {
+                                if !b.mutable {
+                                    let msg = if b.is_param {
+                                        format!("cannot assign to immutable parameter '{root}'")
+                                    } else {
+                                        format!(
+                                            "cannot assign to immutable binding '{root}'; declare it with 'let mut {root}'"
+                                        )
+                                    };
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        msg,
+                                    );
+                                }
+                            }
+                            Expr::FieldAccess { .. } => {
+                                let is_value_struct = matches!(
+                                    &b.ty,
+                                    Some(Type::Named(sname)) if self.structs.contains_key(sname)
+                                );
+                                if is_value_struct && !b.mutable {
+                                    let msg = if b.is_param {
+                                        format!(
+                                            "cannot mutate field of immutable struct parameter '{root}'"
+                                        )
+                                    } else {
+                                        format!(
+                                            "cannot mutate field of immutable struct binding '{root}'; declare it with 'let mut {root}'"
+                                        )
+                                    };
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        msg,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        },
                     }
                 }
             }
@@ -4423,13 +4668,25 @@ impl<'a> Auditor<'a> {
                 }
             }
             Stmt::While { body, .. } => {
-                self.check_loop_and_const_in_block(body, loop_depth + 1, locals);
+                self.check_loop_and_const_in_block(body, loop_depth + 1, locals, env);
             }
             Stmt::ForRange { var, body, .. } => {
-                locals.push(HashSet::from([var.clone()]));
+                let mut scope = HashMap::new();
+                scope.insert(
+                    var.clone(),
+                    LocalBinding {
+                        mutable: false,
+                        is_param: false,
+                        ty: Some(Type::Int),
+                    },
+                );
+                locals.push(scope);
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
                 for s in &body.stmts {
-                    self.check_loop_and_const_in_stmt(s, loop_depth + 1, locals);
+                    self.check_loop_and_const_in_stmt(s, loop_depth + 1, locals, env);
                 }
+                env.pop_scope();
                 locals.pop();
             }
             Stmt::IfAlive {
@@ -4437,37 +4694,53 @@ impl<'a> Auditor<'a> {
                 else_branch,
                 ..
             } => {
-                self.check_loop_and_const_in_block(then_branch, loop_depth, locals);
-                self.check_loop_and_const_in_block(else_branch, loop_depth, locals);
+                self.check_loop_and_const_in_block(then_branch, loop_depth, locals, env);
+                self.check_loop_and_const_in_block(else_branch, loop_depth, locals, env);
             }
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                self.check_loop_and_const_in_block(then_branch, loop_depth, locals);
+                self.check_loop_and_const_in_block(then_branch, loop_depth, locals, env);
                 if let Some(eb) = else_branch {
                     match eb {
                         ElseBranch::Block(b) => {
-                            self.check_loop_and_const_in_block(b, loop_depth, locals)
+                            self.check_loop_and_const_in_block(b, loop_depth, locals, env)
                         }
                         ElseBranch::If(nested) => {
-                            self.check_loop_and_const_in_stmt(nested, loop_depth, locals)
+                            self.check_loop_and_const_in_stmt(nested, loop_depth, locals, env)
                         }
                     }
                 }
             }
             Stmt::Match { arms, .. } => {
                 for arm in arms {
-                    let mut scope = HashSet::new();
+                    let mut scope = HashMap::new();
+                    env.push_scope();
                     if let Some(binding) = &arm.binding {
-                        scope.insert(binding.clone());
+                        let pty = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                            .and_then(|o| o.clone());
+                        if let Some(t) = &pty {
+                            env.insert(binding.clone(), t.clone());
+                        }
+                        scope.insert(
+                            binding.clone(),
+                            LocalBinding {
+                                mutable: false,
+                                is_param: false,
+                                ty: pty,
+                            },
+                        );
                     }
                     locals.push(scope);
                     for s in &arm.body.stmts {
-                        self.check_loop_and_const_in_stmt(s, loop_depth, locals);
+                        self.check_loop_and_const_in_stmt(s, loop_depth, locals, env);
                     }
                     locals.pop();
+                    env.pop_scope();
                 }
             }
             Stmt::TryCatch {
@@ -4476,17 +4749,27 @@ impl<'a> Auditor<'a> {
                 catch_block,
                 ..
             } => {
-                self.check_loop_and_const_in_block(try_block, loop_depth, locals);
+                self.check_loop_and_const_in_block(try_block, loop_depth, locals, env);
                 if let Some(cb) = catch_block {
-                    let mut scope = HashSet::new();
+                    let mut scope = HashMap::new();
+                    env.push_scope();
                     if let Some(binding) = catch_binding {
-                        scope.insert(binding.clone());
+                        env.insert(binding.clone(), Type::String);
+                        scope.insert(
+                            binding.clone(),
+                            LocalBinding {
+                                mutable: false,
+                                is_param: false,
+                                ty: Some(Type::String),
+                            },
+                        );
                     }
                     locals.push(scope);
                     for s in &cb.stmts {
-                        self.check_loop_and_const_in_stmt(s, loop_depth, locals);
+                        self.check_loop_and_const_in_stmt(s, loop_depth, locals, env);
                     }
                     locals.pop();
+                    env.pop_scope();
                 }
             }
             Stmt::Return { .. } | Stmt::Fail { .. } | Stmt::Expr { .. } => {}
@@ -4582,6 +4865,31 @@ impl<'a> Auditor<'a> {
             | Stmt::Fail { .. }
             | Stmt::Expr { .. } => {}
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalBinding {
+    mutable: bool,
+    is_param: bool,
+    ty: Option<Type>,
+}
+
+fn collect_user_type_deps(
+    ty: &Type,
+    structs: &HashMap<String, &StructDecl>,
+    enums: &HashMap<String, &EnumDecl>,
+    span: Span,
+    out: &mut Vec<(String, Span)>,
+) {
+    match ty {
+        Type::Named(name) => {
+            if structs.contains_key(name) || enums.contains_key(name) {
+                out.push((name.clone(), span));
+            }
+        }
+        Type::List(inner) => collect_user_type_deps(inner, structs, enums, span, out),
+        _ => {}
     }
 }
 
@@ -4870,7 +5178,7 @@ impl FieldKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum WriteKey {
     Local(VarId),
-    StructField(VarId, String, String),
+    StructField(VarId, Vec<(String, String)>),
     Field(FieldKey),
 }
 
@@ -5079,7 +5387,7 @@ impl<'a> LivenessTracker<'a> {
                 state.live.remove(&WriteKey::Local(vid));
                 state
                     .live
-                    .retain(|k, _| !matches!(k, WriteKey::StructField(v, _, _) if *v == vid));
+                    .retain(|k, _| !matches!(k, WriteKey::StructField(v, _) if *v == vid));
             }
         }
     }
@@ -5127,7 +5435,7 @@ impl<'a> LivenessTracker<'a> {
                             *fspan,
                         );
                         state.live.insert(
-                            WriteKey::StructField(vid, sname.clone(), fname.clone()),
+                            WriteKey::StructField(vid, vec![(sname.clone(), fname.clone())]),
                             HashSet::from([fwid]),
                         );
                     }
@@ -5180,38 +5488,38 @@ impl<'a> LivenessTracker<'a> {
                         }
                     }
                     _ => {
-                        // Check user struct field assignment: `entry.field = value;`
-                        if let Expr::FieldAccess { object, field, .. } = target {
-                            if let Expr::Ident(var_name, _) = object.as_ref() {
-                                if let Some(Type::Named(sname)) = self.type_env.lookup(var_name).cloned()
-                                {
-                                    if self.structs.contains_key(&sname) {
-                                        let vid = self.lookup_var(var_name);
-                                        if *op != AssignOp::Assign {
-                                            if let Some(v) = vid {
-                                                self.mark_struct_field_read(v, &sname, field, state);
-                                            }
-                                        }
-                                        self.analyze_expr(value, state);
-                                        if let Some(v) = vid {
-                                            let wid = self.alloc_write(
-                                                WriteOrigin::StructFieldAssign {
-                                                    var_id: v,
-                                                    var_name: var_name.clone(),
-                                                    struct_name: sname.clone(),
-                                                    field: field.clone(),
-                                                },
-                                                *span,
-                                            );
-                                            state.live.insert(
-                                                WriteKey::StructField(v, sname, field.clone()),
-                                                HashSet::from([wid]),
-                                            );
-                                        }
-                                        return;
-                                    }
-                                }
+                        // Check user struct field assignment (direct `v.x = ...` or nested `r.pos.x = ...`)
+                        if let Some((vid, var_name, path)) = self.resolve_struct_field_chain(target) {
+                            if *op != AssignOp::Assign {
+                                self.mark_struct_path_read(vid, &path, state);
                             }
+                            self.analyze_expr(value, state);
+                            // Overwriting a struct field (e.g. `r.pos = ...`) also overwrites any live
+                            // nested descendant writes under that prefix (e.g. `r.pos.x`).
+                            state.live.retain(|k, _| {
+                                !matches!(
+                                    k,
+                                    WriteKey::StructField(v, existing_path)
+                                        if *v == vid
+                                            && existing_path.len() >= path.len()
+                                            && existing_path.starts_with(&path)
+                                )
+                            });
+                            let (leaf_struct, leaf_field) = path.last().unwrap().clone();
+                            let wid = self.alloc_write(
+                                WriteOrigin::StructFieldAssign {
+                                    var_id: vid,
+                                    var_name,
+                                    struct_name: leaf_struct,
+                                    field: leaf_field,
+                                },
+                                *span,
+                            );
+                            state.live.insert(
+                                WriteKey::StructField(vid, path),
+                                HashSet::from([wid]),
+                            );
+                            return;
                         }
 
                         // Component field assignment (e.g., Position[0].x = ..., proj.vx = ..., Health.hp = ...)
@@ -5332,7 +5640,7 @@ impl<'a> LivenessTracker<'a> {
                     for popped_vid in popped.into_values() {
                         loop_entry.live.remove(&WriteKey::Local(popped_vid));
                         loop_entry.live.retain(
-                            |k, _| !matches!(k, WriteKey::StructField(v, _, _) if *v == popped_vid),
+                            |k, _| !matches!(k, WriteKey::StructField(v, _) if *v == popped_vid),
                         );
                     }
                 }
@@ -5373,7 +5681,7 @@ impl<'a> LivenessTracker<'a> {
                         for vid in popped.into_values() {
                             arm_state.live.remove(&WriteKey::Local(vid));
                             arm_state.live.retain(
-                                |k, _| !matches!(k, WriteKey::StructField(v, _, _) if *v == vid),
+                                |k, _| !matches!(k, WriteKey::StructField(v, _) if *v == vid),
                             );
                         }
                     }
@@ -5489,10 +5797,12 @@ impl<'a> LivenessTracker<'a> {
                     // Passing/returning a whole struct value escapes its currently live fields.
                     let mut escaped_fields: Vec<(String, String, WriteId)> = Vec::new();
                     for (k, wids) in &state.live {
-                        if let WriteKey::StructField(v, sname, fname) = k {
+                        if let WriteKey::StructField(v, path) = k {
                             if *v == vid {
-                                for &wid in wids {
-                                    escaped_fields.push((sname.clone(), fname.clone(), wid));
+                                if let Some((sname, fname)) = path.last() {
+                                    for &wid in wids {
+                                        escaped_fields.push((sname.clone(), fname.clone(), wid));
+                                    }
                                 }
                             }
                         }
@@ -5512,17 +5822,12 @@ impl<'a> LivenessTracker<'a> {
                 }
             }
             Expr::FieldAccess { object, field, .. } => {
-                // Check user struct field read first (local var or chained expression like `logs.get(i).raw`)
-                if let Expr::Ident(var_name, _) = object.as_ref() {
-                    if let Some(Type::Named(sname)) = self.type_env.lookup(var_name).cloned() {
-                        if self.structs.contains_key(&sname) {
-                            if let Some(vid) = self.lookup_var(var_name) {
-                                self.mark_struct_field_read(vid, &sname, field, state);
-                            }
-                            return;
-                        }
-                    }
-                } else if let Some(Type::Named(sname)) = self.type_env.infer_expr_type(object) {
+                // Check user struct field read first (local var, nested chain `r.pos.x`, or expression `logs.get(i).raw`)
+                if let Some((vid, _, path)) = self.resolve_struct_field_chain(expr) {
+                    self.mark_struct_path_read(vid, &path, state);
+                    return;
+                }
+                if let Some(Type::Named(sname)) = self.type_env.infer_expr_type(object) {
                     if self.structs.contains_key(&sname) {
                         self.struct_field_reads.insert((sname, field.clone()));
                         self.analyze_expr(object, state);
@@ -5644,22 +5949,73 @@ impl<'a> LivenessTracker<'a> {
         }
     }
 
-    fn mark_struct_field_read(
+    fn resolve_struct_field_chain(
+        &self,
+        expr: &Expr,
+    ) -> Option<(VarId, String, Vec<(String, String)>)> {
+        let mut rev_fields: Vec<String> = Vec::new();
+        let mut cur = expr;
+        while let Expr::FieldAccess { object, field, .. } = cur {
+            rev_fields.push(field.clone());
+            cur = object.as_ref();
+        }
+        if rev_fields.is_empty() {
+            return None;
+        }
+        let Expr::Ident(root_name, _) = cur else {
+            return None;
+        };
+        let vid = self.lookup_var(root_name)?;
+        let Some(mut cur_ty) = self.type_env.lookup(root_name).cloned() else {
+            return None;
+        };
+        rev_fields.reverse();
+        let mut chain = Vec::with_capacity(rev_fields.len());
+        for fname in rev_fields {
+            let Type::Named(sname) = cur_ty else {
+                return None;
+            };
+            if !self.structs.contains_key(&sname) {
+                return None;
+            }
+            let next_ty = self
+                .type_env
+                .struct_field_types
+                .get(&(sname.clone(), fname.clone()))
+                .cloned();
+            chain.push((sname, fname));
+            if let Some(nt) = next_ty {
+                cur_ty = nt;
+            } else {
+                break;
+            }
+        }
+        if chain.is_empty() {
+            None
+        } else {
+            Some((vid, root_name.clone(), chain))
+        }
+    }
+
+    fn mark_struct_path_read(
         &mut self,
         vid: VarId,
-        struct_name: &str,
-        field: &str,
+        path: &[(String, String)],
         state: &FlowState,
     ) {
         self.ever_read_vars.insert(vid);
         if let Some(wids) = state.live.get(&WriteKey::Local(vid)) {
             self.used_writes.extend(wids.iter().copied());
         }
-        self.struct_field_reads
-            .insert((struct_name.to_string(), field.to_string()));
-        let key = WriteKey::StructField(vid, struct_name.to_string(), field.to_string());
-        if let Some(wids) = state.live.get(&key) {
-            self.used_writes.extend(wids.iter().copied());
+        for (sname, fname) in path {
+            self.struct_field_reads.insert((sname.clone(), fname.clone()));
+        }
+        for (k, wids) in &state.live {
+            if let WriteKey::StructField(v, k_path) = k {
+                if *v == vid && (path.starts_with(k_path) || k_path.starts_with(path)) {
+                    self.used_writes.extend(wids.iter().copied());
+                }
+            }
         }
     }
 
@@ -7575,6 +7931,136 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.message.contains("BAD_TY") && e.message.contains("type mismatch")),
             "expected const type mismatch error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn local_type_inference_and_stack_value_struct_rules() {
+        // 1. Valid inferred bindings + nested value structs declared out-of-order + mutation on `let mut`
+        //    with strictly empty `r [] w []` contracts.
+        let ok_src = r#"
+            struct HitBox {
+                pos: Vec2,
+                size: Vec2,
+            }
+
+            struct Vec2 {
+                x: Float,
+                y: Float,
+            }
+
+            fn shift_box(b: HitBox, dx: Float) -> HitBox r [] w [] {
+                let mut moved = b;
+                moved.pos.x = moved.pos.x + dx;
+                return moved;
+            }
+
+            fn main() -> Int r [] w [] {
+                let x = 10;
+                let mut speed = 250.0;
+                speed = speed + (x as Float);
+                let dist = 12.5;
+                let hit = dist < 18.0;
+
+                let mut box_a = HitBox {
+                    pos: Vec2 { x: 1.0, y: 2.0 },
+                    size: Vec2 { x: 4.0, y: 5.0 },
+                };
+                box_a.pos.x += 3.0;
+                let box_b = shift_box(box_a, 2.0);
+                let total = box_b.pos.x + box_b.pos.y + box_b.size.x + box_b.size.y + speed;
+                if (hit) {
+                    return total as Int;
+                }
+                return 0;
+            }
+        "#;
+        audit_in_memory("game/infer_struct_ok.aware", &parse(ok_src), None, &[])
+            .expect("inferred locals and nested value structs should pass Stage 3");
+
+        // 2. Reject immutable struct field mutation, immutable scalar reassignment,
+        //    assignment type mismatch on inferred binding, and cyclic value structs.
+        let bad_src = r#"
+            struct NodeA {
+                b: NodeB,
+            }
+
+            struct NodeB {
+                a: NodeA,
+            }
+
+            struct Vec2 {
+                x: Float,
+                y: Float,
+            }
+
+            fn main() -> Int r [] w [] {
+                let count = 10;
+                count = 20;
+                let mut speed = 250.0;
+                speed = "fast";
+                let v = Vec2 { x: 1.0, y: 2.0 };
+                v.x = 3.0;
+                return count + (v.x + v.y + speed) as Int;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/infer_struct_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("cyclic stack-allocated value type")
+                    && e.message.contains("NodeA")
+                    && e.message.contains("NodeB")
+            }),
+            "expected cyclic value struct error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("cannot assign to immutable binding 'count'")
+            }),
+            "expected immutable binding assignment error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("type mismatch assigning to 'speed'")
+            }),
+            "expected inferred binding type mismatch error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("cannot mutate field of immutable struct binding 'v'")
+            }),
+            "expected immutable struct field mutation error, got: {errs:?}"
+        );
+
+        // 3. Reject dead-end nested struct field write
+        let dead_nested = r#"
+            struct Vec2 {
+                x: Float,
+                y: Float,
+            }
+
+            struct Box2D {
+                pos: Vec2,
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut b = Box2D { pos: Vec2 { x: 1.0, y: 2.0 } };
+                b.pos.x = 9.0;
+                return b.pos.y as Int;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/nested_dead.aware", &parse(dead_nested), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite && e.message.contains("Vec2.x")
+            }),
+            "expected dead-end write error for nested field Vec2.x, got: {errs:?}"
         );
     }
 }

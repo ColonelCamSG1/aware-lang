@@ -33,6 +33,16 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 
 User-defined `comp`, `lease comp`, `struct`, and `enum` names are valid type identifiers.
 
+### Local Type Inference (`let` / `let mut`)
+The `: Type` annotation is optional on local `let` and `let mut` bindings whenever an initializer expression is provided; Stage 3 infers the binding's static type from the right-hand side:
+```aware
+let x = 10;              // inferred Int
+let mut speed = 250.0;   // inferred Float
+let hit = dist < 18.0;   // inferred Bool
+let pos = Vec2 { x: 1.0, y: 2.0 }; // inferred Vec2
+```
+Explicit type annotations (`let x: Int = 10;`) remain valid and are type-checked against the initializer. Untyped declarations without an initializer (e.g., `let x;`) and reassigning or mutating an immutable `let` binding without `mut` are **hard compile errors**.
+
 ### Explicit Numeric Casts (`as Int`, `as Float`)
 Aware forbids implicit lossy coercions and provides explicit numeric casts between `Int` and `Float`:
 - `expr as Int` lowers directly to `(int64_t)(expr)` (truncating toward zero).
@@ -78,7 +88,7 @@ Constants are strictly immutable (assigning to a `const` is a **hard compile err
 
 ## 3. Data & Memory Model
 
-Aware rejects arbitrary heap-allocated object graphs in favor of two explicit, cache-friendly memory structures.
+Aware rejects arbitrary heap-allocated object graphs in favor of three explicit, cache-friendly memory structures: packed SoA `comp` tables, timing-wheel `lease comp` pools, and stack-allocated value `struct`s.
 
 ### 3.1 `comp` Declarations (Packed SoA Arrays)
 Standard components store dense entity data in packed Structure-of-Arrays (SoA) tables for linear iteration and predictable cache locality. The keyword is strictly `comp`.
@@ -116,6 +126,32 @@ if alive(bullet) {
 ```
 
 Omitting the `else` branch or accessing a lease handle outside an `if alive(...)` live branch is a **hard compile error**.
+
+### 3.3 Stack-Allocated Value `struct`s
+Plain data records (vectors, bounding boxes, colors, hit results) are declared with `struct` and live purely on the stack with zero heap allocations:
+
+```aware
+struct Vec2 {
+    x: Float,
+    y: Float,
+}
+
+struct HitBox {
+    pos: Vec2,
+    size: Vec2,
+}
+
+fn translate(b: HitBox, dx: Float, dy: Float) -> HitBox r [] w [] {
+    let mut moved = b;
+    moved.pos.x += dx;
+    moved.pos.y += dy;
+    return moved;
+}
+```
+
+- **Zero Contract Overhead (`r [] w []`):** Unlike global SoA `comp` tables, constructing, reading, passing/returning by value, or mutating local `struct` values requires **no** `r [...]` or `w [...]` contract permissions.
+- **Mutability & Nesting:** Value `struct`s support arbitrarily nested `struct` fields (`moved.pos.x`), field reads (`v.x`), and field mutation on `let mut` bindings (`v.x = 3.0;`). Mutating a field of an immutable `let` struct binding or declaring cyclic value structs is a **hard compile error**.
+- **C11 Lowering:** Every `struct` lowers directly to a topologically ordered C11 `typedef struct { ... } AwareStruct_<Name>;` emitted ahead of SoA tables and function prototypes, so nested structs compile cleanly regardless of declaration order.
 
 ---
 
