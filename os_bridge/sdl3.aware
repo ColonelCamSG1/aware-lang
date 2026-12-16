@@ -1,4 +1,4 @@
-// Zone 1: Official SDL3 OS bridge bindings for Display, Input, and Audio.
+// Zone 1: Official SDL3 OS bridge bindings for Display, Input, Audio, and Time.
 // Backed by os_bridge/sdl3_bridge.c and linked against -lSDL3.
 // Every function enforces explicit Aware r/w contracts pinned in bridge.lock.
 
@@ -10,6 +10,23 @@ extern fn aware_sdl_display_draw_rect(
     y: Int,
     width: Int,
     height: Int,
+    red: Int,
+    green: Int,
+    blue: Int
+) -> Void r [] w [Display];
+extern fn aware_sdl_display_load_bmp(path: String) -> Int r [] w [Display];
+extern fn aware_sdl_display_draw_texture(
+    id: Int,
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int
+) -> Void r [] w [Display];
+extern fn aware_sdl_display_free_texture(id: Int) -> Void r [] w [Display];
+extern fn aware_sdl_display_draw_text(
+    text: String,
+    x: Int,
+    y: Int,
     red: Int,
     green: Int,
     blue: Int
@@ -26,7 +43,11 @@ extern fn aware_sdl_input_mouse_down(button: Int) -> Int r [Input] w [];
 extern fn aware_sdl_audio_beep(freq: Int, duration_ms: Int) -> Int r [] w [Audio];
 extern fn aware_sdl_audio_play_wav(path: String) -> Int r [] w [Audio];
 
-// --- Window & 2D Display (w [Display]) ---
+extern fn aware_sdl_time_ticks_ms() -> Int r [Time] w [];
+extern fn aware_sdl_time_delta() -> Float r [Time] w [];
+extern fn aware_sdl_time_sleep_ms(ms: Int) -> Void r [Time] w [];
+
+// --- Window, Shapes, Textures & Text (w [Display]) ---
 
 fn display_open(title: String, width: Int, height: Int) -> Int r [] w [Display] {
     let ok: Int = aware_sdl_display_open(title, width, height);
@@ -47,6 +68,36 @@ fn display_draw_rect(
     blue: Int
 ) -> Void r [] w [Display] {
     aware_sdl_display_draw_rect(x, y, width, height, red, green, blue);
+}
+
+fn display_load_bmp(path: String) -> Int r [] w [Display] {
+    let id: Int = aware_sdl_display_load_bmp(path);
+    return id;
+}
+
+fn display_draw_texture(
+    id: Int,
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int
+) -> Void r [] w [Display] {
+    aware_sdl_display_draw_texture(id, x, y, width, height);
+}
+
+fn display_free_texture(id: Int) -> Void r [] w [Display] {
+    aware_sdl_display_free_texture(id);
+}
+
+fn display_draw_text(
+    text: String,
+    x: Int,
+    y: Int,
+    red: Int,
+    green: Int,
+    blue: Int
+) -> Void r [] w [Display] {
+    aware_sdl_display_draw_text(text, x, y, red, green, blue);
 }
 
 fn display_present() -> Void r [] w [Display] {
@@ -94,4 +145,20 @@ fn audio_beep(freq: Int, duration_ms: Int) -> Int r [] w [Audio] {
 fn audio_play_wav(path: String) -> Int r [] w [Audio] {
     let ok: Int = aware_sdl_audio_play_wav(path);
     return ok;
+}
+
+// --- Frame Timing (r [Time]) ---
+
+fn time_ticks_ms() -> Int r [Time] w [] {
+    let ms: Int = aware_sdl_time_ticks_ms();
+    return ms;
+}
+
+fn time_delta() -> Float r [Time] w [] {
+    let dt: Float = aware_sdl_time_delta();
+    return dt;
+}
+
+fn time_sleep_ms(ms: Int) -> Void r [Time] w [] {
+    aware_sdl_time_sleep_ms(ms);
 }

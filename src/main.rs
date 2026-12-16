@@ -102,11 +102,24 @@ fn main() -> Int r [Health, OsFs] w [Health, OsConsole, OsFs] {
 }
 "#;
 
+fn version_string() -> &'static str {
+    concat!("awarec ", env!("CARGO_PKG_VERSION"))
+}
+
+fn has_version_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--version" || arg == "-V")
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         print_usage();
         process::exit(1);
+    }
+
+    if has_version_flag(&args) {
+        println!("{}", version_string());
+        return;
     }
 
     match args[0].as_str() {
@@ -495,6 +508,7 @@ fn compile_command(args: &[String]) {
 
 fn print_usage() {
     eprintln!("Usage:");
+    eprintln!("  awarec --version | -V");
     eprintln!("  awarec init <dir>");
     eprintln!("  awarec lock [dir]");
     eprintln!("  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]");
@@ -553,5 +567,16 @@ mod tests {
             .expect("project should still pass Stage 3 after awarec lock");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_flag_detection_and_format() {
+        assert_eq!(
+            version_string(),
+            format!("awarec {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(has_version_flag(&["--version".to_string()]));
+        assert!(has_version_flag(&["-V".to_string()]));
+        assert!(!has_version_flag(&["test.aware".to_string()]));
     }
 }

@@ -1,5 +1,6 @@
 // Official SDL3 Bridge Demo for Aware
 // Opens a 640x480 window, moves a colored rectangle with Arrow keys or WASD,
+// displays live FPS / frame-time HUD text via time_delta() + display_draw_text(),
 // triggers a beep on Space/Left-Click, and exits cleanly on Escape or window close.
 // Run interactively: `./sdl_test`
 // Run headless smoke check: `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./sdl_test --smoke`
@@ -15,7 +16,32 @@ comp PlayerRect {
     speed: Int,
 }
 
-fn update_player() -> Void r [PlayerRect, Input] w [PlayerRect, Audio] {
+comp FrameStats {
+    dt_ms: Int,
+    fps: Int,
+    ticks_ms: Int,
+}
+
+fn dt_seconds_to_ms(dt: Float) -> Int r [] w [] {
+    let mut ms: Int = 0;
+    let mut acc: Float = 0.0;
+    while (acc + 0.001 <= dt && ms < 250) {
+        acc += 0.001;
+        ms += 1;
+    }
+    return ms;
+}
+
+fn update_player(dt: Float) -> Void r [PlayerRect, Input, Time] w [PlayerRect, FrameStats, Audio] {
+    let dt_ms: Int = dt_seconds_to_ms(dt);
+    let mut fps: Int = 60;
+    if (dt_ms > 0) {
+        fps = 1000 / dt_ms;
+    }
+    FrameStats[0].dt_ms = dt_ms;
+    FrameStats[0].fps = fps;
+    FrameStats[0].ticks_ms = time_ticks_ms();
+
     // SDL3 Scancodes: Right=79, Left=80, Down=81, Up=82, W=26, A=4, S=22, D=7, Space=44
     let step: Int = PlayerRect[0].speed;
     let mut dx: Int = 0;
@@ -59,7 +85,7 @@ fn update_player() -> Void r [PlayerRect, Input] w [PlayerRect, Audio] {
     }
 }
 
-fn render_frame() -> Void r [PlayerRect] w [Display] {
+fn render_frame() -> Void r [PlayerRect, FrameStats] w [Display] {
     display_clear(24, 28, 40);
     display_draw_rect(
         PlayerRect[0].x,
@@ -70,10 +96,16 @@ fn render_frame() -> Void r [PlayerRect] w [Display] {
         210,
         140
     );
+
+    let hud: String = "FPS: " + int_to_str(FrameStats[0].fps)
+        + "  dt: " + int_to_str(FrameStats[0].dt_ms) + "ms"
+        + "  t: " + int_to_str(FrameStats[0].ticks_ms) + "ms";
+    display_draw_text(hud, 16, 16, 235, 240, 250);
+    display_draw_text("Arrows/WASD: Move | Space/Click: Beep | Esc: Quit", 16, 36, 160, 180, 200);
     display_present();
 }
 
-fn main() -> Int r [PlayerRect, Input, OsProc] w [PlayerRect, Display, Audio, OsConsole] {
+fn main() -> Int r [PlayerRect, FrameStats, Input, Time, OsProc] w [PlayerRect, FrameStats, Display, Audio, OsConsole] {
     let mut smoke_mode: Bool = false;
     if (cli_argc() > 1) {
         if (cli_argv(1) == "--smoke") {
@@ -96,13 +128,14 @@ fn main() -> Int r [PlayerRect, Input, OsProc] w [PlayerRect, Display, Audio, Os
     let mut frames: Int = 0;
 
     while (running) {
+        let dt: Float = time_delta();
         let quit_req: Int = input_poll();
         // SDL_SCANCODE_ESCAPE == 41
         if (quit_req == 1 || input_key_down(41) == 1) {
             running = false;
         }
 
-        update_player();
+        update_player(dt);
         render_frame();
         frames += 1;
 
@@ -113,5 +146,7 @@ fn main() -> Int r [PlayerRect, Input, OsProc] w [PlayerRect, Display, Audio, Os
 
     display_close();
     os_log("sdl3_frames_rendered", frames);
+    os_log("sdl3_last_dt_ms", FrameStats[0].dt_ms);
+    os_log("sdl3_last_fps", FrameStats[0].fps);
     return 0;
 }

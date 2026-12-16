@@ -1,6 +1,7 @@
 /* Aware Official SDL3 OS Bridge Implementation (Zone 1)
- * Wraps SDL3 window/renderer management, input polling, and audio streams behind
- * simple deterministic functions with zero SDL boilerplate in game code.
+ * Wraps SDL3 window/renderer management, fixed-table textures, debug text,
+ * input polling, audio streams, and frame timing behind simple deterministic
+ * functions with zero SDL boilerplate in game code.
  */
 #include "sdl3_bridge.h"
 
@@ -15,8 +16,11 @@
 #define AWARE_PI 3.14159265358979323846
 #endif
 
+#define AWARE_SDL_MAX_TEXTURES 256
+
 static SDL_Window *g_window = NULL;
 static SDL_Renderer *g_renderer = NULL;
+static SDL_Texture *g_textures[AWARE_SDL_MAX_TEXTURES];
 static SDL_AudioStream *g_beep_stream = NULL;
 static SDL_AudioStream *g_wav_stream = NULL;
 static bool g_quit_requested = false;
@@ -24,6 +28,9 @@ static bool g_vsync_enabled = false;
 static float g_mouse_x = 0.0f;
 static float g_mouse_y = 0.0f;
 static SDL_MouseButtonFlags g_mouse_buttons = 0u;
+
+static Uint64 g_last_delta_ns = 0u;
+static bool g_has_delta_stamp = false;
 
 static Uint8 clamp_u8(int64_t v) {
     if (v < 0) {
@@ -45,6 +52,15 @@ static char *dup_aware_str(AwareString s) {
     }
     buf[s.len] = '\0';
     return buf;
+}
+
+static void destroy_all_textures(void) {
+    for (int i = 0; i < AWARE_SDL_MAX_TEXTURES; ++i) {
+        if (g_textures[i] != NULL) {
+            SDL_DestroyTexture(g_textures[i]);
+            g_textures[i] = NULL;
+        }
+    }
 }
 
 /* === Display (w [Display]) === */
@@ -81,6 +97,8 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
 
     g_vsync_enabled = SDL_SetRenderVSync(g_renderer, 1);
     g_quit_requested = false;
+    g_last_delta_ns = SDL_GetTicksNS();
+    g_has_delta_stamp = false;
     return 1;
 }
 
@@ -113,6 +131,102 @@ void aware_sdl_display_draw_rect(
     SDL_RenderFillRect(g_renderer, &rect);
 }
 
+int64_t aware_sdl_display_load_bmp(AwareString path) {
+    if (g_renderer == NULL) {
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < AWARE_SDL_MAX_TEXTURES; ++i) {
+        if (g_textures[i] == NULL) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        fprintf(stderr, "aware sdl3: texture table full (max %d)\n", AWARE_SDL_MAX_TEXTURES);
+        return -1;
+    }
+
+    char *cpath = dup_aware_str(path);
+    if (cpath == NULL) {
+        return -1;
+    }
+
+    SDL_Surface *surface = SDL_LoadBMP(cpath);
+    free(cpath);
+    if (surface == NULL) {
+        fprintf(stderr, "aware sdl3: SDL_LoadBMP failed: %s\n", SDL_GetError());
+        return -1;
+    }
+
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surface);
+    SDL_DestroySurface(surface);
+    if (tex == NULL) {
+        fprintf(
+            stderr,
+            "aware sdl3: SDL_CreateTextureFromSurface failed: %s\n",
+            SDL_GetError()
+        );
+        return -1;
+    }
+
+    g_textures[slot] = tex;
+    return (int64_t)slot;
+}
+
+void aware_sdl_display_draw_texture(
+    int64_t id,
+    int64_t x,
+    int64_t y,
+    int64_t width,
+    int64_t height
+) {
+    if (g_renderer == NULL || id < 0 || id >= AWARE_SDL_MAX_TEXTURES) {
+        return;
+    }
+    SDL_Texture *tex = g_textures[id];
+    if (tex == NULL) {
+        return;
+    }
+    SDL_FRect dst;
+    dst.x = (float)x;
+    dst.y = (float)y;
+    dst.w = (float)width;
+    dst.h = (float)height;
+    SDL_RenderTexture(g_renderer, tex, NULL, &dst);
+}
+
+void aware_sdl_display_free_texture(int64_t id) {
+    if (id < 0 || id >= AWARE_SDL_MAX_TEXTURES) {
+        return;
+    }
+    if (g_textures[id] != NULL) {
+        SDL_DestroyTexture(g_textures[id]);
+        g_textures[id] = NULL;
+    }
+}
+
+void aware_sdl_display_draw_text(
+    AwareString text,
+    int64_t x,
+    int64_t y,
+    int64_t red,
+    int64_t green,
+    int64_t blue
+) {
+    if (g_renderer == NULL) {
+        return;
+    }
+    char *ctext = dup_aware_str(text);
+    if (ctext == NULL) {
+        return;
+    }
+    SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
+    SDL_RenderDebugText(g_renderer, (float)x, (float)y, ctext);
+    free(ctext);
+}
+
 void aware_sdl_display_present(void) {
     if (g_renderer == NULL) {
         return;
@@ -121,9 +235,13 @@ void aware_sdl_display_present(void) {
     if (!g_vsync_enabled) {
         SDL_Delay(16u);
     }
+    if (!g_has_delta_stamp) {
+        g_last_delta_ns = SDL_GetTicksNS();
+    }
 }
 
 void aware_sdl_display_close(void) {
+    destroy_all_textures();
     if (g_beep_stream != NULL) {
         SDL_DestroyAudioStream(g_beep_stream);
         g_beep_stream = NULL;
@@ -142,6 +260,8 @@ void aware_sdl_display_close(void) {
     }
     g_quit_requested = false;
     g_vsync_enabled = false;
+    g_last_delta_ns = 0u;
+    g_has_delta_stamp = false;
     SDL_Quit();
 }
 
@@ -309,4 +429,37 @@ int64_t aware_sdl_audio_play_wav(AwareString path) {
     }
     SDL_ResumeAudioStreamDevice(g_wav_stream);
     return 1;
+}
+
+/* === Frame Timing (r [Time]) === */
+
+int64_t aware_sdl_time_ticks_ms(void) {
+    return (int64_t)SDL_GetTicks();
+}
+
+double aware_sdl_time_delta(void) {
+    Uint64 now = SDL_GetTicksNS();
+    if (!g_has_delta_stamp) {
+        g_last_delta_ns = now;
+        g_has_delta_stamp = true;
+        return 1.0 / 60.0;
+    }
+    Uint64 elapsed_ns = (now >= g_last_delta_ns) ? (now - g_last_delta_ns) : 0u;
+    g_last_delta_ns = now;
+
+    double dt = (double)elapsed_ns / 1000000000.0;
+    if (dt < 0.0) {
+        dt = 0.0;
+    } else if (dt > 0.25) {
+        dt = 0.25;
+    }
+    return dt;
+}
+
+void aware_sdl_time_sleep_ms(int64_t ms) {
+    if (ms <= 0) {
+        return;
+    }
+    Uint32 clamped = (ms > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (Uint32)ms;
+    SDL_Delay(clamped);
 }

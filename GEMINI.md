@@ -100,13 +100,14 @@ project/
 - **Native Linker Flags & Dependency Checks:** `awarec` supports passing extra linker/compiler flags (`-l<lib>`, `-L<dir>`, `-I<dir>`, `--link-arg <flag>`, `--c-src <file.c>`). When linking SDL3 builds, `awarec` runs a pre-flight check for `gcc` and `<SDL3/SDL.h>` / `libSDL3` and reports an actionable install hint if missing.
 
 ### 4.2 Official SDL3 OS Bridge (`os_bridge/sdl3.aware`)
-Backed by the zero-boilerplate C11 wrapper (`os_bridge/sdl3_bridge.h`, `os_bridge/sdl3_bridge.c`) and linked with `-lSDL3`, the official SDL3 bridge exposes three explicit hardware contracts:
+Backed by the zero-boilerplate C11 wrapper (`os_bridge/sdl3_bridge.h`, `os_bridge/sdl3_bridge.c`) and linked with `-lSDL3`, the official SDL3 bridge exposes four explicit hardware contracts:
 
 | Contract | Bridge Functions | Description |
 | :--- | :--- | :--- |
-| **`w [Display]`** | `display_open(title, width, height) -> Int`, `display_clear(red, green, blue)`, `display_draw_rect(x, y, width, height, red, green, blue)`, `display_present()`, `display_close()` | Window + hardware-accelerated 2D renderer lifecycle, clearing, filled rectangles, and VSync presentation. |
+| **`w [Display]`** | `display_open(title, width, height) -> Int`, `display_clear(red, green, blue)`, `display_draw_rect(x, y, width, height, red, green, blue)`, `display_load_bmp(path) -> Int`, `display_draw_texture(id, x, y, width, height)`, `display_free_texture(id)`, `display_draw_text(text, x, y, red, green, blue)`, `display_present()`, `display_close()` | Window + hardware-accelerated 2D renderer lifecycle, filled rectangles, fixed-table integer-handle BMP textures (`-1` on load failure, auto-freed on `display_close()`), built-in debug text rendering (`SDL_RenderDebugText`), and VSync presentation. |
 | **`r [Input]`** | `input_poll() -> Int`, `input_key_down(scancode) -> Int`, `input_mouse_x() -> Int`, `input_mouse_y() -> Int`, `input_mouse_down(button) -> Int` | Event polling (`1` on quit/close), SDL3 scancode keyboard queries, and mouse coordinates/buttons (`1`=left, `2`=middle, `3`=right). |
 | **`w [Audio]`** | `audio_beep(freq, duration_ms) -> Int`, `audio_play_wav(path) -> Int` | SDL3 audio stream tone synthesis and WAV playback. |
+| **`r [Time]`** | `time_ticks_ms() -> Int`, `time_delta() -> Float`, `time_sleep_ms(ms)` | Monotonic millisecond ticks (`SDL_GetTicks`), clamped frame delta seconds (`time_delta()`), and millisecond sleep (`SDL_Delay`). |
 
 ### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.

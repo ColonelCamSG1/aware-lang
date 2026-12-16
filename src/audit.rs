@@ -398,11 +398,13 @@ fn default_bridge_permissions(name: &str, f: &FnDecl) -> (Vec<String>, Vec<Strin
         "fs_write" => (vec![], vec!["OsFs".to_string()]),
         "proc_exec" => (vec![], vec!["OsProc".to_string()]),
         "cli_argc" | "cli_argv" => (vec!["OsProc".to_string()], vec![]),
-        "display_open" | "display_clear" | "display_draw_rect" | "display_present"
-        | "display_close" => (vec![], vec!["Display".to_string()]),
+        "display_open" | "display_clear" | "display_draw_rect" | "display_load_bmp"
+        | "display_draw_texture" | "display_free_texture" | "display_draw_text"
+        | "display_present" | "display_close" => (vec![], vec!["Display".to_string()]),
         "input_poll" | "input_key_down" | "input_mouse_x" | "input_mouse_y"
         | "input_mouse_down" => (vec!["Input".to_string()], vec![]),
         "audio_beep" | "audio_play_wav" => (vec![], vec!["Audio".to_string()]),
+        "time_ticks_ms" | "time_delta" | "time_sleep_ms" => (vec!["Time".to_string()], vec![]),
         _ => (vec!["OsBridge".to_string()], vec!["OsBridge".to_string()]),
     }
 }
