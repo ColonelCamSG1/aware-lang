@@ -850,7 +850,10 @@ fn normalize_rel_path(path: &str) -> String {
 }
 
 fn is_builtin_pure_fn(name: &str) -> bool {
-    matches!(name, "int_to_str" | "str_to_int")
+    matches!(
+        name,
+        "int_to_str" | "str_to_int" | "sqrt" | "abs" | "min" | "max" | "clamp"
+    )
 }
 
 fn is_under_os_bridge(norm_path: &str) -> bool {
@@ -1229,6 +1232,22 @@ impl<'a> Auditor<'a> {
                 self.scan_expr_accesses(condition, env, reads, writes, calls);
                 self.scan_block_accesses(body, env, reads, writes, calls);
             }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.scan_expr_accesses(start, env, reads, writes, calls);
+                self.scan_expr_accesses(end, env, reads, writes, calls);
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.scan_stmt_accesses(s, env, reads, writes, calls);
+                }
+                env.pop_scope();
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -1351,6 +1370,9 @@ impl<'a> Auditor<'a> {
             }
             Expr::Unary { operand, .. } => {
                 self.scan_expr_accesses(operand, env, reads, writes, calls);
+            }
+            Expr::Cast { expr, .. } => {
+                self.scan_expr_accesses(expr, env, reads, writes, calls);
             }
             Expr::Binary { left, right, .. } => {
                 self.scan_expr_accesses(left, env, reads, writes, calls);
@@ -1892,6 +1914,14 @@ impl<'a> Auditor<'a> {
             Stmt::While { body, .. } => {
                 self.check_try_in_block(fn_name, enclosing_reads, enclosing_writes, body, env);
             }
+            Stmt::ForRange { var, body, .. } => {
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.check_try_in_stmt(fn_name, enclosing_reads, enclosing_writes, s, env);
+                }
+                env.pop_scope();
+            }
             Stmt::Match { arms, .. } => {
                 for arm in arms {
                     env.push_scope();
@@ -2254,6 +2284,51 @@ impl<'a> Auditor<'a> {
                     used_comps,
                 );
             }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.verify_try_expr_purity(
+                    policy,
+                    comps_display,
+                    scoped_comps,
+                    start,
+                    env,
+                    outer_locals,
+                    inner_locals,
+                    used_comps,
+                );
+                self.verify_try_expr_purity(
+                    policy,
+                    comps_display,
+                    scoped_comps,
+                    end,
+                    env,
+                    outer_locals,
+                    inner_locals,
+                    used_comps,
+                );
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                let mut loop_inner = inner_locals.clone();
+                loop_inner.insert(var.clone());
+                for s in &body.stmts {
+                    self.verify_try_stmt_purity(
+                        policy,
+                        comps_display,
+                        scoped_comps,
+                        s,
+                        env,
+                        outer_locals,
+                        &mut loop_inner,
+                        used_comps,
+                    );
+                }
+                env.pop_scope();
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -2529,6 +2604,18 @@ impl<'a> Auditor<'a> {
                     used_comps,
                 );
             }
+            Expr::Cast { expr, .. } => {
+                self.verify_try_expr_purity(
+                    policy,
+                    comps_display,
+                    scoped_comps,
+                    expr,
+                    env,
+                    outer_locals,
+                    inner_locals,
+                    used_comps,
+                );
+            }
             Expr::Binary { left, right, .. } => {
                 self.verify_try_expr_purity(
                     policy,
@@ -2693,6 +2780,13 @@ impl<'a> Auditor<'a> {
                 a || b
             }
             Stmt::While { body, .. } => self.block_has_recovery_or_fail(scoped_comps, body, env),
+            Stmt::ForRange { var, body, .. } => {
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                let res = self.block_has_recovery_or_fail(scoped_comps, body, env);
+                env.pop_scope();
+                res
+            }
             Stmt::Match { arms, .. } => {
                 let mut found = false;
                 for arm in arms {
@@ -2846,6 +2940,24 @@ impl<'a> Auditor<'a> {
                 self.check_alive_expr(condition, env, guarded);
                 self.check_alive_block(body, env, guarded);
             }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.check_alive_expr(start, env, guarded);
+                self.check_alive_expr(end, env, guarded);
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                let mut loop_guarded = guarded.clone();
+                loop_guarded.remove(var);
+                for s in &body.stmts {
+                    self.check_alive_stmt(s, env, &mut loop_guarded);
+                }
+                env.pop_scope();
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -2991,6 +3103,9 @@ impl<'a> Auditor<'a> {
                     self.check_not_raw_lease_condition(operand, env, "'!' boolean expression");
                 }
                 self.check_alive_expr(operand, env, guarded);
+            }
+            Expr::Cast { expr, .. } => {
+                self.check_alive_expr(expr, env, guarded);
             }
             Expr::Binary {
                 left, op, right, ..
@@ -3187,6 +3302,46 @@ impl<'a> Auditor<'a> {
             } => {
                 self.check_list_types_expr(condition, env);
                 self.check_list_types_block(body, env);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.check_list_types_expr(start, env);
+                self.check_list_types_expr(end, env);
+                if let Some(st) = env.infer_expr_type(start) {
+                    if st != Type::Int {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(start.span()),
+                            format!(
+                                "'for' range start expression must have type 'Int', found '{st}'"
+                            ),
+                        );
+                    }
+                }
+                if let Some(et) = env.infer_expr_type(end) {
+                    if et != Type::Int {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(end.span()),
+                            format!(
+                                "'for' range end expression must have type 'Int', found '{et}'"
+                            ),
+                        );
+                    }
+                }
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.check_list_types_stmt(s, env);
+                }
+                env.pop_scope();
             }
             Stmt::Match {
                 scrutinee,
@@ -3687,6 +3842,147 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
+                        "sqrt" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'sqrt' expects 1 argument (Float), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if t != Type::Float {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'sqrt(...)': expected 'Float', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        "abs" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'abs' expects 1 argument (Int or Float), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if !matches!(t, Type::Int | Type::Float) {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'abs(...)': expected 'Int' or 'Float', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        "min" | "max" => {
+                            if args.len() != 2 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'{fn_name}' expects 2 arguments (a, b), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                let t0 = env.infer_expr_type(&args[0]);
+                                let t1 = env.infer_expr_type(&args[1]);
+                                for (arg, ty) in [(&args[0], &t0), (&args[1], &t1)] {
+                                    if let Some(t) = ty {
+                                        if !matches!(t, Type::Int | Type::Float) {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(arg.span()),
+                                                format!(
+                                                    "type mismatch in '{fn_name}(...)': expected 'Int' or 'Float', found '{t}'"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let (Some(a), Some(b)) = (t0, t1) {
+                                    if matches!(a, Type::Int | Type::Float)
+                                        && matches!(b, Type::Int | Type::Float)
+                                        && a != b
+                                    {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "type mismatch in '{fn_name}(...)': arguments must have matching numeric types, found '{a}' and '{b}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "clamp" => {
+                            if args.len() != 3 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'clamp' expects 3 arguments (val, min, max), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                let t0 = env.infer_expr_type(&args[0]);
+                                let t1 = env.infer_expr_type(&args[1]);
+                                let t2 = env.infer_expr_type(&args[2]);
+                                for (arg, ty) in [(&args[0], &t0), (&args[1], &t1), (&args[2], &t2)] {
+                                    if let Some(t) = ty {
+                                        if !matches!(t, Type::Int | Type::Float) {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(arg.span()),
+                                                format!(
+                                                    "type mismatch in 'clamp(...)': expected 'Int' or 'Float', found '{t}'"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(base) = t0.filter(|t| matches!(t, Type::Int | Type::Float))
+                                {
+                                    for (arg, ty) in [(&args[1], t1), (&args[2], t2)] {
+                                        if let Some(t) = ty {
+                                            if matches!(t, Type::Int | Type::Float) && t != base {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    format!(
+                                                        "type mismatch in 'clamp(...)': expected '{base}' to match first argument, found '{t}'"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 } else {
@@ -3805,6 +4101,36 @@ impl<'a> Auditor<'a> {
             }
             Expr::Alive { target, .. } => self.check_list_types_expr(target, env),
             Expr::Unary { operand, .. } => self.check_list_types_expr(operand, env),
+            Expr::Cast {
+                expr,
+                target_ty,
+                span,
+            } => {
+                self.check_list_types_expr(expr, env);
+                if !matches!(target_ty, Type::Int | Type::Float) {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!(
+                            "invalid cast target '{target_ty}': only 'as Int' and 'as Float' are supported"
+                        ),
+                    );
+                    return;
+                }
+                if let Some(src_ty) = env.infer_expr_type(expr) {
+                    if !matches!(src_ty, Type::Int | Type::Float) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "invalid cast from '{src_ty}' to '{target_ty}': only numeric casts between 'Int' and 'Float' are supported"
+                            ),
+                        );
+                    }
+                }
+            }
             Expr::Binary {
                 left,
                 op,
@@ -3970,7 +4296,7 @@ impl<'a> Auditor<'a> {
 
     fn check_perf_warnings_in_stmt(&mut self, stmt: &Stmt, loop_depth: usize) {
         match stmt {
-            Stmt::While { body, .. } => {
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
                 self.check_perf_warnings_in_block(body, loop_depth + 1);
             }
             Stmt::IfAlive {
@@ -4128,6 +4454,7 @@ impl TypeEnv {
                 UnaryOp::Not => Some(Type::Bool),
                 UnaryOp::Neg => self.infer_expr_type(operand),
             },
+            Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
             Expr::Binary {
                 left, op, right, ..
             } => match op {
@@ -4199,10 +4526,14 @@ impl TypeEnv {
                 }
                 None
             }
-            Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
                     "int_to_str" => Some(Type::String),
                     "str_to_int" => Some(Type::Int),
+                    "sqrt" => Some(Type::Float),
+                    "abs" | "min" | "max" | "clamp" => {
+                        args.first().and_then(|a| self.infer_expr_type(a))
+                    }
                     _ => self.fn_return_types.get(name).cloned(),
                 },
                 Expr::FieldAccess { object, field, .. } => {
@@ -4714,6 +5045,43 @@ impl<'a> LivenessTracker<'a> {
                 self.analyze_expr(condition, &mut loop_entry);
                 *state = loop_entry;
             }
+            Stmt::ForRange {
+                var,
+                var_span,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.analyze_expr(start, state);
+                self.analyze_expr(end, state);
+                let mut loop_entry = state.clone();
+                self.var_scopes.push(HashMap::new());
+                self.type_env.push_scope();
+                let vid = self.alloc_var(var.clone(), false, *var_span);
+                if let Some(top) = self.var_scopes.last_mut() {
+                    top.insert(var.clone(), vid);
+                }
+                self.type_env.insert(var.clone(), Type::Int);
+                if var.starts_with('_') {
+                    self.ever_read_vars.insert(vid);
+                }
+                for _ in 0..2 {
+                    let mut body_state = loop_entry.clone();
+                    self.analyze_block(body, &mut body_state);
+                    loop_entry.merge(&body_state);
+                }
+                self.type_env.pop_scope();
+                if let Some(popped) = self.var_scopes.pop() {
+                    for popped_vid in popped.into_values() {
+                        loop_entry.live.remove(&WriteKey::Local(popped_vid));
+                        loop_entry.live.retain(
+                            |k, _| !matches!(k, WriteKey::StructField(v, _, _) if *v == popped_vid),
+                        );
+                    }
+                }
+                *state = loop_entry;
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -4918,6 +5286,9 @@ impl<'a> LivenessTracker<'a> {
             }
             Expr::Unary { operand, .. } => {
                 self.analyze_expr(operand, state);
+            }
+            Expr::Cast { expr, .. } => {
+                self.analyze_expr(expr, state);
             }
             Expr::Binary { left, right, .. } => {
                 self.analyze_expr(left, state);
@@ -5304,6 +5675,13 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
             collect_raw_calls_in_expr(condition, calls);
             collect_raw_calls_in_block(body, calls);
         }
+        Stmt::ForRange {
+            start, end, body, ..
+        } => {
+            collect_raw_calls_in_expr(start, calls);
+            collect_raw_calls_in_expr(end, calls);
+            collect_raw_calls_in_block(body, calls);
+        }
         Stmt::Match {
             scrutinee, arms, ..
         } => {
@@ -5355,6 +5733,7 @@ fn collect_raw_calls_in_expr(expr: &Expr, calls: &mut Vec<(String, Span)>) {
         }
         Expr::Alive { target, .. } => collect_raw_calls_in_expr(target, calls),
         Expr::Unary { operand, .. } => collect_raw_calls_in_expr(operand, calls),
+        Expr::Cast { expr, .. } => collect_raw_calls_in_expr(expr, calls),
         Expr::Binary { left, right, .. } => {
             collect_raw_calls_in_expr(left, calls);
             collect_raw_calls_in_expr(right, calls);
@@ -6756,5 +7135,113 @@ mod tests {
             }),
             "expected Rule 4 missing r [Input] contract error, got: {errs:?}"
         );
+    }
+
+    #[test]
+    fn casts_math_intrinsics_and_for_range_typecheck_and_warn_on_rollback() {
+        // 1. Valid casts, pure math intrinsics (requiring r [] w []), and for range loop
+        let ok_src = r#"
+            fn compute(n: Int) -> Int r [] w [] {
+                let mut sum: Int = 0;
+                for i in 0..n {
+                    let f: Float = (i as Float) * 4.0;
+                    let root: Float = sqrt(abs(-f));
+                    let lo: Float = min(root, 10.0);
+                    let hi: Float = max(lo, 1.0);
+                    let clamped_f: Float = clamp(hi, 0.0, 5.0);
+                    sum += clamp(abs(-i) + (clamped_f as Int), 0, 100);
+                }
+                return min(max(sum, 0), 1000);
+            }
+
+            fn main() -> Int r [] w [] {
+                return compute(5);
+            }
+        "#;
+        let warnings = audit_in_memory_with_warnings("game/math_ok.aware", &parse(ok_src), None, &[])
+            .expect("valid casts, math intrinsics, and for loop should pass Stage 3");
+        assert!(warnings.is_empty());
+
+        // 2. Invalid casts (String/Bool/bad target) and invalid math / range types
+        let bad_src = r#"
+            fn main() -> Int r [] w [] {
+                let a: Int = "123" as Int;
+                let b: Float = true as Float;
+                let c: String = 10 as String;
+                let d: Float = sqrt(9);
+                let e: Int = min(1, 2.5);
+                let f: Int = clamp(1, 0, 5.0);
+                for idx in 0.0..5 {
+                    let _k: Int = idx;
+                }
+                if (c == "" && b > 0.0 && d > 0.0) {
+                    return a + e + f;
+                }
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/math_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("invalid cast from 'String'")
+            }),
+            "expected String cast error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("invalid cast from 'Bool'")
+            }),
+            "expected Bool cast error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("invalid cast target 'String'")
+            }),
+            "expected invalid cast target error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("sqrt")
+            }),
+            "expected sqrt(Int) type error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("min")
+            }),
+            "expected min mismatch error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("clamp")
+            }),
+            "expected clamp mismatch error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety && e.message.contains("'for' range start")
+            }),
+            "expected non-Int for range start error, got: {errs:?}"
+        );
+
+        // 3. try rollback inside a `for` loop triggers the non-blocking performance warning
+        let warn_src = r#"
+            comp Health { hp: Int, }
+
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 50;
+                for i in 0..3 {
+                    try rollback (Health) {
+                        Health[0].hp -= i;
+                    }
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let for_warns =
+            audit_in_memory_with_warnings("game/for_warn.aware", &parse(warn_src), None, &[])
+                .expect("for loop with rollback should warn without blocking");
+        assert_eq!(for_warns.len(), 1);
+        assert!(for_warns[0].to_string().contains("try rollback (Health)"));
     }
 }

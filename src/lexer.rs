@@ -53,6 +53,9 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    In,
+    As,
     Let,
     Mut,
     Return,
@@ -85,6 +88,7 @@ pub enum TokenKind {
     Colon,
     Semicolon,
     Dot,
+    DotDot,
     Arrow,
     FatArrow,
 
@@ -209,7 +213,11 @@ impl<'a> Lexer<'a> {
                 }
                 '.' => {
                     self.advance_char();
-                    TokenKind::Dot
+                    if self.eat_char('.') {
+                        TokenKind::DotDot
+                    } else {
+                        TokenKind::Dot
+                    }
                 }
                 '%' => {
                     self.advance_char();
@@ -522,6 +530,9 @@ impl<'a> Lexer<'a> {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
+            "as" => TokenKind::As,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,
             "return" => TokenKind::Return,
@@ -623,6 +634,36 @@ mod tests {
                 TokenKind::GtEq,
                 TokenKind::AndAnd,
                 TokenKind::OrOr,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_for_range_and_as_cast_tokens() {
+        let src = "for i in 0..10 { let f: Float = i as Float; }";
+        let tokens = Lexer::new(src).tokenize().expect("should lex cleanly");
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::For,
+                TokenKind::Ident("i".to_string()),
+                TokenKind::In,
+                TokenKind::IntLit(0),
+                TokenKind::DotDot,
+                TokenKind::IntLit(10),
+                TokenKind::LBrace,
+                TokenKind::Let,
+                TokenKind::Ident("f".to_string()),
+                TokenKind::Colon,
+                TokenKind::TypeFloat,
+                TokenKind::Eq,
+                TokenKind::Ident("i".to_string()),
+                TokenKind::As,
+                TokenKind::TypeFloat,
+                TokenKind::Semicolon,
+                TokenKind::RBrace,
                 TokenKind::Eof,
             ]
         );

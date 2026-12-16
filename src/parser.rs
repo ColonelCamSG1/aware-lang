@@ -194,6 +194,15 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    /// Exclusive range loop: `for i in start..end { ... }` (`start <= i < end`).
+    ForRange {
+        var: String,
+        var_span: Span,
+        start: Expr,
+        end: Expr,
+        body: Block,
+        span: Span,
+    },
     /// Exhaustive `match expr { Enum.Var => { ... }, Enum.Var(v) => { ... } }` statement.
     Match {
         scrutinee: Expr,
@@ -280,6 +289,11 @@ pub enum Expr {
         operand: Box<Expr>,
         span: Span,
     },
+    Cast {
+        expr: Box<Expr>,
+        target_ty: Type,
+        span: Span,
+    },
     Binary {
         left: Box<Expr>,
         op: BinaryOp,
@@ -315,6 +329,7 @@ impl Expr {
             | Expr::StructLit { span: s, .. }
             | Expr::Alive { span: s, .. }
             | Expr::Unary { span: s, .. }
+            | Expr::Cast { span: s, .. }
             | Expr::Binary { span: s, .. }
             | Expr::Call { span: s, .. }
             | Expr::FieldAccess { span: s, .. }
@@ -735,6 +750,7 @@ impl Parser {
             TokenKind::Let => self.parse_let_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
+            TokenKind::For => self.parse_for_stmt(),
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Try => self.parse_try_catch_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
@@ -831,6 +847,26 @@ impl Parser {
         let end_span = body.span;
         Ok(Stmt::While {
             condition,
+            body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_for_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let start_span = self.expect(&TokenKind::For, "expected 'for'")?.span;
+        let (var, var_span) =
+            self.expect_ident("expected loop variable identifier after 'for'")?;
+        self.expect(&TokenKind::In, "expected 'in' after loop variable")?;
+        let range_start = self.parse_expr_no_struct_lit()?;
+        self.expect(&TokenKind::DotDot, "expected '..' in range loop")?;
+        let range_end = self.parse_expr_no_struct_lit()?;
+        let body = self.parse_block()?;
+        let end_span = body.span;
+        Ok(Stmt::ForRange {
+            var,
+            var_span,
+            start: range_start,
+            end: range_end,
             body,
             span: start_span.merge(end_span),
         })
@@ -1037,7 +1073,7 @@ impl Parser {
     // --- Expressions (precedence climbing) ---
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        let lhs = self.parse_unary()?;
+        let lhs = self.parse_cast()?;
         self.parse_expr_from_left(lhs)
     }
 
@@ -1051,7 +1087,7 @@ impl Parser {
                 break;
             }
             self.advance();
-            let mut rhs = self.parse_unary()?;
+            let mut rhs = self.parse_cast()?;
             while let Some((_, next_prec)) = self.peek_binary_op() {
                 if next_prec > prec {
                     rhs = self.parse_binary_rhs(next_prec, rhs)?;
@@ -1068,6 +1104,20 @@ impl Parser {
             };
         }
         Ok(lhs)
+    }
+
+    fn parse_cast(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_unary()?;
+        while self.eat(&TokenKind::As) {
+            let (target_ty, ty_span) = self.parse_type()?;
+            let span = expr.span().merge(ty_span);
+            expr = Expr::Cast {
+                expr: Box::new(expr),
+                target_ty,
+                span,
+            };
+        }
+        Ok(expr)
     }
 
     fn peek_binary_op(&self) -> Option<(BinaryOp, u8)> {
@@ -1260,6 +1310,10 @@ impl Parser {
                     span: start.merge(end),
                 })
             }
+            TokenKind::Clamp if matches!(self.peek_kind_at(1), TokenKind::LParen) => {
+                self.advance();
+                Ok(Expr::Ident("clamp".to_string(), tok.span))
+            }
             TokenKind::Alive => {
                 let start = self.advance().span;
                 self.expect(&TokenKind::LParen, "expected '(' after 'alive'")?;
@@ -1294,6 +1348,14 @@ impl Parser {
 
     fn peek_kind(&self) -> &TokenKind {
         &self.peek().kind
+    }
+
+    fn peek_kind_at(&self, offset: usize) -> &TokenKind {
+        let idx = self.pos.saturating_add(offset);
+        self.tokens
+            .get(idx)
+            .map(|t| &t.kind)
+            .unwrap_or(&TokenKind::Eof)
     }
 
     fn is_at_end(&self) -> bool {
@@ -1669,6 +1731,27 @@ mod tests {
             assert!(!ext.has_reads_clause && !ext.has_writes_clause);
         } else {
             panic!("expected ExternFn");
+        }
+    }
+
+    #[test]
+    fn parses_casts_math_intrinsics_and_for_range_loops() {
+        let src = r#"
+            fn demo(n: Int) -> Float r [] w [] {
+                let mut acc: Float = 0.0;
+                for i in 0..n {
+                    let f: Float = clamp(i as Float, 0.0, 10.0);
+                    acc += sqrt(abs(f)) + min(f, max(1.0, 2.0));
+                }
+                return acc;
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse casts, math intrinsics, and for loops");
+        assert_eq!(prog.items.len(), 1);
+        if let Item::Fn(f) = &prog.items[0] {
+            assert!(matches!(f.body.stmts[1], Stmt::ForRange { .. }));
+        } else {
+            panic!("expected Fn");
         }
     }
 }

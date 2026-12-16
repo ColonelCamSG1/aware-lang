@@ -176,6 +176,13 @@ fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
         Stmt::While {
             condition, body, ..
         } => expr_calls_any(condition, symbols) || block_calls_any(body, symbols),
+        Stmt::ForRange {
+            start, end, body, ..
+        } => {
+            expr_calls_any(start, symbols)
+                || expr_calls_any(end, symbols)
+                || block_calls_any(body, symbols)
+        }
         Stmt::Match {
             scrutinee, arms, ..
         } => {
@@ -214,6 +221,7 @@ fn expr_calls_any(expr: &Expr, symbols: &HashSet<String>) -> bool {
         | Expr::Unary {
             operand: object, ..
         }
+        | Expr::Cast { expr: object, .. }
         | Expr::Alive { target: object, .. } => expr_calls_any(object, symbols),
         Expr::Index { object, index, .. } => {
             expr_calls_any(object, symbols) || expr_calls_any(index, symbols)
@@ -534,6 +542,7 @@ struct CGenerator<'a> {
     active_try_frames: Vec<ActiveTryFrame>,
     try_counter: usize,
     match_counter: usize,
+    for_counter: usize,
 }
 
 impl<'a> CGenerator<'a> {
@@ -705,6 +714,7 @@ impl<'a> CGenerator<'a> {
             active_try_frames: Vec::new(),
             try_counter: 0,
             match_counter: 0,
+            for_counter: 0,
         }
     }
 
@@ -781,6 +791,38 @@ static inline AwareString aware_str(const char *s) {
 
 static inline bool aware_str_eq(AwareString a, AwareString b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+static inline int64_t aware_abs_i64(int64_t v) {
+    return (v < 0LL) ? -v : v;
+}
+
+static inline double aware_abs_f64(double v) {
+    return fabs(v);
+}
+
+static inline int64_t aware_min_i64(int64_t a, int64_t b) {
+    return (a < b) ? a : b;
+}
+
+static inline double aware_min_f64(double a, double b) {
+    return fmin(a, b);
+}
+
+static inline int64_t aware_max_i64(int64_t a, int64_t b) {
+    return (a > b) ? a : b;
+}
+
+static inline double aware_max_f64(double a, double b) {
+    return fmax(a, b);
+}
+
+static inline int64_t aware_math_clamp_i64(int64_t v, int64_t lo, int64_t hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline double aware_math_clamp_f64(double v, double lo, double hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
 static int aware_g_argc = 0;
@@ -1860,6 +1902,37 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 self.out.push_str("}\n");
             }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let start_code = self.emit_expr(start)?;
+                let end_code = self.emit_expr(end)?;
+                let for_id = self.for_counter;
+                self.for_counter += 1;
+                let end_var = format!("aware_for_end_{for_id}");
+
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "for (int64_t aware_v_{var} = ({start_code}), {end_var} = ({end_code}); aware_v_{var} < {end_var}; ++aware_v_{var}) {{"
+                );
+                self.indent += 1;
+                self.var_scopes.push(HashMap::new());
+                if let Some(top) = self.var_scopes.last_mut() {
+                    top.insert(var.clone(), Type::Int);
+                }
+                for s in &body.stmts {
+                    self.emit_stmt(s)?;
+                }
+                self.var_scopes.pop();
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -2203,6 +2276,18 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 };
                 Ok(format!("({sym}{inner})"))
             }
+            Expr::Cast {
+                expr, target_ty, ..
+            } => {
+                let inner = self.emit_expr(expr)?;
+                match target_ty {
+                    Type::Int => Ok(format!("((int64_t)({inner}))")),
+                    Type::Float => Ok(format!("((double)({inner}))")),
+                    other => Err(CodegenError {
+                        message: format!("unsupported cast target '{other}' in Stage 4 codegen"),
+                    }),
+                }
+            }
             Expr::Binary {
                 left, op, right, ..
             } => {
@@ -2356,6 +2441,49 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     }
                     if name == "str_to_int" {
                         return Ok(format!("aware_str_to_int({joined}, {})", span.line));
+                    }
+                    if name == "sqrt" {
+                        return Ok(format!("sqrt({joined})"));
+                    }
+                    if name == "abs" {
+                        let is_f = args
+                            .first()
+                            .is_some_and(|a| self.infer_expr_type(a) == Some(Type::Float));
+                        return Ok(if is_f {
+                            format!("aware_abs_f64({joined})")
+                        } else {
+                            format!("aware_abs_i64({joined})")
+                        });
+                    }
+                    if name == "min" {
+                        let is_f = args
+                            .first()
+                            .is_some_and(|a| self.infer_expr_type(a) == Some(Type::Float));
+                        return Ok(if is_f {
+                            format!("aware_min_f64({joined})")
+                        } else {
+                            format!("aware_min_i64({joined})")
+                        });
+                    }
+                    if name == "max" {
+                        let is_f = args
+                            .first()
+                            .is_some_and(|a| self.infer_expr_type(a) == Some(Type::Float));
+                        return Ok(if is_f {
+                            format!("aware_max_f64({joined})")
+                        } else {
+                            format!("aware_max_i64({joined})")
+                        });
+                    }
+                    if name == "clamp" {
+                        let is_f = args
+                            .first()
+                            .is_some_and(|a| self.infer_expr_type(a) == Some(Type::Float));
+                        return Ok(if is_f {
+                            format!("aware_math_clamp_f64({joined})")
+                        } else {
+                            format!("aware_math_clamp_i64({joined})")
+                        });
                     }
                     if self.extern_names.contains(name) {
                         Ok(format!("{name}({joined})"))
@@ -2575,6 +2703,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 UnaryOp::Not => Some(Type::Bool),
                 UnaryOp::Neg => self.infer_expr_type(operand),
             },
+            Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
             Expr::Binary {
                 left, op, right, ..
             } => match op {
@@ -2603,10 +2732,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     }
                 }
             },
-            Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
                     "int_to_str" => Some(Type::String),
                     "str_to_int" => Some(Type::Int),
+                    "sqrt" => Some(Type::Float),
+                    "abs" | "min" | "max" | "clamp" => {
+                        args.first().and_then(|a| self.infer_expr_type(a))
+                    }
                     _ => self.fn_return_types.get(name).cloned(),
                 },
                 Expr::FieldAccess { object, field, .. } => {
@@ -2710,7 +2843,7 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
                     ElseBranch::If(nested) => stmt_has_fail_stmt(nested),
                 })
         }
-        Stmt::While { body, .. } => block_has_fail_stmt(body),
+        Stmt::While { body, .. } | Stmt::ForRange { body, .. } => block_has_fail_stmt(body),
         Stmt::Match { arms, .. } => arms.iter().any(|a| block_has_fail_stmt(&a.body)),
         Stmt::TryCatch {
             try_block,
@@ -2838,6 +2971,13 @@ fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut
             collect_list_types_in_expr(condition, seen, out);
             collect_list_types_in_block(body, seen, out);
         }
+        Stmt::ForRange {
+            start, end, body, ..
+        } => {
+            collect_list_types_in_expr(start, seen, out);
+            collect_list_types_in_expr(end, seen, out);
+            collect_list_types_in_block(body, seen, out);
+        }
         Stmt::Match {
             scrutinee, arms, ..
         } => {
@@ -2877,7 +3017,9 @@ fn collect_list_types_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut
         } => {
             register_list_type(&Type::List(Box::new(t.clone())), seen, out);
         }
-        Expr::Unary { operand, .. } | Expr::Alive { target: operand, .. } => {
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::Alive { target: operand, .. } => {
             collect_list_types_in_expr(operand, seen, out);
         }
         Expr::Binary { left, right, .. } => {
@@ -3915,6 +4057,83 @@ mod tests {
                 && err.message.contains("libsdl3-dev"),
             "unexpected missing SDL3 message: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_casts_pure_math_intrinsics_and_for_range_loops() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            comp Sample {
+                val: Float,
+            }
+
+            fn pure_math_check(n: Int) -> Int r [] w [] {
+                let mut total: Int = 0;
+                for i in 1..n {
+                    let sq: Float = sqrt((i * i) as Float);
+                    let a_i: Int = abs(-i);
+                    let a_f: Float = abs(-sq);
+                    let lo_i: Int = min(a_i, 3);
+                    let hi_i: Int = max(lo_i, 2);
+                    let cl_i: Int = clamp(hi_i * 10, 15, 25);
+                    let cl_f: Float = clamp(max(min(a_f, 4.0), 1.0), 1.5, 3.5);
+                    total += cl_i + (cl_f as Int);
+                }
+                return total;
+            }
+
+            fn main() -> Int r [Sample] w [Sample, OsConsole] {
+                for i in 0..4 {
+                    Sample[i].val = sqrt((i as Float) * 4.0);
+                }
+                let mut acc: Float = 0.0;
+                for j in 0..4 {
+                    acc += Sample[j].val;
+                }
+                os_log("soa_sqrt_sum_x10", (acc * 10.0) as Int);
+
+                let m: Int = pure_math_check(5);
+                os_log("pure_math_total", m);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/ergonomics_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("((double)("));
+        assert!(c_code.contains("((int64_t)("));
+        assert!(c_code.contains("sqrt("));
+        assert!(c_code.contains("for (int64_t aware_v_i = "));
+
+        let bin_path = env::temp_dir().join(format!("awarec_ergo_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed (including -lm for sqrt)");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        // Sample[0..4].val = sqrt(0)=0, sqrt(4)=2, sqrt(8)=2.8284, sqrt(12)=3.4641 -> sum ≈ 8.2925 -> *10 as Int = 82
+        assert!(
+            stdout.contains("[aware] soa_sqrt_sum_x10: 82"),
+            "expected soa_sqrt_sum_x10: 82, got:\n{stdout}"
+        );
+        // i=1: hi_i=2 -> cl_i=20, cl_f=1.5 -> 1 -> 21
+        // i=2: hi_i=2 -> cl_i=20, cl_f=2.0 -> 2 -> 22
+        // i=3: hi_i=3 -> cl_i=25, cl_f=3.0 -> 3 -> 28
+        // i=4: hi_i=3 -> cl_i=25, cl_f=3.5 -> 3 -> 28
+        // total = 21 + 22 + 28 + 28 = 99
+        assert!(
+            stdout.contains("[aware] pure_math_total: 99"),
+            "expected pure_math_total: 99, got:\n{stdout}"
         );
     }
 }

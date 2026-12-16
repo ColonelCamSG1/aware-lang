@@ -33,6 +33,31 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 
 User-defined `comp`, `lease comp`, `struct`, and `enum` names are valid type identifiers.
 
+### Explicit Numeric Casts (`as Int`, `as Float`)
+Aware forbids implicit lossy coercions and provides explicit numeric casts between `Int` and `Float`:
+- `expr as Int` lowers directly to `(int64_t)(expr)` (truncating toward zero).
+- `expr as Float` lowers directly to `(double)(expr)`.
+- Casting non-numeric types (such as `String` or `Bool`) with `as` is a **hard compile error** (use `str_to_int(...)` / `int_to_str(...)` for string conversions).
+
+### Pure Math Intrinsics (`r [] w []`)
+Built-in pure math expressions have zero side effects and require no `r [...]` or `w [...]` contract permissions:
+| Intrinsic | Signature | Description |
+| :--- | :--- | :--- |
+| `sqrt(x)` | `(Float) -> Float` | Square root via `<math.h>` `sqrt` (linked with `-lm`) |
+| `abs(x)` | `(Int) -> Int` / `(Float) -> Float` | Absolute value preserving numeric type |
+| `min(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Minimum of two matching numeric values |
+| `max(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Maximum of two matching numeric values |
+| `clamp(val, lo, hi)` | `(T, T, T) -> T` (`Int` or `Float`) | Clamps `val` into `[lo, hi]` |
+
+### Range Loops (`for i in start..end`)
+Zero-allocation integer range loops iterate with an exclusive upper bound (`start <= i < end`), lowering directly to a C11 `for` loop:
+```aware
+for i in 0..count {
+    Position[i].x = (i as Float) * 1.5;
+}
+```
+Both `start` and `end` must evaluate to `Int`.
+
 ---
 
 ## 3. Data & Memory Model
@@ -223,6 +248,7 @@ stmt           := let_stmt
                 | if_alive_stmt
                 | if_stmt
                 | while_stmt
+                | for_stmt
                 | match_stmt
                 | try_stmt
                 | return_stmt
@@ -233,10 +259,12 @@ let_stmt       := "let" "mut"? IDENT ( ":" type )? "=" expr ";" ;
 if_alive_stmt  := "if" "alive" "(" expr ")" block "else" block ;
 if_stmt        := "if" expr block ( "else" ( if_alive_stmt | if_stmt | block ) )? ;
 while_stmt     := "while" expr block ;
+for_stmt       := "for" IDENT "in" expr ".." expr block ;
 match_stmt     := "match" expr "{" match_arm* "}" ;
 match_arm      := IDENT "." IDENT ( "(" IDENT ")" )? "=>" block ","? ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;
 fail_stmt      := "fail" expr? ";" ;
+cast_expr      := unary_expr ( "as" ( "Int" | "Float" ) )* ;
 ```
