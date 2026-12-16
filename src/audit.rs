@@ -1,0 +1,6014 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::path::{Component as PathComponent, Path, PathBuf};
+
+use crate::lexer::{Lexer, Span};
+use crate::parser::{
+    AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, FnDecl, Item, Parser, Program, Stmt,
+    StructDecl, Type, UnaryOp,
+};
+
+/// The AI-Audit hard compile error rules enforced in Stage 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditRule {
+    OrphanFunction,
+    UnreadOrDeadWrite,
+    ReadsWritesContract,
+    OsBridge,
+    TryCatchPurity,
+    MandatoryAliveGuard,
+    TypeSafety,
+}
+
+impl AuditRule {
+    pub fn code(self) -> &'static str {
+        match self {
+            AuditRule::OrphanFunction => "Rule 1: Orphan Function",
+            AuditRule::UnreadOrDeadWrite => "Rule 2: Unread Variable / Dead-End Write",
+            AuditRule::ReadsWritesContract => "Rule 3: Reads/Writes Contract",
+            AuditRule::OsBridge => "Rule 4: Two-Zone OS Bridge",
+            AuditRule::TryCatchPurity => "Rule 5: Component-Scoped Try/Catch",
+            AuditRule::MandatoryAliveGuard => "Rule 6: Mandatory alive() Guard",
+            AuditRule::TypeSafety => "Type Safety",
+        }
+    }
+}
+
+/// A hard compile error produced by Stage 3 semantic & AI-Audit analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditError {
+    pub rule: AuditRule,
+    pub file: String,
+    pub span: Option<Span>,
+    pub message: String,
+}
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.span {
+            Some(span) => write!(
+                f,
+                "audit error [{}] at {}:{}:{}: {}",
+                self.rule.code(),
+                self.file,
+                span.line,
+                span.col,
+                self.message
+            ),
+            None => write!(
+                f,
+                "audit error [{}] in {}: {}",
+                self.rule.code(),
+                self.file,
+                self.message
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AuditError {}
+
+/// A locked `/os_bridge/` source file recorded in `bridge.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedBridgeFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// An approved OS bridge function exported by `/os_bridge/` and pinned in `bridge.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeExport {
+    pub name: String,
+    pub source_file: String,
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+}
+
+/// Parsed representation of the project root `bridge.lock` manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeLock {
+    pub files: Vec<LockedBridgeFile>,
+    pub exports: HashMap<String, BridgeExport>,
+}
+
+impl BridgeLock {
+    /// Parses the line-oriented `bridge.lock` manifest format:
+    ///   `file os_bridge/io.aware sha256=<64-hex>`
+    ///   `export os_log from os_bridge/io.aware reads=[...] writes=[...]`
+    pub fn parse(content: &str) -> Result<Self, String> {
+        let mut files = Vec::new();
+        let mut locked_paths = HashSet::new();
+        let mut exports = HashMap::new();
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("file ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "bridge.lock:{line_no}: expected 'file <path> sha256=<hex>'"
+                    ));
+                }
+                let path = normalize_rel_path(parts[0]);
+                if !is_under_os_bridge(&path) {
+                    return Err(format!(
+                        "bridge.lock:{line_no}: locked file '{path}' must live under 'os_bridge/'"
+                    ));
+                }
+                let Some(hash) = parts[1].strip_prefix("sha256=") else {
+                    return Err(format!(
+                        "bridge.lock:{line_no}: expected 'sha256=<hex>' after '{path}'"
+                    ));
+                };
+                if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "bridge.lock:{line_no}: invalid sha256 digest '{hash}'"
+                    ));
+                }
+                locked_paths.insert(path.clone());
+                files.push(LockedBridgeFile {
+                    path,
+                    sha256: hash.to_ascii_lowercase(),
+                });
+            } else if let Some(rest) = line.strip_prefix("export ") {
+                let parsed = parse_export_line(rest, line_no)?;
+                if !locked_paths.contains(&parsed.source_file) {
+                    return Err(format!(
+                        "bridge.lock:{line_no}: export '{}' references unlocked file '{}'",
+                        parsed.name, parsed.source_file
+                    ));
+                }
+                if exports.insert(parsed.name.clone(), parsed).is_some() {
+                    return Err(format!("bridge.lock:{line_no}: duplicate export symbol"));
+                }
+            } else {
+                return Err(format!(
+                    "bridge.lock:{line_no}: unrecognized directive '{line}'"
+                ));
+            }
+        }
+
+        Ok(Self { files, exports })
+    }
+
+    pub fn is_locked_file(&self, rel_path: &str) -> bool {
+        let norm = normalize_rel_path(rel_path);
+        is_under_os_bridge(&norm) && self.files.iter().any(|f| f.path == norm)
+    }
+
+    pub fn exports_for_file(&self, rel_path: &str) -> Vec<String> {
+        let norm = normalize_rel_path(rel_path);
+        self.exports
+            .values()
+            .filter(|e| e.source_file == norm)
+            .map(|e| e.name.clone())
+            .collect()
+    }
+}
+
+fn parse_export_line(rest: &str, line_no: usize) -> Result<BridgeExport, String> {
+    let Some((name_part, after_from)) = rest.split_once(" from ") else {
+        return Err(format!(
+            "bridge.lock:{line_no}: expected 'export <name> from <path> reads=[...] writes=[...]'"
+        ));
+    };
+    let name = name_part.trim();
+    if name.is_empty() {
+        return Err(format!("bridge.lock:{line_no}: missing export symbol name"));
+    }
+
+    let Some((path_part, perms_part)) = after_from.split_once(" reads=[") else {
+        return Err(format!(
+            "bridge.lock:{line_no}: expected 'reads=[...]' in export '{name}'"
+        ));
+    };
+    let source_file = normalize_rel_path(path_part.trim());
+    if !is_under_os_bridge(&source_file) {
+        return Err(format!(
+            "bridge.lock:{line_no}: export '{name}' file '{source_file}' must live under 'os_bridge/'"
+        ));
+    }
+
+    let Some((reads_inner, after_reads)) = perms_part.split_once(']') else {
+        return Err(format!(
+            "bridge.lock:{line_no}: missing ']' closing reads=[...] for export '{name}'"
+        ));
+    };
+    let Some(writes_rest) = after_reads.trim_start().strip_prefix("writes=[") else {
+        return Err(format!(
+            "bridge.lock:{line_no}: expected 'writes=[...]' after reads=[...] for export '{name}'"
+        ));
+    };
+    let Some((writes_inner, trailing)) = writes_rest.split_once(']') else {
+        return Err(format!(
+            "bridge.lock:{line_no}: missing ']' closing writes=[...] for export '{name}'"
+        ));
+    };
+    if !trailing.trim().is_empty() {
+        return Err(format!(
+            "bridge.lock:{line_no}: unexpected trailing tokens '{trailing}' in export '{name}'"
+        ));
+    }
+
+    Ok(BridgeExport {
+        name: name.to_string(),
+        source_file,
+        reads: parse_ident_csv(reads_inner),
+        writes: parse_ident_csv(writes_inner),
+    })
+}
+
+fn parse_ident_csv(inner: &str) -> Vec<String> {
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Scans `<project_dir>/os_bridge/*.aware`, recomputes their FIPS 180-4 SHA-256
+/// hashes, discovers exported functions, preserves existing `bridge.lock`
+/// permissions (falling back to standard defaults for `io.aware` / `fs.aware`),
+/// and writes `<project_dir>/bridge.lock`.
+pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
+    let bridge_dir = project_dir.join("os_bridge");
+    if !bridge_dir.is_dir() {
+        return Err(format!(
+            "bridge directory '{}' does not exist",
+            bridge_dir.display()
+        ));
+    }
+
+    let lock_path = project_dir.join("bridge.lock");
+    let existing_exports: HashMap<String, BridgeExport> = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|txt| BridgeLock::parse(&txt).ok())
+        .map(|lock| lock.exports)
+        .unwrap_or_default();
+
+    let mut aware_files: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&bridge_dir).map_err(|err| {
+        format!(
+            "failed to read bridge directory '{}': {err}",
+            bridge_dir.display()
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read directory entry: {err}"))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("aware") {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("non-UTF-8 bridge filename '{}'", path.display()))?;
+            aware_files.push((format!("os_bridge/{file_name}"), path));
+        }
+    }
+    aware_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut locked_files = Vec::new();
+    let mut export_entries: Vec<BridgeExport> = Vec::new();
+
+    for (rel_path, abs_path) in aware_files {
+        let bytes = fs::read(&abs_path)
+            .map_err(|err| format!("failed to read '{}': {err}", abs_path.display()))?;
+        let digest = sha256_hex(&bytes);
+        let source = String::from_utf8(bytes)
+            .map_err(|err| format!("'{}' is not valid UTF-8: {err}", rel_path))?;
+
+        let tokens = Lexer::new(&source)
+            .tokenize()
+            .map_err(|err| format!("failed to lex '{rel_path}': {err}"))?;
+        let program = Parser::new(tokens)
+            .parse_program()
+            .map_err(|err| format!("failed to parse '{rel_path}': {err}"))?;
+
+        locked_files.push(LockedBridgeFile {
+            path: rel_path.clone(),
+            sha256: digest,
+        });
+
+        for item in &program.items {
+            if let Item::Fn(f) = item {
+                let (reads, writes) = if let Some(prev) = existing_exports.get(&f.name) {
+                    (prev.reads.clone(), prev.writes.clone())
+                } else {
+                    default_bridge_permissions(&f.name, f)
+                };
+                export_entries.push(BridgeExport {
+                    name: f.name.clone(),
+                    source_file: rel_path.clone(),
+                    reads,
+                    writes,
+                });
+            }
+        }
+    }
+
+    export_entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut content = String::new();
+    content.push_str("# Aware OS Bridge Manifest (bridge.lock)\n");
+    content.push_str("# Generated by `awarec lock` — recompute with `awarec lock` after editing os_bridge/.\n");
+    content.push_str("# Format:\n");
+    content.push_str("#   file <os_bridge/path.aware> sha256=<64-hex-sha256>\n");
+    content.push_str("#   export <symbol> from <os_bridge/path.aware> reads=[...] writes=[...]\n\n");
+
+    for lf in &locked_files {
+        content.push_str(&format!("file {} sha256={}\n", lf.path, lf.sha256));
+    }
+    if !export_entries.is_empty() {
+        content.push('\n');
+    }
+    for exp in &export_entries {
+        content.push_str(&format!(
+            "export {} from {} reads=[{}] writes=[{}]\n",
+            exp.name,
+            exp.source_file,
+            exp.reads.join(", "),
+            exp.writes.join(", ")
+        ));
+    }
+
+    let lock = BridgeLock::parse(&content)?;
+    fs::write(&lock_path, content)
+        .map_err(|err| format!("failed to write '{}': {err}", lock_path.display()))?;
+    Ok(lock)
+}
+
+fn default_bridge_permissions(name: &str, f: &FnDecl) -> (Vec<String>, Vec<String>) {
+    match name {
+        "os_log" => (vec![], vec!["OsConsole".to_string()]),
+        "fs_read" | "fs_exists" => (vec!["OsFs".to_string()], vec![]),
+        "fs_write" => (vec![], vec!["OsFs".to_string()]),
+        "proc_exec" => (vec![], vec!["OsProc".to_string()]),
+        "cli_argc" | "cli_argv" => (vec!["OsProc".to_string()], vec![]),
+        _ => {
+            if f.has_reads_clause || f.has_writes_clause {
+                (f.reads.clone(), f.writes.clone())
+            } else {
+                (vec!["OsBridge".to_string()], vec!["OsBridge".to_string()])
+            }
+        }
+    }
+}
+
+/// Verified project metadata returned by Stage 3 for downstream Stage 4 codegen.
+#[derive(Debug, Clone)]
+pub struct AuditedProject {
+    pub merged_program: Program,
+    pub bridge_modules: Vec<(String, Program)>,
+    pub imported_files: Vec<String>,
+}
+
+/// Entry point used by `awarec` CLI: locates `bridge.lock` in the project root,
+/// verifies hashes of locked `/os_bridge/` files, resolves multi-file `import`
+/// graphs with cycle detection and Two-Zone isolation, and runs Stage 3 AI-Audit.
+pub fn audit_project_file(
+    source_path: &Path,
+    program: &Program,
+) -> Result<AuditedProject, Vec<AuditError>> {
+    let abs_source = normalize_abs_path(&resolve_abs_path(source_path));
+    let project_root = find_project_root(&abs_source);
+
+    let (rel_source, bridge_lock, bridge_modules) = if let Some(ref root) = project_root {
+        let rel = abs_source
+            .strip_prefix(root)
+            .map(|p| normalize_rel_path(&p.to_string_lossy()))
+            .unwrap_or_else(|_| normalize_rel_path(&source_path.to_string_lossy()));
+
+        let lock_path = root.join("bridge.lock");
+        let lock_text = fs::read_to_string(&lock_path).map_err(|err| {
+            vec![AuditError {
+                rule: AuditRule::OsBridge,
+                file: lock_path.display().to_string(),
+                span: None,
+                message: format!("failed to read bridge.lock: {err}"),
+            }]
+        })?;
+        let lock = BridgeLock::parse(&lock_text).map_err(|msg| {
+            vec![AuditError {
+                rule: AuditRule::OsBridge,
+                file: "bridge.lock".to_string(),
+                span: None,
+                message: msg,
+            }]
+        })?;
+
+        let mut modules = Vec::new();
+        let mut errors = Vec::new();
+        for locked in &lock.files {
+            let full_path = root.join(&locked.path);
+            let bytes = match fs::read(&full_path) {
+                Ok(b) => b,
+                Err(err) => {
+                    errors.push(AuditError {
+                        rule: AuditRule::OsBridge,
+                        file: "bridge.lock".to_string(),
+                        span: None,
+                        message: format!(
+                            "locked bridge file '{}' could not be read: {err}",
+                            locked.path
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            let actual_hash = sha256_hex(&bytes);
+            if actual_hash != locked.sha256 {
+                errors.push(AuditError {
+                    rule: AuditRule::OsBridge,
+                    file: locked.path.clone(),
+                    span: None,
+                    message: format!(
+                        "SHA-256 mismatch against bridge.lock (expected {}, found {})",
+                        locked.sha256, actual_hash
+                    ),
+                });
+                continue;
+            }
+
+            // If we are directly auditing this bridge file, reuse the already-parsed AST.
+            if locked.path == rel {
+                modules.push((locked.path.clone(), program.clone()));
+                continue;
+            }
+
+            let src_text = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(err) => {
+                    errors.push(AuditError {
+                        rule: AuditRule::OsBridge,
+                        file: locked.path.clone(),
+                        span: None,
+                        message: format!("bridge file is not valid UTF-8: {err}"),
+                    });
+                    continue;
+                }
+            };
+            let tokens = match Lexer::new(&src_text).tokenize() {
+                Ok(t) => t,
+                Err(err) => {
+                    errors.push(AuditError {
+                        rule: AuditRule::OsBridge,
+                        file: locked.path.clone(),
+                        span: Some(err.span),
+                        message: format!("failed to lex bridge file: {}", err.message),
+                    });
+                    continue;
+                }
+            };
+            match Parser::new(tokens).parse_program() {
+                Ok(parsed) => modules.push((locked.path.clone(), parsed)),
+                Err(err) => {
+                    errors.push(AuditError {
+                        rule: AuditRule::OsBridge,
+                        file: locked.path.clone(),
+                        span: Some(err.span),
+                        message: format!("failed to parse bridge file: {}", err.message),
+                    });
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        (rel, Some(lock), modules)
+    } else {
+        (
+            normalize_rel_path(&source_path.to_string_lossy()),
+            None,
+            Vec::new(),
+        )
+    };
+
+    // Enforce Rule 4 outward-import isolation on all locked /os_bridge/ modules.
+    if let Some(ref root) = project_root {
+        let mut bridge_import_errors = Vec::new();
+        for (bpath, bprog) in &bridge_modules {
+            let b_abs = normalize_abs_path(&root.join(bpath));
+            let b_dir = b_abs.parent().unwrap_or(root.as_path());
+            for item in &bprog.items {
+                if let Item::Import(imp) = item {
+                    let target_abs = normalize_abs_path(&b_dir.join(&imp.path));
+                    let target_rel = display_rel_path(&target_abs, Some(root.as_path()));
+                    if !is_under_os_bridge(&target_rel) {
+                        bridge_import_errors.push(AuditError {
+                            rule: AuditRule::OsBridge,
+                            file: bpath.clone(),
+                            span: Some(imp.span),
+                            message: format!(
+                                "/os_bridge/ file '{bpath}' cannot import '{}' outside /os_bridge/ (inward-only rule)",
+                                imp.path
+                            ),
+                        });
+                    } else if bridge_lock
+                        .as_ref()
+                        .is_none_or(|lock| !lock.is_locked_file(&target_rel))
+                    {
+                        bridge_import_errors.push(AuditError {
+                            rule: AuditRule::OsBridge,
+                            file: bpath.clone(),
+                            span: Some(imp.span),
+                            message: format!(
+                                "/os_bridge/ file '{bpath}' cannot import unlocked bridge file '{}'",
+                                imp.path
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if !bridge_import_errors.is_empty() {
+            return Err(bridge_import_errors);
+        }
+    }
+
+    // Resolve and merge multi-file imports relative to the entry file.
+    let mut loader = ModuleLoader {
+        project_root: project_root.as_deref(),
+        bridge_lock: bridge_lock.as_ref(),
+        visiting: Vec::new(),
+        visited: HashSet::new(),
+        merged_items: Vec::new(),
+        imported_files: Vec::new(),
+        errors: Vec::new(),
+    };
+    loader.load_file(&abs_source, program, true);
+    if !loader.errors.is_empty() {
+        return Err(loader.errors);
+    }
+
+    let merged_program = Program {
+        items: loader.merged_items,
+    };
+    audit_in_memory(
+        &rel_source,
+        &merged_program,
+        bridge_lock.as_ref(),
+        &bridge_modules,
+    )?;
+
+    Ok(AuditedProject {
+        merged_program,
+        bridge_modules,
+        imported_files: loader.imported_files,
+    })
+}
+
+struct ModuleLoader<'a> {
+    project_root: Option<&'a Path>,
+    bridge_lock: Option<&'a BridgeLock>,
+    visiting: Vec<PathBuf>,
+    visited: HashSet<PathBuf>,
+    merged_items: Vec<Item>,
+    imported_files: Vec<String>,
+    errors: Vec<AuditError>,
+}
+
+impl<'a> ModuleLoader<'a> {
+    fn load_file(&mut self, abs_path: &Path, prog: &Program, is_entry: bool) {
+        let current_rel = display_rel_path(abs_path, self.project_root);
+        let current_in_bridge = is_under_os_bridge(&current_rel);
+        let current_dir = abs_path.parent().unwrap_or(Path::new("."));
+
+        self.visiting.push(abs_path.to_path_buf());
+
+        for item in &prog.items {
+            let Item::Import(imp) = item else { continue };
+            let target_abs = normalize_abs_path(&current_dir.join(&imp.path));
+            let target_rel = display_rel_path(&target_abs, self.project_root);
+            let target_in_bridge = is_under_os_bridge(&target_rel);
+
+            // Rule 4: Two-Zone OS Bridge import isolation.
+            if current_in_bridge && !target_in_bridge {
+                self.errors.push(AuditError {
+                    rule: AuditRule::OsBridge,
+                    file: current_rel.clone(),
+                    span: Some(imp.span),
+                    message: format!(
+                        "/os_bridge/ file '{current_rel}' cannot import '{}' outside /os_bridge/ (inward-only rule)",
+                        imp.path
+                    ),
+                });
+                continue;
+            }
+
+            if target_in_bridge {
+                let locked = self
+                    .bridge_lock
+                    .is_some_and(|lock| lock.is_locked_file(&target_rel));
+                if !locked {
+                    self.errors.push(AuditError {
+                        rule: AuditRule::OsBridge,
+                        file: current_rel.clone(),
+                        span: Some(imp.span),
+                        message: format!(
+                            "cannot import unapproved /os_bridge/ file '{}' not listed in bridge.lock",
+                            imp.path
+                        ),
+                    });
+                } else if !current_in_bridge {
+                    // Core importing a locked /os_bridge/ module: its symbols are already
+                    // loaded into Zone 1 `bridge_modules` (do not merge raw externs into core).
+                    if !self.imported_files.contains(&target_rel) {
+                        self.imported_files.push(target_rel);
+                    }
+                }
+                continue;
+            }
+
+            // Cycle detection
+            if let Some(cycle_pos) = self.visiting.iter().position(|p| p == &target_abs) {
+                let mut chain: Vec<String> = self.visiting[cycle_pos..]
+                    .iter()
+                    .map(|p| display_rel_path(p, self.project_root))
+                    .collect();
+                chain.push(target_rel);
+                self.errors.push(AuditError {
+                    rule: AuditRule::TypeSafety,
+                    file: current_rel.clone(),
+                    span: Some(imp.span),
+                    message: format!("circular import detected: {}", chain.join(" -> ")),
+                });
+                continue;
+            }
+
+            // Deduplication (diamond imports)
+            if self.visited.contains(&target_abs) {
+                continue;
+            }
+
+            let src = match fs::read_to_string(&target_abs) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: current_rel.clone(),
+                        span: Some(imp.span),
+                        message: format!(
+                            "failed to load imported module '{}': {err}",
+                            imp.path
+                        ),
+                    });
+                    continue;
+                }
+            };
+            let tokens = match Lexer::new(&src).tokenize() {
+                Ok(t) => t,
+                Err(err) => {
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: target_rel,
+                        span: Some(err.span),
+                        message: format!("failed to lex imported module: {}", err.message),
+                    });
+                    continue;
+                }
+            };
+            let child_prog = match Parser::new(tokens).parse_program() {
+                Ok(p) => p,
+                Err(err) => {
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: target_rel,
+                        span: Some(err.span),
+                        message: format!("failed to parse imported module: {}", err.message),
+                    });
+                    continue;
+                }
+            };
+
+            self.load_file(&target_abs, &child_prog, false);
+        }
+
+        self.visiting.pop();
+        self.visited.insert(abs_path.to_path_buf());
+        if !is_entry && !self.imported_files.contains(&current_rel) {
+            self.imported_files.push(current_rel);
+        }
+
+        for item in &prog.items {
+            if !matches!(item, Item::Import(_)) {
+                self.merged_items.push(item.clone());
+            }
+        }
+    }
+}
+
+fn normalize_abs_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            PathComponent::CurDir => {}
+            PathComponent::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn display_rel_path(abs_path: &Path, project_root: Option<&Path>) -> String {
+    if let Some(root) = project_root {
+        if let Ok(stripped) = abs_path.strip_prefix(root) {
+            return normalize_rel_path(&stripped.to_string_lossy());
+        }
+    }
+    normalize_rel_path(&abs_path.to_string_lossy())
+}
+
+/// Runs the full 6-rule Stage 3 audit in memory (used both by CLI and unit tests).
+pub fn audit_in_memory(
+    source_path: &str,
+    program: &Program,
+    bridge_lock: Option<&BridgeLock>,
+    bridge_modules: &[(String, Program)],
+) -> Result<(), Vec<AuditError>> {
+    let norm_path = normalize_rel_path(source_path);
+    let mut auditor = Auditor::new(norm_path, program, bridge_lock, bridge_modules);
+    auditor.run();
+    if auditor.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(auditor.errors)
+    }
+}
+
+fn resolve_abs_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn find_project_root(abs_source: &Path) -> Option<PathBuf> {
+    let mut dir = abs_source.parent();
+    while let Some(current) = dir {
+        if current.join("bridge.lock").is_file() {
+            return Some(current.to_path_buf());
+        }
+        dir = current.parent();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("bridge.lock").is_file() {
+            return Some(cwd);
+        }
+    }
+    None
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            PathComponent::CurDir => {}
+            PathComponent::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
+            PathComponent::ParentDir => parts.push("..".to_string()),
+            PathComponent::RootDir | PathComponent::Prefix(_) => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn is_builtin_pure_fn(name: &str) -> bool {
+    matches!(name, "int_to_str" | "str_to_int")
+}
+
+fn is_under_os_bridge(norm_path: &str) -> bool {
+    norm_path.starts_with("os_bridge/") && !norm_path.split('/').any(|seg| seg == "..")
+}
+
+// ============================================================================
+// Core Stage 3 Auditor
+// ============================================================================
+
+struct Auditor<'a> {
+    source_path: String,
+    is_approved_bridge_file: bool,
+    program: &'a Program,
+    bridge_lock: Option<&'a BridgeLock>,
+    bridge_modules: &'a [(String, Program)],
+
+    components: HashSet<String>,
+    lease_components: HashSet<String>,
+    comp_field_types: HashMap<(String, String), Type>,
+    structs: HashMap<String, &'a StructDecl>,
+    enums: HashMap<String, &'a EnumDecl>,
+    struct_field_types: HashMap<(String, String), Type>,
+    enum_variants: HashMap<(String, String), Option<Type>>,
+    fn_decls: HashMap<String, &'a FnDecl>,
+    extern_decls: HashSet<String>,
+    bridge_fn_names: HashSet<String>,
+    bridge_exports: HashMap<String, BridgeExport>,
+
+    /// Per-function direct reads/writes and calls collected during analysis.
+    direct_reads: HashMap<String, Vec<(String, Span)>>,
+    direct_writes: HashMap<String, Vec<(String, Span)>>,
+    direct_calls: HashMap<String, Vec<(String, Span)>>,
+
+    /// Transitive effective reads/writes across the call graph.
+    effective_reads: HashMap<String, BTreeSet<String>>,
+    effective_writes: HashMap<String, BTreeSet<String>>,
+
+    /// Reachable functions from entry roots (main or bridge exports).
+    reachable_fns: HashSet<String>,
+
+    /// Program-wide component field reads & writes across reachable functions.
+    global_field_reads: HashSet<(String, String)>,
+    global_field_writes: Vec<(String, String, Span)>,
+
+    /// Program-wide user struct field reads & writes across reachable functions.
+    global_struct_field_reads: HashSet<(String, String)>,
+    global_struct_field_writes: Vec<(String, String, Span)>,
+
+    errors: Vec<AuditError>,
+}
+
+impl<'a> Auditor<'a> {
+    fn new(
+        source_path: String,
+        program: &'a Program,
+        bridge_lock: Option<&'a BridgeLock>,
+        bridge_modules: &'a [(String, Program)],
+    ) -> Self {
+        let is_approved_bridge_file = bridge_lock
+            .map(|lock| lock.is_locked_file(&source_path))
+            .unwrap_or(false);
+
+        let mut components = HashSet::new();
+        let mut lease_components = HashSet::new();
+        let mut comp_field_types = HashMap::new();
+        let mut structs = HashMap::new();
+        let mut enums = HashMap::new();
+        let mut struct_field_types = HashMap::new();
+        let mut enum_variants = HashMap::new();
+        let mut fn_decls = HashMap::new();
+        let mut extern_decls = HashSet::new();
+        let mut bridge_fn_names = HashSet::new();
+
+        for item in &program.items {
+            match item {
+                Item::Component(c) => {
+                    components.insert(c.name.clone());
+                    for f in &c.fields {
+                        comp_field_types.insert((c.name.clone(), f.name.clone()), f.ty.clone());
+                    }
+                }
+                Item::LeaseComponent(c) => {
+                    components.insert(c.name.clone());
+                    lease_components.insert(c.name.clone());
+                    for f in &c.fields {
+                        comp_field_types.insert((c.name.clone(), f.name.clone()), f.ty.clone());
+                    }
+                }
+                Item::Struct(s) => {
+                    for f in &s.fields {
+                        struct_field_types.insert((s.name.clone(), f.name.clone()), f.ty.clone());
+                    }
+                    structs.insert(s.name.clone(), s);
+                }
+                Item::Enum(e) => {
+                    for v in &e.variants {
+                        enum_variants.insert((e.name.clone(), v.name.clone()), v.payload.clone());
+                    }
+                    enums.insert(e.name.clone(), e);
+                }
+                Item::ExternFn(e) => {
+                    extern_decls.insert(e.name.clone());
+                }
+                Item::Import(_) => {}
+                Item::Fn(f) => {
+                    fn_decls.insert(f.name.clone(), f);
+                }
+            }
+        }
+
+        for (_, bprog) in bridge_modules {
+            for item in &bprog.items {
+                match item {
+                    Item::Component(c) => {
+                        components.insert(c.name.clone());
+                        for f in &c.fields {
+                            comp_field_types.insert((c.name.clone(), f.name.clone()), f.ty.clone());
+                        }
+                    }
+                    Item::LeaseComponent(c) => {
+                        components.insert(c.name.clone());
+                        lease_components.insert(c.name.clone());
+                        for f in &c.fields {
+                            comp_field_types.insert((c.name.clone(), f.name.clone()), f.ty.clone());
+                        }
+                    }
+                    Item::Struct(s) => {
+                        for f in &s.fields {
+                            struct_field_types
+                                .insert((s.name.clone(), f.name.clone()), f.ty.clone());
+                        }
+                        structs.insert(s.name.clone(), s);
+                    }
+                    Item::Enum(e) => {
+                        for v in &e.variants {
+                            enum_variants
+                                .insert((e.name.clone(), v.name.clone()), v.payload.clone());
+                        }
+                        enums.insert(e.name.clone(), e);
+                    }
+                    Item::Fn(f) => {
+                        bridge_fn_names.insert(f.name.clone());
+                    }
+                    Item::ExternFn(_) | Item::Import(_) => {}
+                }
+            }
+        }
+
+        let bridge_exports = bridge_lock
+            .map(|lock| lock.exports.clone())
+            .unwrap_or_default();
+
+        Self {
+            source_path,
+            is_approved_bridge_file,
+            program,
+            bridge_lock,
+            bridge_modules,
+            components,
+            lease_components,
+            comp_field_types,
+            structs,
+            enums,
+            struct_field_types,
+            enum_variants,
+            fn_decls,
+            extern_decls,
+            bridge_fn_names,
+            bridge_exports,
+            direct_reads: HashMap::new(),
+            direct_writes: HashMap::new(),
+            direct_calls: HashMap::new(),
+            effective_reads: HashMap::new(),
+            effective_writes: HashMap::new(),
+            reachable_fns: HashSet::new(),
+            global_field_reads: HashSet::new(),
+            global_field_writes: Vec::new(),
+            global_struct_field_reads: HashSet::new(),
+            global_struct_field_writes: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn run(&mut self) {
+        self.collect_direct_accesses_and_calls();
+        self.compute_transitive_contracts();
+
+        // Rule 4: Two-Zone OS Bridge & bridge.lock
+        self.check_rule4_os_bridge();
+
+        // Rule 1: Orphan Functions
+        self.check_rule1_orphan_functions();
+
+        // Rule 3: Explicit reads / writes Contracts
+        self.check_rule3_contracts();
+
+        // Rule 5: Component-Scoped try / catch
+        self.check_rule5_try_catch();
+
+        // Rule 6: Mandatory alive() Guards
+        self.check_rule6_alive_guards();
+
+        // List<T> element type safety
+        self.check_list_type_safety();
+
+        // Rule 2: Unread Variables & Dead-End Writes
+        self.check_rule2_unread_and_dead_writes();
+    }
+
+    fn make_type_env(&self, f: &FnDecl) -> TypeEnv {
+        TypeEnv::from_fn(
+            f,
+            &self.fn_decls,
+            &self.comp_field_types,
+            &self.struct_field_types,
+            &self.enum_variants,
+        )
+    }
+
+    fn push_error(&mut self, rule: AuditRule, file: impl Into<String>, span: Option<Span>, message: impl Into<String>) {
+        self.errors.push(AuditError {
+            rule,
+            file: file.into(),
+            span,
+            message: message.into(),
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Pre-pass: direct component reads, writes, and function calls
+    // ------------------------------------------------------------------------
+
+    fn collect_direct_accesses_and_calls(&mut self) {
+        for item in &self.program.items {
+            if let Item::Fn(f) = item {
+                let mut reads = Vec::new();
+                let mut writes = Vec::new();
+                let mut calls = Vec::new();
+                let mut env = self.make_type_env(f);
+                self.scan_block_accesses(&f.body, &mut env, &mut reads, &mut writes, &mut calls);
+                self.direct_reads.insert(f.name.clone(), reads);
+                self.direct_writes.insert(f.name.clone(), writes);
+                self.direct_calls.insert(f.name.clone(), calls);
+            }
+        }
+    }
+
+    fn scan_block_accesses(
+        &self,
+        block: &Block,
+        env: &mut TypeEnv,
+        reads: &mut Vec<(String, Span)>,
+        writes: &mut Vec<(String, Span)>,
+        calls: &mut Vec<(String, Span)>,
+    ) {
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.scan_stmt_accesses(stmt, env, reads, writes, calls);
+        }
+        env.pop_scope();
+    }
+
+    fn resolve_lease_intrinsic<'b>(&self, expr: &'b Expr) -> Option<(&'b str, &'b str)> {
+        if let Expr::Call { callee, .. } = expr {
+            if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                if let Expr::Ident(comp, _) = object.as_ref() {
+                    if self.lease_components.contains(comp)
+                        && (field == "spawn" || field == "tick")
+                    {
+                        return Some((comp.as_str(), field.as_str()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_stmt_accesses(
+        &self,
+        stmt: &Stmt,
+        env: &mut TypeEnv,
+        reads: &mut Vec<(String, Span)>,
+        writes: &mut Vec<(String, Span)>,
+        calls: &mut Vec<(String, Span)>,
+    ) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.scan_expr_accesses(value, env, reads, writes, calls);
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                // Index expressions inside LHS are always read.
+                self.scan_assign_target_subexprs(target, env, reads, writes, calls);
+                if let Some((comp, span)) = self.resolve_expr_component(target, env) {
+                    if *op != AssignOp::Assign {
+                        reads.push((comp.clone(), span));
+                    }
+                    writes.push((comp, span));
+                }
+                self.scan_expr_accesses(value, env, reads, writes, calls);
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if let Some((comp, span)) = self.resolve_expr_component(target, env) {
+                    reads.push((comp, span));
+                }
+                self.scan_expr_accesses(target, env, reads, writes, calls);
+                self.scan_block_accesses(then_branch, env, reads, writes, calls);
+                self.scan_block_accesses(else_branch, env, reads, writes, calls);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.scan_expr_accesses(condition, env, reads, writes, calls);
+                self.scan_block_accesses(then_branch, env, reads, writes, calls);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            self.scan_block_accesses(b, env, reads, writes, calls);
+                        }
+                        ElseBranch::If(nested) => {
+                            self.scan_stmt_accesses(nested, env, reads, writes, calls);
+                        }
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.scan_expr_accesses(condition, env, reads, writes, calls);
+                self.scan_block_accesses(body, env, reads, writes, calls);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.scan_expr_accesses(scrutinee, env, reads, writes, calls);
+                for arm in arms {
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), payload_ty.clone());
+                        }
+                    }
+                    for s in &arm.body.stmts {
+                        self.scan_stmt_accesses(s, env, reads, writes, calls);
+                    }
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.scan_block_accesses(try_block, env, reads, writes, calls);
+                env.push_scope();
+                if let Some(binding) = catch_binding {
+                    env.insert(binding.clone(), Type::String);
+                }
+                for s in &catch_block.stmts {
+                    self.scan_stmt_accesses(s, env, reads, writes, calls);
+                }
+                env.pop_scope();
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(expr) = value {
+                    self.scan_expr_accesses(expr, env, reads, writes, calls);
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(expr) = message {
+                    self.scan_expr_accesses(expr, env, reads, writes, calls);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.scan_expr_accesses(expr, env, reads, writes, calls);
+            }
+        }
+    }
+
+    fn scan_assign_target_subexprs(
+        &self,
+        target: &Expr,
+        env: &TypeEnv,
+        reads: &mut Vec<(String, Span)>,
+        writes: &mut Vec<(String, Span)>,
+        calls: &mut Vec<(String, Span)>,
+    ) {
+        match target {
+            Expr::FieldAccess { object, .. } => {
+                self.scan_assign_target_subexprs(object, env, reads, writes, calls);
+            }
+            Expr::Index { object, index, .. } => {
+                self.scan_assign_target_subexprs(object, env, reads, writes, calls);
+                self.scan_expr_accesses(index, env, reads, writes, calls);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_expr_accesses(
+        &self,
+        expr: &Expr,
+        env: &TypeEnv,
+        reads: &mut Vec<(String, Span)>,
+        writes: &mut Vec<(String, Span)>,
+        calls: &mut Vec<(String, Span)>,
+    ) {
+        if let Some((comp, method)) = self.resolve_lease_intrinsic(expr) {
+            let span = expr.span();
+            if method == "tick" {
+                reads.push((comp.to_string(), span));
+            }
+            writes.push((comp.to_string(), span));
+            if let Expr::Call { args, .. } = expr {
+                for arg in args {
+                    self.scan_expr_accesses(arg, env, reads, writes, calls);
+                }
+            }
+            return;
+        }
+
+        match expr {
+            Expr::FieldAccess { object, span, .. } => {
+                if let Some((comp, _)) = self.resolve_expr_component(expr, env) {
+                    reads.push((comp, *span));
+                }
+                self.scan_assign_target_subexprs(object, env, reads, writes, calls);
+            }
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => {
+                if let Some((comp, _)) = self.resolve_expr_component(expr, env) {
+                    reads.push((comp, *span));
+                }
+                self.scan_expr_accesses(index, env, reads, writes, calls);
+                self.scan_assign_target_subexprs(object, env, reads, writes, calls);
+            }
+            Expr::Alive { target, span } => {
+                if let Some((comp, _)) = self.resolve_expr_component(target, env) {
+                    reads.push((comp, *span));
+                }
+                self.scan_expr_accesses(target, env, reads, writes, calls);
+            }
+            Expr::Unary { operand, .. } => {
+                self.scan_expr_accesses(operand, env, reads, writes, calls);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.scan_expr_accesses(left, env, reads, writes, calls);
+                self.scan_expr_accesses(right, env, reads, writes, calls);
+            }
+            Expr::Call { callee, args, span } => {
+                if let Expr::Ident(name, _) = callee.as_ref() {
+                    calls.push((name.clone(), *span));
+                } else {
+                    self.scan_expr_accesses(callee, env, reads, writes, calls);
+                }
+                for arg in args {
+                    self.scan_expr_accesses(arg, env, reads, writes, calls);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, val, _) in fields {
+                    self.scan_expr_accesses(val, env, reads, writes, calls);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::ListNew { .. }
+            | Expr::Ident(_, _) => {}
+        }
+    }
+
+    /// Resolves the component name accessed by an expression such as:
+    /// - `Position[0].x` or `Health.hp` (direct SoA component table access)
+    /// - `proj.vx` or `proj` (variable typed as a component / lease component)
+    fn resolve_expr_component(&self, expr: &Expr, env: &TypeEnv) -> Option<(String, Span)> {
+        match expr {
+            Expr::FieldAccess { object, span, .. } => {
+                self.resolve_expr_component(object, env)
+                    .map(|(c, _)| (c, *span))
+            }
+            Expr::Index { object, span, .. } => {
+                self.resolve_expr_component(object, env)
+                    .map(|(c, _)| (c, *span))
+            }
+            Expr::Ident(name, span) => {
+                if self.components.contains(name) {
+                    return Some((name.clone(), *span));
+                }
+                if let Some(Type::Named(ty_name)) = env.lookup(name) {
+                    if self.components.contains(ty_name) {
+                        return Some((ty_name.clone(), *span));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn compute_transitive_contracts(&mut self) {
+        // Seed with bridge export permissions.
+        for (name, exp) in &self.bridge_exports {
+            self.effective_reads
+                .insert(name.clone(), exp.reads.iter().cloned().collect());
+            self.effective_writes
+                .insert(name.clone(), exp.writes.iter().cloned().collect());
+        }
+
+        // Seed with declared + direct accesses for all functions in this program.
+        for (name, f) in &self.fn_decls {
+            let mut r: BTreeSet<String> = f.reads.iter().cloned().collect();
+            let mut w: BTreeSet<String> = f.writes.iter().cloned().collect();
+            if let Some(dr) = self.direct_reads.get(name) {
+                for (c, _) in dr {
+                    r.insert(c.clone());
+                }
+            }
+            if let Some(dw) = self.direct_writes.get(name) {
+                for (c, _) in dw {
+                    w.insert(c.clone());
+                }
+            }
+            self.effective_reads.insert(name.clone(), r);
+            self.effective_writes.insert(name.clone(), w);
+        }
+
+        // Fixpoint propagation across the call graph.
+        let fn_names: Vec<String> = self.fn_decls.keys().cloned().collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for name in &fn_names {
+                let callees: Vec<String> = self
+                    .direct_calls
+                    .get(name)
+                    .map(|v| v.iter().map(|(c, _)| c.clone()).collect())
+                    .unwrap_or_default();
+
+                let mut add_r = Vec::new();
+                let mut add_w = Vec::new();
+                for callee in &callees {
+                    if let Some(cr) = self.effective_reads.get(callee) {
+                        add_r.extend(cr.iter().cloned());
+                    }
+                    if let Some(cw) = self.effective_writes.get(callee) {
+                        add_w.extend(cw.iter().cloned());
+                    }
+                }
+
+                let r_set = self.effective_reads.entry(name.clone()).or_default();
+                for item in add_r {
+                    if r_set.insert(item) {
+                        changed = true;
+                    }
+                }
+                let w_set = self.effective_writes.entry(name.clone()).or_default();
+                for item in add_w {
+                    if w_set.insert(item) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule 4: Two-Zone OS Bridge & bridge.lock
+    // ------------------------------------------------------------------------
+
+    fn check_rule4_os_bridge(&mut self) {
+        if !self.is_approved_bridge_file {
+            // Core code (or an unlisted file under os_bridge/) may NOT declare extern fn.
+            for item in &self.program.items {
+                if let Item::ExternFn(ext) = item {
+                    self.push_error(
+                        AuditRule::OsBridge,
+                        self.source_path.clone(),
+                        Some(ext.span),
+                        format!(
+                            "'extern fn {}' is forbidden outside bridge.lock-approved /os_bridge/ files",
+                            ext.name
+                        ),
+                    );
+                }
+            }
+
+            // Core code may only call functions defined in core or exported in bridge.lock.
+            for (fn_name, calls) in &self.direct_calls.clone() {
+                for (callee, span) in calls {
+                    if self.extern_decls.contains(callee) {
+                        self.push_error(
+                            AuditRule::OsBridge,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "function '{fn_name}' cannot call raw extern '{callee}' directly outside /os_bridge/"
+                            ),
+                        );
+                    } else if !self.fn_decls.contains_key(callee)
+                        && !self.bridge_exports.contains_key(callee)
+                        && !is_builtin_pure_fn(callee)
+                    {
+                        self.push_error(
+                            AuditRule::OsBridge,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "function '{fn_name}' calls unapproved OS/external function '{callee}' not listed in bridge.lock"
+                            ),
+                        );
+                    }
+                }
+            }
+        } else {
+            // Approved /os_bridge/ file: inward-only calls (cannot call outside /os_bridge/).
+            let mut allowed_targets: HashSet<String> = self.extern_decls.clone();
+            allowed_targets.extend(self.fn_decls.keys().cloned());
+            allowed_targets.extend(self.bridge_fn_names.iter().cloned());
+
+            for (fn_name, calls) in &self.direct_calls.clone() {
+                for (callee, span) in calls {
+                    if !allowed_targets.contains(callee) && !is_builtin_pure_fn(callee) {
+                        self.push_error(
+                            AuditRule::OsBridge,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "/os_bridge/ function '{fn_name}' cannot call '{callee}' outside /os_bridge/ (inward-only rule)"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify all loaded bridge modules referenced by bridge.lock.
+        if let Some(lock) = self.bridge_lock {
+            let mut module_fns: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut all_bridge_fns: HashSet<String> = HashSet::new();
+
+            for (bpath, bprog) in self.bridge_modules {
+                let mut fns = HashSet::new();
+                for item in &bprog.items {
+                    if let Item::Fn(f) = item {
+                        fns.insert(f.name.clone());
+                        all_bridge_fns.insert(f.name.clone());
+                    }
+                }
+                module_fns.insert(bpath.clone(), fns);
+            }
+
+            // Ensure every export listed in bridge.lock exists in its declared bridge file.
+            for exp in lock.exports.values() {
+                if let Some(fns) = module_fns.get(&exp.source_file) {
+                    if !fns.contains(&exp.name) {
+                        self.push_error(
+                            AuditRule::OsBridge,
+                            "bridge.lock",
+                            None,
+                            format!(
+                                "bridge.lock exports '{}' from '{}', but no such 'fn' exists in that file",
+                                exp.name, exp.source_file
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // Ensure no bridge module calls outside /os_bridge/ (inward-only direction).
+            for (bpath, bprog) in self.bridge_modules {
+                let mut local_externs = HashSet::new();
+                for item in &bprog.items {
+                    if let Item::ExternFn(e) = item {
+                        local_externs.insert(e.name.clone());
+                    }
+                }
+                for item in &bprog.items {
+                    if let Item::Fn(f) = item {
+                        let mut calls = Vec::new();
+                        collect_raw_calls_in_block(&f.body, &mut calls);
+                        for (callee, span) in calls {
+                            if !local_externs.contains(&callee)
+                                && !all_bridge_fns.contains(&callee)
+                                && !is_builtin_pure_fn(&callee)
+                            {
+                                self.push_error(
+                                    AuditRule::OsBridge,
+                                    bpath.clone(),
+                                    Some(span),
+                                    format!(
+                                        "/os_bridge/ function '{}' cannot call '{}' outside /os_bridge/ (inward-only rule)",
+                                        f.name, callee
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule 1: Orphan Functions
+    // ------------------------------------------------------------------------
+
+    fn check_rule1_orphan_functions(&mut self) {
+        let mut roots: Vec<String> = Vec::new();
+        if self.is_approved_bridge_file {
+            if let Some(lock) = self.bridge_lock {
+                roots = lock.exports_for_file(&self.source_path);
+            }
+        } else if self.fn_decls.contains_key("main") {
+            roots.push("main".to_string());
+        }
+
+        let mut queue = VecDeque::new();
+        for root in roots {
+            if self.fn_decls.contains_key(&root) && self.reachable_fns.insert(root.clone()) {
+                queue.push_back(root);
+            }
+        }
+
+        while let Some(curr) = queue.pop_front() {
+            if let Some(calls) = self.direct_calls.get(&curr) {
+                for (callee, _) in calls {
+                    if self.fn_decls.contains_key(callee)
+                        && self.reachable_fns.insert(callee.clone())
+                    {
+                        queue.push_back(callee.clone());
+                    }
+                }
+            }
+        }
+
+        for item in &self.program.items {
+            if let Item::Fn(f) = item {
+                if !self.reachable_fns.contains(&f.name) {
+                    let root_desc = if self.is_approved_bridge_file {
+                        "bridge.lock exports"
+                    } else {
+                        "'main'"
+                    };
+                    self.push_error(
+                        AuditRule::OrphanFunction,
+                        self.source_path.clone(),
+                        Some(f.span),
+                        format!("orphan function '{}' is unreachable from {root_desc}", f.name),
+                    );
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule 3: Explicit reads / writes Contracts
+    // ------------------------------------------------------------------------
+
+    fn check_rule3_contracts(&mut self) {
+        if self.is_approved_bridge_file {
+            // /os_bridge/ files are permitted to wrap raw externs without reads/writes tags.
+            return;
+        }
+
+        for item in &self.program.items {
+            let Item::Fn(f) = item else { continue };
+
+            if !f.has_reads_clause && !f.has_writes_clause {
+                self.push_error(
+                    AuditRule::ReadsWritesContract,
+                    self.source_path.clone(),
+                    Some(f.span),
+                    format!(
+                        "function '{}' outside /os_bridge/ must declare explicit 'reads [...]' / 'writes [...]' contracts",
+                        f.name
+                    ),
+                );
+            }
+
+            let declared_reads: HashSet<&str> = f.reads.iter().map(String::as_str).collect();
+            let declared_writes: HashSet<&str> = f.writes.iter().map(String::as_str).collect();
+
+            // Direct component reads
+            if let Some(dreads) = self.direct_reads.get(&f.name).cloned() {
+                let mut reported = HashSet::new();
+                for (comp, span) in dreads {
+                    if !declared_reads.contains(comp.as_str()) && reported.insert(comp.clone()) {
+                        self.push_error(
+                            AuditRule::ReadsWritesContract,
+                            self.source_path.clone(),
+                            Some(span),
+                            format!(
+                                "function '{}' reads component '{}' without declaring it in 'reads [...]'",
+                                f.name, comp
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // Direct component writes
+            if let Some(dwrites) = self.direct_writes.get(&f.name).cloned() {
+                let mut reported = HashSet::new();
+                for (comp, span) in dwrites {
+                    if !declared_writes.contains(comp.as_str()) && reported.insert(comp.clone()) {
+                        self.push_error(
+                            AuditRule::ReadsWritesContract,
+                            self.source_path.clone(),
+                            Some(span),
+                            format!(
+                                "function '{}' writes component '{}' without declaring it in 'writes [...]'",
+                                f.name, comp
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // Transitive reads/writes via called functions and bridge functions
+            if let Some(calls) = self.direct_calls.get(&f.name).cloned() {
+                for (callee, span) in calls {
+                    let is_bridge = self.bridge_exports.contains_key(&callee);
+                    if let Some(req_reads) = self.effective_reads.get(&callee).cloned() {
+                        for comp in req_reads {
+                            if !declared_reads.contains(comp.as_str()) {
+                                let rule = if is_bridge {
+                                    AuditRule::OsBridge
+                                } else {
+                                    AuditRule::ReadsWritesContract
+                                };
+                                let kind = if is_bridge {
+                                    "OS bridge function"
+                                } else {
+                                    "function"
+                                };
+                                self.push_error(
+                                    rule,
+                                    self.source_path.clone(),
+                                    Some(span),
+                                    format!(
+                                        "function '{}' calls {kind} '{}' which requires 'reads [{}]'",
+                                        f.name, callee, comp
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(req_writes) = self.effective_writes.get(&callee).cloned() {
+                        for comp in req_writes {
+                            if !declared_writes.contains(comp.as_str()) {
+                                let rule = if is_bridge {
+                                    AuditRule::OsBridge
+                                } else {
+                                    AuditRule::ReadsWritesContract
+                                };
+                                let kind = if is_bridge {
+                                    "OS bridge function"
+                                } else {
+                                    "function"
+                                };
+                                self.push_error(
+                                    rule,
+                                    self.source_path.clone(),
+                                    Some(span),
+                                    format!(
+                                        "function '{}' calls {kind} '{}' which requires 'writes [{}]'",
+                                        f.name, callee, comp
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule 5: Component-Scoped try (Component) { ... } catch { ... }
+    // ------------------------------------------------------------------------
+
+    fn check_rule5_try_catch(&mut self) {
+        for item in &self.program.items {
+            if let Item::Fn(f) = item {
+                let mut env = self.make_type_env(f);
+                self.check_try_in_block(&f.body, &mut env);
+            }
+        }
+    }
+
+    fn check_try_in_block(&mut self, block: &Block, env: &mut TypeEnv) {
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.check_try_in_stmt(stmt, env);
+        }
+        env.pop_scope();
+    }
+
+    fn check_try_in_stmt(&mut self, stmt: &Stmt, env: &mut TypeEnv) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_try_in_block(then_branch, env);
+                self.check_try_in_block(else_branch, env);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_try_in_block(then_branch, env);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.check_try_in_block(b, env),
+                        ElseBranch::If(nested) => self.check_try_in_stmt(nested, env),
+                    }
+                }
+            }
+            Stmt::While { body, .. } => {
+                self.check_try_in_block(body, env);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), payload_ty.clone());
+                        }
+                    }
+                    for s in &arm.body.stmts {
+                        self.check_try_in_stmt(s, env);
+                    }
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                component,
+                try_block,
+                catch_binding,
+                catch_block,
+                span,
+            } => {
+                if !self.components.contains(component) {
+                    self.push_error(
+                        AuditRule::TryCatchPurity,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!(
+                            "'try ({component})' references unknown component '{component}'"
+                        ),
+                    );
+                }
+
+                if try_block.stmts.is_empty() {
+                    self.push_error(
+                        AuditRule::TryCatchPurity,
+                        self.source_path.clone(),
+                        Some(try_block.span),
+                        format!("'try ({component})' block cannot be empty"),
+                    );
+                } else {
+                    let outer_locals = env.all_var_names();
+                    let mut try_env = env.clone();
+                    let mut inner_locals = HashSet::new();
+                    self.verify_try_block_purity(
+                        component,
+                        try_block,
+                        &mut try_env,
+                        &outer_locals,
+                        &mut inner_locals,
+                    );
+                }
+
+                // Verify catch block is non-empty and performs recovery or fail/return.
+                if catch_block.stmts.is_empty() {
+                    self.push_error(
+                        AuditRule::TryCatchPurity,
+                        self.source_path.clone(),
+                        Some(catch_block.span),
+                        format!(
+                            "'catch' block for 'try ({component})' cannot be empty; must recover '{component}' or 'fail'"
+                        ),
+                    );
+                } else {
+                    let mut catch_env = env.clone();
+                    catch_env.push_scope();
+                    if let Some(binding) = catch_binding {
+                        catch_env.insert(binding.clone(), Type::String);
+                    }
+                    let has_recovery =
+                        self.block_has_recovery_or_fail(component, catch_block, &mut catch_env);
+                    if !has_recovery {
+                        self.push_error(
+                            AuditRule::TryCatchPurity,
+                            self.source_path.clone(),
+                            Some(catch_block.span),
+                            format!(
+                                "'catch' block for 'try ({component})' must mutate/recover '{component}' or propagate via 'fail'/'return'"
+                            ),
+                        );
+                    }
+                }
+
+                // Also recurse into nested try blocks inside try_block and catch_block.
+                self.check_try_in_block(try_block, env);
+                env.push_scope();
+                if let Some(binding) = catch_binding {
+                    env.insert(binding.clone(), Type::String);
+                }
+                for s in &catch_block.stmts {
+                    self.check_try_in_stmt(s, env);
+                }
+                env.pop_scope();
+            }
+            Stmt::Assign { .. } | Stmt::Return { .. } | Stmt::Fail { .. } | Stmt::Expr { .. } => {}
+        }
+    }
+
+    fn verify_try_block_purity(
+        &mut self,
+        scoped_comp: &str,
+        block: &Block,
+        env: &mut TypeEnv,
+        outer_locals: &HashSet<String>,
+        inner_locals: &mut HashSet<String>,
+    ) {
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.verify_try_stmt_purity(scoped_comp, stmt, env, outer_locals, inner_locals);
+        }
+        env.pop_scope();
+    }
+
+    fn verify_try_stmt_purity(
+        &mut self,
+        scoped_comp: &str,
+        stmt: &Stmt,
+        env: &mut TypeEnv,
+        outer_locals: &HashSet<String>,
+        inner_locals: &mut HashSet<String>,
+    ) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.verify_try_expr_purity(scoped_comp, value, env, outer_locals, inner_locals);
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                inner_locals.insert(name.clone());
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                if let Some(var_name) = root_ident_name(target) {
+                    if !self.components.contains(var_name)
+                        && outer_locals.contains(var_name)
+                        && !inner_locals.contains(var_name)
+                    {
+                        self.push_error(
+                            AuditRule::TryCatchPurity,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "cannot mutate outer variable/struct '{var_name}' inside 'try ({scoped_comp})'"
+                            ),
+                        );
+                    }
+                }
+                self.verify_try_expr_purity(scoped_comp, target, env, outer_locals, inner_locals);
+                self.verify_try_expr_purity(scoped_comp, value, env, outer_locals, inner_locals);
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.verify_try_expr_purity(scoped_comp, target, env, outer_locals, inner_locals);
+                self.verify_try_block_purity(scoped_comp, then_branch, env, outer_locals, inner_locals);
+                self.verify_try_block_purity(scoped_comp, else_branch, env, outer_locals, inner_locals);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.verify_try_expr_purity(scoped_comp, condition, env, outer_locals, inner_locals);
+                self.verify_try_block_purity(scoped_comp, then_branch, env, outer_locals, inner_locals);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.verify_try_block_purity(
+                            scoped_comp,
+                            b,
+                            env,
+                            outer_locals,
+                            inner_locals,
+                        ),
+                        ElseBranch::If(nested) => self.verify_try_stmt_purity(
+                            scoped_comp,
+                            nested,
+                            env,
+                            outer_locals,
+                            inner_locals,
+                        ),
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.verify_try_expr_purity(scoped_comp, condition, env, outer_locals, inner_locals);
+                self.verify_try_block_purity(scoped_comp, body, env, outer_locals, inner_locals);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.verify_try_expr_purity(scoped_comp, scrutinee, env, outer_locals, inner_locals);
+                for arm in arms {
+                    env.push_scope();
+                    let mut arm_inner = inner_locals.clone();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), payload_ty.clone());
+                        }
+                        arm_inner.insert(binding.clone());
+                    }
+                    for s in &arm.body.stmts {
+                        self.verify_try_stmt_purity(
+                            scoped_comp,
+                            s,
+                            env,
+                            outer_locals,
+                            &mut arm_inner,
+                        );
+                    }
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                component, span, ..
+            } => {
+                if component != scoped_comp {
+                    self.push_error(
+                        AuditRule::TryCatchPurity,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!(
+                            "nested 'try ({component})' inside 'try ({scoped_comp})' mixes components"
+                        ),
+                    );
+                }
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.verify_try_expr_purity(scoped_comp, e, env, outer_locals, inner_locals);
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.verify_try_expr_purity(scoped_comp, e, env, outer_locals, inner_locals);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.verify_try_expr_purity(scoped_comp, expr, env, outer_locals, inner_locals);
+            }
+        }
+    }
+
+    fn verify_try_expr_purity(
+        &mut self,
+        scoped_comp: &str,
+        expr: &Expr,
+        env: &TypeEnv,
+        outer_locals: &HashSet<String>,
+        inner_locals: &HashSet<String>,
+    ) {
+        if let Some((comp, _)) = self.resolve_lease_intrinsic(expr) {
+            if comp != scoped_comp {
+                self.push_error(
+                    AuditRule::TryCatchPurity,
+                    self.source_path.clone(),
+                    Some(expr.span()),
+                    format!(
+                        "statement inside 'try ({scoped_comp})' accesses component '{comp}'; only '{scoped_comp}' is permitted"
+                    ),
+                );
+            }
+            if let Expr::Call { args, .. } = expr {
+                for arg in args {
+                    self.verify_try_expr_purity(scoped_comp, arg, env, outer_locals, inner_locals);
+                }
+            }
+            return;
+        }
+
+        // Rule 5 for List<T> inside try (Component):
+        // - Mutating an outer list (.push/.set/.clear) is forbidden.
+        // - Accessing a List<ForeignComponent> is forbidden.
+        if let Expr::Call { callee, args, span } = expr {
+            if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                if let Some(Type::List(elem_ty)) = env.infer_expr_type(object) {
+                    if let Type::Named(comp) = elem_ty.as_ref() {
+                        if self.components.contains(comp) && comp != scoped_comp {
+                            self.push_error(
+                                AuditRule::TryCatchPurity,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "statement inside 'try ({scoped_comp})' accesses List<{comp}>; only '{scoped_comp}' is permitted"
+                                ),
+                            );
+                        }
+                    }
+                    if matches!(field.as_str(), "push" | "set" | "clear") {
+                        if let Expr::Ident(var_name, _) = object.as_ref() {
+                            if outer_locals.contains(var_name) && !inner_locals.contains(var_name) {
+                                self.push_error(
+                                    AuditRule::TryCatchPurity,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "cannot mutate outer list '{var_name}' via '.{field}()' inside 'try ({scoped_comp})'"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    for arg in args {
+                        self.verify_try_expr_purity(
+                            scoped_comp,
+                            arg,
+                            env,
+                            outer_locals,
+                            inner_locals,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
+        if let Some((comp, span)) = self.resolve_expr_component(expr, env) {
+            if comp != scoped_comp {
+                self.push_error(
+                    AuditRule::TryCatchPurity,
+                    self.source_path.clone(),
+                    Some(span),
+                    format!(
+                        "statement inside 'try ({scoped_comp})' accesses component '{comp}'; only '{scoped_comp}' is permitted"
+                    ),
+                );
+                return;
+            }
+        }
+
+        match expr {
+            Expr::FieldAccess { object, .. } => {
+                self.verify_try_expr_purity(scoped_comp, object, env, outer_locals, inner_locals);
+            }
+            Expr::Index { object, index, .. } => {
+                self.verify_try_expr_purity(scoped_comp, object, env, outer_locals, inner_locals);
+                self.verify_try_expr_purity(scoped_comp, index, env, outer_locals, inner_locals);
+            }
+            Expr::Alive { target, .. } => {
+                self.verify_try_expr_purity(scoped_comp, target, env, outer_locals, inner_locals);
+            }
+            Expr::Unary { operand, .. } => {
+                self.verify_try_expr_purity(scoped_comp, operand, env, outer_locals, inner_locals);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.verify_try_expr_purity(scoped_comp, left, env, outer_locals, inner_locals);
+                self.verify_try_expr_purity(scoped_comp, right, env, outer_locals, inner_locals);
+            }
+            Expr::Call { callee, args, span } => {
+                if let Expr::Ident(callee_name, _) = callee.as_ref() {
+                    if self.extern_decls.contains(callee_name) {
+                        self.push_error(
+                            AuditRule::TryCatchPurity,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "cannot call extern '{callee_name}' inside 'try ({scoped_comp})'"
+                            ),
+                        );
+                    }
+                    let mut foreign = BTreeSet::new();
+                    if let Some(rs) = self.effective_reads.get(callee_name) {
+                        for c in rs {
+                            if c != scoped_comp && c != "OsFs" {
+                                foreign.insert(c.clone());
+                            }
+                        }
+                    }
+                    if let Some(ws) = self.effective_writes.get(callee_name) {
+                        for c in ws {
+                            if c != scoped_comp && c != "OsFs" {
+                                foreign.insert(c.clone());
+                            }
+                        }
+                    }
+                    for other in foreign {
+                        self.push_error(
+                            AuditRule::TryCatchPurity,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "call to '{callee_name}' inside 'try ({scoped_comp})' touches foreign component/resource '{other}'"
+                            ),
+                        );
+                    }
+                }
+                for arg in args {
+                    self.verify_try_expr_purity(scoped_comp, arg, env, outer_locals, inner_locals);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, val, _) in fields {
+                    self.verify_try_expr_purity(scoped_comp, val, env, outer_locals, inner_locals);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::ListNew { .. }
+            | Expr::Ident(_, _) => {}
+        }
+    }
+
+    fn block_has_recovery_or_fail(&self, scoped_comp: &str, block: &Block, env: &mut TypeEnv) -> bool {
+        let mut found = false;
+        for stmt in &block.stmts {
+            if self.stmt_has_recovery_or_fail(scoped_comp, stmt, env) {
+                found = true;
+            }
+        }
+        found
+    }
+
+    fn stmt_has_recovery_or_fail(&self, scoped_comp: &str, stmt: &Stmt, env: &mut TypeEnv) -> bool {
+        match stmt {
+            Stmt::Fail { .. } | Stmt::Return { .. } => true,
+            Stmt::Assign { target, .. } => self
+                .resolve_expr_component(target, env)
+                .is_some_and(|(c, _)| c == scoped_comp),
+            Stmt::Expr { expr, .. } => self.expr_recovers_component(scoped_comp, expr),
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let rec = self.expr_recovers_component(scoped_comp, value);
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                rec
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let a = self.block_has_recovery_or_fail(scoped_comp, then_branch, env);
+                let b = self.block_has_recovery_or_fail(scoped_comp, else_branch, env);
+                a || b
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let a = self.block_has_recovery_or_fail(scoped_comp, then_branch, env);
+                let b = match else_branch {
+                    Some(ElseBranch::Block(blk)) => {
+                        self.block_has_recovery_or_fail(scoped_comp, blk, env)
+                    }
+                    Some(ElseBranch::If(nested)) => {
+                        self.stmt_has_recovery_or_fail(scoped_comp, nested, env)
+                    }
+                    None => false,
+                };
+                a || b
+            }
+            Stmt::While { body, .. } => self.block_has_recovery_or_fail(scoped_comp, body, env),
+            Stmt::Match { arms, .. } => {
+                let mut found = false;
+                for arm in arms {
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), payload_ty.clone());
+                        }
+                    }
+                    if self.block_has_recovery_or_fail(scoped_comp, &arm.body, env) {
+                        found = true;
+                    }
+                    env.pop_scope();
+                }
+                found
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                self.block_has_recovery_or_fail(scoped_comp, try_block, env)
+                    || self.block_has_recovery_or_fail(scoped_comp, catch_block, env)
+            }
+        }
+    }
+
+    fn expr_recovers_component(&self, scoped_comp: &str, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(name, _) = callee.as_ref() {
+                    if self
+                        .effective_writes
+                        .get(name)
+                        .is_some_and(|ws| ws.contains(scoped_comp))
+                    {
+                        return true;
+                    }
+                }
+                args.iter()
+                    .any(|a| self.expr_recovers_component(scoped_comp, a))
+            }
+            Expr::Binary { left, right, .. } => {
+                self.expr_recovers_component(scoped_comp, left)
+                    || self.expr_recovers_component(scoped_comp, right)
+            }
+            Expr::Unary { operand, .. } => self.expr_recovers_component(scoped_comp, operand),
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule 6: Mandatory alive() Guards
+    // ------------------------------------------------------------------------
+
+    fn check_rule6_alive_guards(&mut self) {
+        for item in &self.program.items {
+            if let Item::Fn(f) = item {
+                let mut env = self.make_type_env(f);
+                let mut guarded = HashSet::new();
+                self.check_alive_block(&f.body, &mut env, &mut guarded);
+            }
+        }
+    }
+
+    fn check_alive_block(
+        &mut self,
+        block: &Block,
+        env: &mut TypeEnv,
+        guarded: &mut HashSet<String>,
+    ) {
+        env.push_scope();
+        let mut branch_guarded = guarded.clone();
+        for stmt in &block.stmts {
+            self.check_alive_stmt(stmt, env, &mut branch_guarded);
+        }
+        env.pop_scope();
+    }
+
+    fn check_alive_stmt(
+        &mut self,
+        stmt: &Stmt,
+        env: &mut TypeEnv,
+        guarded: &mut HashSet<String>,
+    ) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.check_alive_expr(value, env, guarded);
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                // New local shadowing invalidates any previous guard on that name.
+                guarded.remove(name);
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.check_alive_expr(target, env, guarded);
+                self.check_alive_expr(value, env, guarded);
+                if let Expr::Ident(name, _) = target {
+                    // Reassigning a lease variable invalidates its prior liveness proof.
+                    guarded.remove(name);
+                }
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                // Evaluate target itself (e.g., if it is a nested expression) without treating
+                // `alive(proj)` as a dereference of `proj`.
+                if !matches!(target, Expr::Ident(_, _)) {
+                    self.check_alive_expr(target, env, guarded);
+                }
+                let mut then_guarded = guarded.clone();
+                let mut else_guarded = guarded.clone();
+                if let Expr::Ident(var_name, _) = target {
+                    then_guarded.insert(var_name.clone());
+                    else_guarded.remove(var_name);
+                }
+                self.check_alive_block(then_branch, env, &mut then_guarded);
+                self.check_alive_block(else_branch, env, &mut else_guarded);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_not_raw_lease_condition(condition, env, "'if (...)' condition");
+                self.check_alive_expr(condition, env, guarded);
+                self.check_alive_block(then_branch, env, guarded);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.check_alive_block(b, env, guarded),
+                        ElseBranch::If(nested) => self.check_alive_stmt(nested, env, guarded),
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.check_not_raw_lease_condition(condition, env, "'while (...)' condition");
+                self.check_alive_expr(condition, env, guarded);
+                self.check_alive_block(body, env, guarded);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.check_alive_expr(scrutinee, env, guarded);
+                for arm in arms {
+                    env.push_scope();
+                    let mut arm_guarded = guarded.clone();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), payload_ty.clone());
+                        }
+                        arm_guarded.remove(binding);
+                    }
+                    for s in &arm.body.stmts {
+                        self.check_alive_stmt(s, env, &mut arm_guarded);
+                    }
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.check_alive_block(try_block, env, guarded);
+                env.push_scope();
+                let mut catch_guarded = guarded.clone();
+                if let Some(binding) = catch_binding {
+                    env.insert(binding.clone(), Type::String);
+                    catch_guarded.remove(binding);
+                }
+                for s in &catch_block.stmts {
+                    self.check_alive_stmt(s, env, &mut catch_guarded);
+                }
+                env.pop_scope();
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.check_alive_expr(e, env, guarded);
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.check_alive_expr(e, env, guarded);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.check_alive_expr(expr, env, guarded);
+            }
+        }
+    }
+
+    fn check_alive_expr(&mut self, expr: &Expr, env: &TypeEnv, guarded: &HashSet<String>) {
+        if self.resolve_lease_intrinsic(expr).is_some() {
+            if let Expr::Call { args, .. } = expr {
+                for arg in args {
+                    self.check_alive_expr(arg, env, guarded);
+                }
+            }
+            return;
+        }
+
+        match expr {
+            Expr::FieldAccess { object, field, span } => {
+                match object.as_ref() {
+                    Expr::Ident(name, _) => {
+                        if self.lease_components.contains(name) {
+                            self.push_error(
+                                AuditRule::MandatoryAliveGuard,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "lease component '{name}.{field}' accessed directly without an 'if alive(...) {{ ... }} else {{ ... }}' guard"
+                                ),
+                            );
+                            return;
+                        }
+                        if let Some(Type::Named(ty_name)) = env.lookup(name) {
+                            if self.lease_components.contains(ty_name) && !guarded.contains(name) {
+                                self.push_error(
+                                    AuditRule::MandatoryAliveGuard,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "lease component variable '{name}' (type '{ty_name}') accessed via '.{field}' outside an 'if alive({name}) {{ ... }} else {{ ... }}' live branch"
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(Type::Named(ty_name)) = env.infer_expr_type(other) {
+                            if self.lease_components.contains(&ty_name) {
+                                self.push_error(
+                                    AuditRule::MandatoryAliveGuard,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "lease component handle of type '{ty_name}' retrieved from expression cannot be accessed via '.{field}' without an 'if alive(var) {{ ... }} else {{ ... }}' guard"
+                                    ),
+                                );
+                            }
+                        }
+                        self.check_alive_expr(other, env, guarded);
+                    }
+                }
+            }
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => {
+                if let Expr::Ident(name, _) = object.as_ref() {
+                    if self.lease_components.contains(name) {
+                        self.push_error(
+                            AuditRule::MandatoryAliveGuard,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "lease component '{name}[...]' cannot be indexed directly without an 'if alive(...) {{ ... }} else {{ ... }}' guard"
+                            ),
+                        );
+                    }
+                } else {
+                    self.check_alive_expr(object, env, guarded);
+                }
+                self.check_alive_expr(index, env, guarded);
+            }
+            Expr::Alive { target, .. } => {
+                if !matches!(target.as_ref(), Expr::Ident(_, _)) {
+                    self.check_alive_expr(target, env, guarded);
+                }
+            }
+            Expr::Unary { op, operand, .. } => {
+                if *op == UnaryOp::Not {
+                    self.check_not_raw_lease_condition(operand, env, "'!' boolean expression");
+                }
+                self.check_alive_expr(operand, env, guarded);
+            }
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    self.check_not_raw_lease_condition(left, env, "logical expression");
+                    self.check_not_raw_lease_condition(right, env, "logical expression");
+                }
+                self.check_alive_expr(left, env, guarded);
+                self.check_alive_expr(right, env, guarded);
+            }
+            Expr::Call { callee, args, .. } => {
+                if !matches!(callee.as_ref(), Expr::Ident(_, _)) {
+                    self.check_alive_expr(callee, env, guarded);
+                }
+                for arg in args {
+                    self.check_alive_expr(arg, env, guarded);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, val, _) in fields {
+                    self.check_alive_expr(val, env, guarded);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::ListNew { .. }
+            | Expr::Ident(_, _) => {}
+        }
+    }
+
+    fn check_not_raw_lease_condition(&mut self, expr: &Expr, env: &TypeEnv, context: &str) {
+        if let Some(Type::Named(ty_name)) = env.infer_expr_type(expr) {
+            if self.lease_components.contains(&ty_name) {
+                let handle_desc = match expr {
+                    Expr::Ident(name, _) => format!("'{name}'"),
+                    _ => "expression".to_string(),
+                };
+                self.push_error(
+                    AuditRule::MandatoryAliveGuard,
+                    self.source_path.clone(),
+                    Some(expr.span()),
+                    format!(
+                        "lease component handle {handle_desc} (type '{ty_name}') cannot be used directly in {context} without 'alive(...)'; use 'if alive(...) {{ ... }} else {{ ... }}'"
+                    ),
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // List<T> Element Type Safety
+    // ------------------------------------------------------------------------
+
+    fn check_list_type_safety(&mut self) {
+        for item in &self.program.items {
+            if let Item::Fn(f) = item {
+                let mut env = self.make_type_env(f);
+                self.check_list_types_block(&f.body, &mut env);
+            }
+        }
+    }
+
+    fn check_list_types_block(&mut self, block: &Block, env: &mut TypeEnv) {
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.check_list_types_stmt(stmt, env);
+        }
+        env.pop_scope();
+    }
+
+    fn check_list_types_stmt(&mut self, stmt: &Stmt, env: &mut TypeEnv) {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                value,
+                span,
+                ..
+            } => {
+                if let Expr::ListNew { elem_ty, .. } = value {
+                    match (ty, elem_ty) {
+                        (None, None) => {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "cannot infer element type for 'List.new()' in binding '{name}'; annotate 'List<T>' or use 'List<T>.new()'"
+                                ),
+                            );
+                        }
+                        (Some(Type::List(ann)), Some(ctor)) if ann.as_ref() != ctor => {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "type mismatch for '{name}': annotated 'List<{ann}>' but initialized with 'List<{ctor}>.new()'"
+                                ),
+                            );
+                        }
+                        (Some(other), _) if !matches!(other, Type::List(_)) => {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "type mismatch for '{name}': annotated '{other}' but initialized with 'List.new()'"
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.check_list_types_expr(value, env);
+                    if let (Some(ann), Some(inferred)) = (ty, env.infer_expr_type(value)) {
+                        if *ann != inferred {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "type mismatch for '{name}': annotated '{ann}' but initializer has type '{inferred}'"
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                self.check_list_types_expr(target, env);
+                self.check_list_types_expr(value, env);
+                if let Expr::FieldAccess { object, field, .. } = target {
+                    if let Some(Type::Named(sname)) = env.infer_expr_type(object) {
+                        if let Some(expected_ty) =
+                            self.struct_field_types.get(&(sname.clone(), field.clone()))
+                        {
+                            if let Some(actual_ty) = env.infer_expr_type(value) {
+                                if actual_ty != *expected_ty {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "type mismatch assigning to '{sname}.{field}': expected '{expected_ty}', found '{actual_ty}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_list_types_expr(target, env);
+                self.check_list_types_block(then_branch, env);
+                self.check_list_types_block(else_branch, env);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_list_types_expr(condition, env);
+                self.check_list_types_block(then_branch, env);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.check_list_types_block(b, env),
+                        ElseBranch::If(nested) => self.check_list_types_stmt(nested, env),
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.check_list_types_expr(condition, env);
+                self.check_list_types_block(body, env);
+            }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                self.check_list_types_expr(scrutinee, env);
+                let enum_decl = match env.infer_expr_type(scrutinee) {
+                    Some(Type::Named(ename)) => {
+                        if let Some(&decl) = self.enums.get(&ename) {
+                            Some(decl)
+                        } else {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(scrutinee.span()),
+                                format!(
+                                    "'match' scrutinee has type '{ename}', which is not a declared 'enum'"
+                                ),
+                            );
+                            None
+                        }
+                    }
+                    Some(other) => {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(scrutinee.span()),
+                            format!(
+                                "'match' scrutinee must be an 'enum' type, found '{other}'"
+                            ),
+                        );
+                        None
+                    }
+                    None => {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(scrutinee.span()),
+                            "cannot infer enum type for 'match' scrutinee",
+                        );
+                        None
+                    }
+                };
+
+                let mut covered: HashSet<String> = HashSet::new();
+                for arm in arms {
+                    let mut payload_ty: Option<Type> = None;
+                    if let Some(decl) = enum_decl {
+                        if arm.enum_name != decl.name {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(arm.span),
+                                format!(
+                                    "match arm uses enum '{}', expected '{}'",
+                                    arm.enum_name, decl.name
+                                ),
+                            );
+                        } else if let Some(variant) =
+                            decl.variants.iter().find(|v| v.name == arm.variant_name)
+                        {
+                            if !covered.insert(arm.variant_name.clone()) {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(arm.span),
+                                    format!(
+                                        "duplicate match arm for '{}.{}'",
+                                        decl.name, arm.variant_name
+                                    ),
+                                );
+                            }
+                            match (&variant.payload, &arm.binding) {
+                                (Some(pty), Some(_)) => {
+                                    payload_ty = Some(pty.clone());
+                                }
+                                (Some(pty), None) => {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(arm.span),
+                                        format!(
+                                            "match arm '{}.{}' must bind its '{pty}' payload",
+                                            decl.name, arm.variant_name
+                                        ),
+                                    );
+                                }
+                                (None, Some(_)) => {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(arm.span),
+                                        format!(
+                                            "unit variant '{}.{}' has no payload to bind",
+                                            decl.name, arm.variant_name
+                                        ),
+                                    );
+                                }
+                                (None, None) => {}
+                            }
+                        } else {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(arm.span),
+                                format!(
+                                    "unknown variant '{}.{}'",
+                                    decl.name, arm.variant_name
+                                ),
+                            );
+                        }
+                    }
+
+                    env.push_scope();
+                    if let (Some(binding), Some(pty)) = (&arm.binding, payload_ty) {
+                        env.insert(binding.clone(), pty);
+                    }
+                    for s in &arm.body.stmts {
+                        self.check_list_types_stmt(s, env);
+                    }
+                    env.pop_scope();
+                }
+
+                if let Some(decl) = enum_decl {
+                    for variant in &decl.variants {
+                        if !covered.contains(&variant.name) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "non-exhaustive 'match' on enum '{}': missing variant '{}.{}'",
+                                    decl.name, decl.name, variant.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.check_list_types_block(try_block, env);
+                env.push_scope();
+                if let Some(binding) = catch_binding {
+                    env.insert(binding.clone(), Type::String);
+                }
+                for s in &catch_block.stmts {
+                    self.check_list_types_stmt(s, env);
+                }
+                env.pop_scope();
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.check_list_types_expr(e, env);
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.check_list_types_expr(e, env);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.check_list_types_expr(expr, env);
+            }
+        }
+    }
+
+    fn check_list_types_expr(&mut self, expr: &Expr, env: &TypeEnv) {
+        match expr {
+            Expr::Call { callee, args, span } => {
+                for arg in args {
+                    self.check_list_types_expr(arg, env);
+                }
+                if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                    // Check enum payload constructor: `EnumName.Variant(val)`
+                    if let Expr::Ident(enum_name, _) = object.as_ref() {
+                        if let Some(&decl) = self.enums.get(enum_name) {
+                            if let Some(variant) = decl.variants.iter().find(|v| v.name == *field) {
+                                match &variant.payload {
+                                    Some(expected_ty) => {
+                                        if args.len() != 1 {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(*span),
+                                                format!(
+                                                    "enum variant '{enum_name}.{field}' expects 1 payload argument ('{expected_ty}'), found {}",
+                                                    args.len()
+                                                ),
+                                            );
+                                        } else if let Some(actual_ty) = env.infer_expr_type(&args[0])
+                                        {
+                                            if actual_ty != *expected_ty {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(args[0].span()),
+                                                    format!(
+                                                        "type mismatch in '{enum_name}.{field}(...)': expected '{expected_ty}', found '{actual_ty}'"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "unit variant '{enum_name}.{field}' takes no payload arguments"
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!("unknown enum variant '{enum_name}.{field}'"),
+                                );
+                            }
+                            return;
+                        }
+                    }
+
+                    self.check_list_types_expr(object, env);
+                    if let Some(Type::List(elem_ty)) = env.infer_expr_type(object) {
+                        match field.as_str() {
+                            "push" => {
+                                if args.len() != 1 {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'List<{elem_ty}>.push' expects 1 argument, found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                } else if let Some(actual) = env.infer_expr_type(&args[0]) {
+                                    if actual != *elem_ty {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'List<{elem_ty}>.push(...)': expected '{elem_ty}', found '{actual}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            "set" => {
+                                if args.len() != 2 {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'List<{elem_ty}>.set' expects 2 arguments (index, val), found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                } else {
+                                    if let Some(idx_ty) = env.infer_expr_type(&args[0]) {
+                                        if idx_ty != Type::Int {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(args[0].span()),
+                                                format!(
+                                                    "type mismatch in 'List<{elem_ty}>.set(index, ...)': index must be 'Int', found '{idx_ty}'"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    if let Some(val_ty) = env.infer_expr_type(&args[1]) {
+                                        if val_ty != *elem_ty {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(args[1].span()),
+                                                format!(
+                                                    "type mismatch in 'List<{elem_ty}>.set(..., val)': expected '{elem_ty}', found '{val_ty}'"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            "get" => {
+                                if args.len() != 1 {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'List<{elem_ty}>.get' expects 1 argument (index), found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                } else if let Some(idx_ty) = env.infer_expr_type(&args[0]) {
+                                    if idx_ty != Type::Int {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'List<{elem_ty}>.get(index)': index must be 'Int', found '{idx_ty}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            "len" | "clear" => {
+                                if !args.is_empty() {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'List<{elem_ty}>.{field}' expects 0 arguments, found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                }
+                            }
+                            other => {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "unknown method '.{other}' on 'List<{elem_ty}>' (supported: push, get, set, len, clear)"
+                                    ),
+                                );
+                            }
+                        }
+                    } else if env.infer_expr_type(object) == Some(Type::String) {
+                        match field.as_str() {
+                            "len" => {
+                                if !args.is_empty() {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'String.len' expects 0 arguments, found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                }
+                            }
+                            "slice" => {
+                                if args.len() != 2 {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'String.slice' expects 2 arguments (start, end), found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                } else {
+                                    for (label, arg) in [("start", &args[0]), ("end", &args[1])] {
+                                        if let Some(t) = env.infer_expr_type(arg) {
+                                            if t != Type::Int {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    format!(
+                                                        "type mismatch in 'String.slice': '{label}' must be 'Int', found '{t}'"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "contains" | "starts_with" => {
+                                if args.len() != 1 {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'String.{field}' expects 1 argument (String), found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                    if t != Type::String {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'String.{field}': expected 'String', found '{t}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            "char_at" => {
+                                if args.len() != 1 {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "'String.char_at' expects 1 argument (index), found {}",
+                                            args.len()
+                                        ),
+                                    );
+                                } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                    if t != Type::Int {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'String.char_at': index must be 'Int', found '{t}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            other => {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "unknown method '.{other}' on 'String' (supported: len, slice, contains, starts_with, char_at)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                } else if let Expr::Ident(fn_name, _) = callee.as_ref() {
+                    match fn_name.as_str() {
+                        "int_to_str" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'int_to_str' expects 1 argument (Int), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if t != Type::Int {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'int_to_str(...)': expected 'Int', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        "str_to_int" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'str_to_int' expects 1 argument (String), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if t != Type::String {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'str_to_int(...)': expected 'String', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.check_list_types_expr(callee, env);
+                }
+            }
+            Expr::FieldAccess {
+                object,
+                field,
+                span,
+            } => {
+                if let Expr::Ident(enum_name, _) = object.as_ref() {
+                    if let Some(&decl) = self.enums.get(enum_name) {
+                        if let Some(variant) = decl.variants.iter().find(|v| v.name == *field) {
+                            if let Some(pty) = &variant.payload {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "enum variant '{enum_name}.{field}' requires a payload of type '{pty}'"
+                                    ),
+                                );
+                            }
+                        } else {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!("unknown enum variant '{enum_name}.{field}'"),
+                            );
+                        }
+                        return;
+                    }
+                }
+                self.check_list_types_expr(object, env);
+                if let Some(Type::Named(sname)) = env.infer_expr_type(object) {
+                    if self.structs.contains_key(&sname)
+                        && !self
+                            .struct_field_types
+                            .contains_key(&(sname.clone(), field.clone()))
+                    {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!("unknown field '{field}' on struct '{sname}'"),
+                        );
+                    }
+                }
+            }
+            Expr::StructLit { name, fields, span } => {
+                for (_, val, _) in fields {
+                    self.check_list_types_expr(val, env);
+                }
+                let Some(&decl) = self.structs.get(name) else {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!("unknown struct '{name}' in struct literal"),
+                    );
+                    return;
+                };
+                let mut provided = HashSet::new();
+                for (fname, val, fspan) in fields {
+                    if !provided.insert(fname.clone()) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*fspan),
+                            format!("duplicate field '{fname}' in struct literal '{name}'"),
+                        );
+                    }
+                    if let Some(expected_ty) =
+                        self.struct_field_types.get(&(name.clone(), fname.clone()))
+                    {
+                        if let Some(actual_ty) = env.infer_expr_type(val) {
+                            if actual_ty != *expected_ty {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(val.span()),
+                                    format!(
+                                        "type mismatch for field '{name}.{fname}': expected '{expected_ty}', found '{actual_ty}'"
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*fspan),
+                            format!("unknown field '{fname}' in struct literal '{name}'"),
+                        );
+                    }
+                }
+                for req in &decl.fields {
+                    if !provided.contains(&req.name) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "struct literal '{name}' is missing required field '{}'",
+                                req.name
+                            ),
+                        );
+                    }
+                }
+            }
+            Expr::Index { object, index, .. } => {
+                self.check_list_types_expr(object, env);
+                self.check_list_types_expr(index, env);
+            }
+            Expr::Alive { target, .. } => self.check_list_types_expr(target, env),
+            Expr::Unary { operand, .. } => self.check_list_types_expr(operand, env),
+            Expr::Binary {
+                left,
+                op,
+                right,
+                span,
+            } => {
+                self.check_list_types_expr(left, env);
+                self.check_list_types_expr(right, env);
+                if let (Some(lt), Some(rt)) = (env.infer_expr_type(left), env.infer_expr_type(right))
+                {
+                    if (lt == Type::String || rt == Type::String) && lt != rt {
+                        match op {
+                            BinaryOp::Add => {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "cannot concatenate '{lt}' with '{rt}'; convert with 'int_to_str(...)'"
+                                    ),
+                                );
+                            }
+                            BinaryOp::Eq | BinaryOp::Neq => {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!("cannot compare '{lt}' with '{rt}'"),
+                                );
+                            }
+                            _ => {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!("unsupported string operator on '{lt}' and '{rt}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::ListNew { .. }
+            | Expr::Ident(_, _) => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule 2: Unread Variables & Dead-End Writes
+    // ------------------------------------------------------------------------
+
+    fn check_rule2_unread_and_dead_writes(&mut self) {
+        let fns: Vec<&'a FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+
+        let mut intra_dead_field_spans: HashSet<Span> = HashSet::new();
+
+        for f in fns {
+            let is_reachable = self.reachable_fns.contains(&f.name);
+            let mut tracker = LivenessTracker::new(
+                f,
+                &self.components,
+                &self.comp_field_types,
+                &self.structs,
+                &self.struct_field_types,
+                &self.enum_variants,
+                &self.fn_decls,
+                &self.effective_reads,
+            );
+            tracker.analyze_function();
+
+            for err in tracker.collect_errors(&self.source_path, &mut intra_dead_field_spans) {
+                self.errors.push(err);
+            }
+
+            if is_reachable {
+                self.global_field_reads.extend(tracker.field_reads);
+                self.global_field_writes.extend(tracker.field_writes);
+                self.global_struct_field_reads
+                    .extend(tracker.struct_field_reads);
+                self.global_struct_field_writes
+                    .extend(tracker.struct_field_writes);
+            }
+        }
+
+        // Program-wide dead-end component field writes (written in reachable code, never read anywhere).
+        let mut reported_fields: HashSet<(String, String)> = HashSet::new();
+        for (comp, field, span) in &self.global_field_writes.clone() {
+            if !self
+                .global_field_reads
+                .contains(&(comp.clone(), field.clone()))
+                && !intra_dead_field_spans.contains(span)
+                && reported_fields.insert((comp.clone(), field.clone()))
+            {
+                self.push_error(
+                    AuditRule::UnreadOrDeadWrite,
+                    self.source_path.clone(),
+                    Some(*span),
+                    format!(
+                        "dead-end write to component field '{comp}.{field}': field is never read anywhere in the reachable program"
+                    ),
+                );
+            }
+        }
+
+        // Program-wide unread struct fields (initialized/written in reachable code, never read anywhere).
+        let mut reported_struct_fields: HashSet<(String, String)> = HashSet::new();
+        for (sname, field, span) in &self.global_struct_field_writes.clone() {
+            if !self
+                .global_struct_field_reads
+                .contains(&(sname.clone(), field.clone()))
+                && !intra_dead_field_spans.contains(span)
+                && reported_struct_fields.insert((sname.clone(), field.clone()))
+            {
+                self.push_error(
+                    AuditRule::UnreadOrDeadWrite,
+                    self.source_path.clone(),
+                    Some(*span),
+                    format!(
+                        "unread struct field '{sname}.{field}': field is written but never read anywhere in the reachable program"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn root_ident_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident(name, _) => Some(name.as_str()),
+        Expr::FieldAccess { object, .. } | Expr::Index { object, .. } => root_ident_name(object),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Lexical Type Environment Helper
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct TypeEnv {
+    scopes: Vec<HashMap<String, Type>>,
+    fn_return_types: HashMap<String, Type>,
+    comp_field_types: HashMap<(String, String), Type>,
+    struct_field_types: HashMap<(String, String), Type>,
+    enum_variants: HashMap<(String, String), Option<Type>>,
+}
+
+impl TypeEnv {
+    fn from_fn(
+        f: &FnDecl,
+        fn_decls: &HashMap<String, &FnDecl>,
+        comp_field_types: &HashMap<(String, String), Type>,
+        struct_field_types: &HashMap<(String, String), Type>,
+        enum_variants: &HashMap<(String, String), Option<Type>>,
+    ) -> Self {
+        let mut root = HashMap::new();
+        for p in &f.params {
+            root.insert(p.name.clone(), p.ty.clone());
+        }
+        let fn_return_types = fn_decls
+            .iter()
+            .map(|(k, v)| (k.clone(), v.return_type.clone()))
+            .collect();
+        Self {
+            scopes: vec![root],
+            fn_return_types,
+            comp_field_types: comp_field_types.clone(),
+            struct_field_types: struct_field_types.clone(),
+            enum_variants: enum_variants.clone(),
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn insert(&mut self, name: String, ty: Type) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, ty);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Type> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(t) = scope.get(name) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn all_var_names(&self) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for scope in &self.scopes {
+            names.extend(scope.keys().cloned());
+        }
+        names
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::IntLit(_, _) => Some(Type::Int),
+            Expr::FloatLit(_, _) => Some(Type::Float),
+            Expr::BoolLit(_, _) | Expr::Alive { .. } => Some(Type::Bool),
+            Expr::StringLit(_, _) => Some(Type::String),
+            Expr::Ident(name, _) => self.lookup(name).cloned(),
+            Expr::ListNew { elem_ty, .. } => {
+                elem_ty.as_ref().map(|t| Type::List(Box::new(t.clone())))
+            }
+            Expr::StructLit { name, .. } => Some(Type::Named(name.clone())),
+            Expr::Unary { op, operand, .. } => match op {
+                UnaryOp::Not => Some(Type::Bool),
+                UnaryOp::Neg => self.infer_expr_type(operand),
+            },
+            Expr::Binary {
+                left, op, right, ..
+            } => match op {
+                BinaryOp::Or
+                | BinaryOp::And
+                | BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq => Some(Type::Bool),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod => {
+                    let lt = self.infer_expr_type(left);
+                    let rt = self.infer_expr_type(right);
+                    if *op == BinaryOp::Add && (lt == Some(Type::String) || rt == Some(Type::String))
+                    {
+                        Some(Type::String)
+                    } else if lt == Some(Type::Float) || rt == Some(Type::Float) {
+                        Some(Type::Float)
+                    } else {
+                        lt.or(rt)
+                    }
+                }
+            },
+            Expr::FieldAccess { object, field, .. } => {
+                if let Expr::Ident(name, _) = object.as_ref() {
+                    if self
+                        .enum_variants
+                        .contains_key(&(name.clone(), field.clone()))
+                    {
+                        return Some(Type::Named(name.clone()));
+                    }
+                    if let Some(ty) = self.comp_field_types.get(&(name.clone(), field.clone())) {
+                        return Some(ty.clone());
+                    }
+                    if let Some(Type::Named(ty_name)) = self.lookup(name) {
+                        if let Some(ty) = self
+                            .comp_field_types
+                            .get(&(ty_name.clone(), field.clone()))
+                        {
+                            return Some(ty.clone());
+                        }
+                        if let Some(ty) = self
+                            .struct_field_types
+                            .get(&(ty_name.clone(), field.clone()))
+                        {
+                            return Some(ty.clone());
+                        }
+                    }
+                    return None;
+                }
+                if let Expr::Index { object: arr, .. } = object.as_ref() {
+                    if let Expr::Ident(comp, _) = arr.as_ref() {
+                        return self
+                            .comp_field_types
+                            .get(&(comp.clone(), field.clone()))
+                            .cloned();
+                    }
+                }
+                if let Some(Type::Named(sname)) = self.infer_expr_type(object) {
+                    return self
+                        .struct_field_types
+                        .get(&(sname, field.clone()))
+                        .cloned();
+                }
+                None
+            }
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(name, _) => match name.as_str() {
+                    "int_to_str" => Some(Type::String),
+                    "str_to_int" => Some(Type::Int),
+                    _ => self.fn_return_types.get(name).cloned(),
+                },
+                Expr::FieldAccess { object, field, .. } => {
+                    if let Expr::Ident(name, _) = object.as_ref() {
+                        if self
+                            .enum_variants
+                            .contains_key(&(name.clone(), field.clone()))
+                        {
+                            return Some(Type::Named(name.clone()));
+                        }
+                        if field == "spawn" {
+                            return Some(Type::Named(name.clone()));
+                        }
+                    }
+                    match self.infer_expr_type(object) {
+                        Some(Type::List(elem_ty)) => match field.as_str() {
+                            "get" => Some(*elem_ty),
+                            "len" => Some(Type::Int),
+                            "push" | "set" | "clear" => Some(Type::Void),
+                            _ => None,
+                        },
+                        Some(Type::String) => match field.as_str() {
+                            "len" => Some(Type::Int),
+                            "slice" | "char_at" => Some(Type::String),
+                            "contains" | "starts_with" => Some(Type::Bool),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            Expr::Index { .. } => None,
+        }
+    }
+}
+
+// ============================================================================
+// Rule 2 Dataflow Liveness / Dead-End Write Tracker
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct VarId(usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WriteId(usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FieldKey {
+    Whole(String, String),
+    VarField(VarId, String, String),
+    IndexedConst(String, i64, String),
+    IndexedVar(String, VarId, String),
+}
+
+impl FieldKey {
+    fn component(&self) -> &str {
+        match self {
+            FieldKey::Whole(c, _)
+            | FieldKey::VarField(_, c, _)
+            | FieldKey::IndexedConst(c, _, _)
+            | FieldKey::IndexedVar(c, _, _) => c,
+        }
+    }
+
+    fn field(&self) -> &str {
+        match self {
+            FieldKey::Whole(_, f)
+            | FieldKey::VarField(_, _, f)
+            | FieldKey::IndexedConst(_, _, f)
+            | FieldKey::IndexedVar(_, _, f) => f,
+        }
+    }
+
+    fn uses_index_var(&self, vid: VarId) -> bool {
+        matches!(self, FieldKey::IndexedVar(_, idx_vid, _) if *idx_vid == vid)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum WriteKey {
+    Local(VarId),
+    StructField(VarId, String, String),
+    Field(FieldKey),
+}
+
+#[derive(Debug, Clone)]
+enum WriteOrigin {
+    LocalInit { var_id: VarId, name: String },
+    LocalAssign { var_id: VarId, name: String },
+    ListMut { var_id: VarId, name: String, method: String },
+    StructFieldInit {
+        var_id: VarId,
+        var_name: String,
+        struct_name: String,
+        field: String,
+    },
+    StructFieldAssign {
+        var_id: VarId,
+        var_name: String,
+        struct_name: String,
+        field: String,
+    },
+    FieldAssign { comp: String, field: String },
+}
+
+#[derive(Debug, Clone)]
+struct WriteRecord {
+    origin: WriteOrigin,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct LocalVarInfo {
+    name: String,
+    is_param: bool,
+    span: Span,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FlowState {
+    live: HashMap<WriteKey, HashSet<WriteId>>,
+    diverged: bool,
+}
+
+impl FlowState {
+    fn merge(&mut self, other: &FlowState) {
+        if other.diverged {
+            return;
+        }
+        if self.diverged {
+            *self = other.clone();
+            return;
+        }
+        for (k, wids) in &other.live {
+            self.live.entry(k.clone()).or_default().extend(wids.iter().copied());
+        }
+    }
+}
+
+struct LivenessTracker<'a> {
+    func: &'a FnDecl,
+    components: &'a HashSet<String>,
+    structs: &'a HashMap<String, &'a StructDecl>,
+    enum_variants: &'a HashMap<(String, String), Option<Type>>,
+    effective_reads: &'a HashMap<String, BTreeSet<String>>,
+
+    type_env: TypeEnv,
+    var_scopes: Vec<HashMap<String, VarId>>,
+    vars: Vec<LocalVarInfo>,
+    writes: Vec<WriteRecord>,
+
+    /// Maps an AST span to its allocated WriteId so 2-pass `while` analysis reuses IDs.
+    write_id_by_span: HashMap<(usize, usize), WriteId>,
+    /// Maps a `let` span to its VarId so 2-pass `while` analysis reuses VarIds.
+    var_id_by_span: HashMap<(usize, usize), VarId>,
+
+    ever_read_vars: HashSet<VarId>,
+    mutated_list_vars: HashSet<VarId>,
+    used_writes: HashSet<WriteId>,
+    escaped_field_writes: HashSet<WriteId>,
+    escaped_struct_writes: HashSet<WriteId>,
+
+    field_reads: HashSet<(String, String)>,
+    field_writes: Vec<(String, String, Span)>,
+    struct_field_reads: HashSet<(String, String)>,
+    struct_field_writes: Vec<(String, String, Span)>,
+}
+
+impl<'a> LivenessTracker<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        func: &'a FnDecl,
+        components: &'a HashSet<String>,
+        comp_field_types: &'a HashMap<(String, String), Type>,
+        structs: &'a HashMap<String, &'a StructDecl>,
+        struct_field_types: &'a HashMap<(String, String), Type>,
+        enum_variants: &'a HashMap<(String, String), Option<Type>>,
+        fn_decls: &'a HashMap<String, &'a FnDecl>,
+        effective_reads: &'a HashMap<String, BTreeSet<String>>,
+    ) -> Self {
+        let mut tracker = Self {
+            func,
+            components,
+            structs,
+            enum_variants,
+            effective_reads,
+            type_env: TypeEnv::from_fn(
+                func,
+                fn_decls,
+                comp_field_types,
+                struct_field_types,
+                enum_variants,
+            ),
+            var_scopes: vec![HashMap::new()],
+            vars: Vec::new(),
+            writes: Vec::new(),
+            write_id_by_span: HashMap::new(),
+            var_id_by_span: HashMap::new(),
+            ever_read_vars: HashSet::new(),
+            mutated_list_vars: HashSet::new(),
+            used_writes: HashSet::new(),
+            escaped_field_writes: HashSet::new(),
+            escaped_struct_writes: HashSet::new(),
+            field_reads: HashSet::new(),
+            field_writes: Vec::new(),
+            struct_field_reads: HashSet::new(),
+            struct_field_writes: Vec::new(),
+        };
+
+        for param in &func.params {
+            let vid = tracker.alloc_var(param.name.clone(), true, param.span);
+            if let Some(top) = tracker.var_scopes.last_mut() {
+                top.insert(param.name.clone(), vid);
+            }
+        }
+
+        tracker
+    }
+
+    fn alloc_var(&mut self, name: String, is_param: bool, span: Span) -> VarId {
+        let key = (span.start, span.end);
+        if let Some(&existing) = self.var_id_by_span.get(&key) {
+            return existing;
+        }
+        let id = VarId(self.vars.len());
+        self.vars.push(LocalVarInfo {
+            name,
+            is_param,
+            span,
+        });
+        self.var_id_by_span.insert(key, id);
+        id
+    }
+
+    fn alloc_write(&mut self, origin: WriteOrigin, span: Span) -> WriteId {
+        let key = (span.start, span.end);
+        if let Some(&existing) = self.write_id_by_span.get(&key) {
+            return existing;
+        }
+        let id = WriteId(self.writes.len());
+        self.writes.push(WriteRecord { origin, span });
+        self.write_id_by_span.insert(key, id);
+        id
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<VarId> {
+        for scope in self.var_scopes.iter().rev() {
+            if let Some(&vid) = scope.get(name) {
+                return Some(vid);
+            }
+        }
+        None
+    }
+
+    fn analyze_function(&mut self) {
+        let mut state = FlowState::default();
+        self.analyze_block(&self.func.body, &mut state);
+        self.escape_live_fields(&state);
+    }
+
+    fn escape_live_fields(&mut self, state: &FlowState) {
+        if state.diverged {
+            return;
+        }
+        for (k, wids) in &state.live {
+            if matches!(k, WriteKey::Field(_)) {
+                self.escaped_field_writes.extend(wids.iter().copied());
+            }
+        }
+    }
+
+    fn analyze_block(&mut self, block: &Block, state: &mut FlowState) {
+        self.var_scopes.push(HashMap::new());
+        self.type_env.push_scope();
+        for stmt in &block.stmts {
+            if state.diverged {
+                break;
+            }
+            self.analyze_stmt(stmt, state);
+        }
+        self.type_env.pop_scope();
+        if let Some(popped) = self.var_scopes.pop() {
+            for vid in popped.into_values() {
+                state.live.remove(&WriteKey::Local(vid));
+                state
+                    .live
+                    .retain(|k, _| !matches!(k, WriteKey::StructField(v, _, _) if *v == vid));
+            }
+        }
+    }
+
+    fn analyze_stmt(&mut self, stmt: &Stmt, state: &mut FlowState) {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                value,
+                span,
+                ..
+            } => {
+                if let Expr::StructLit {
+                    name: sname,
+                    fields,
+                    ..
+                } = value
+                {
+                    for (_, fexpr, _) in fields {
+                        self.analyze_expr(fexpr, state);
+                    }
+                    let resolved = ty.clone().unwrap_or_else(|| Type::Named(sname.clone()));
+                    self.type_env.insert(name.clone(), resolved);
+                    let vid = self.alloc_var(name.clone(), false, *span);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(name.clone(), vid);
+                    }
+                    let wid = self.alloc_write(
+                        WriteOrigin::LocalInit {
+                            var_id: vid,
+                            name: name.clone(),
+                        },
+                        *span,
+                    );
+                    state.live.insert(WriteKey::Local(vid), HashSet::from([wid]));
+                    for (fname, _, fspan) in fields {
+                        let fwid = self.alloc_write(
+                            WriteOrigin::StructFieldInit {
+                                var_id: vid,
+                                var_name: name.clone(),
+                                struct_name: sname.clone(),
+                                field: fname.clone(),
+                            },
+                            *fspan,
+                        );
+                        state.live.insert(
+                            WriteKey::StructField(vid, sname.clone(), fname.clone()),
+                            HashSet::from([fwid]),
+                        );
+                    }
+                } else {
+                    self.analyze_expr(value, state);
+                    let resolved = ty.clone().or_else(|| self.type_env.infer_expr_type(value));
+                    if let Some(t) = resolved {
+                        self.type_env.insert(name.clone(), t);
+                    }
+                    let vid = self.alloc_var(name.clone(), false, *span);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(name.clone(), vid);
+                    }
+                    let wid = self.alloc_write(
+                        WriteOrigin::LocalInit {
+                            var_id: vid,
+                            name: name.clone(),
+                        },
+                        *span,
+                    );
+                    state.live.insert(WriteKey::Local(vid), HashSet::from([wid]));
+                }
+            }
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                match target {
+                    Expr::Ident(name, _) => {
+                        let vid = self.lookup_var(name);
+                        if *op != AssignOp::Assign {
+                            if let Some(v) = vid {
+                                self.mark_var_read(v, state);
+                            }
+                        }
+                        self.analyze_expr(value, state);
+                        if let Some(v) = vid {
+                            // Mutating an index variable flushes live writes keyed by that index var.
+                            self.flush_indexed_var_fields(v, state);
+                            let wid = self.alloc_write(
+                                WriteOrigin::LocalAssign {
+                                    var_id: v,
+                                    name: name.clone(),
+                                },
+                                *span,
+                            );
+                            state.live.insert(WriteKey::Local(v), HashSet::from([wid]));
+                        }
+                    }
+                    _ => {
+                        // Check user struct field assignment: `entry.field = value;`
+                        if let Expr::FieldAccess { object, field, .. } = target {
+                            if let Expr::Ident(var_name, _) = object.as_ref() {
+                                if let Some(Type::Named(sname)) = self.type_env.lookup(var_name).cloned()
+                                {
+                                    if self.structs.contains_key(&sname) {
+                                        let vid = self.lookup_var(var_name);
+                                        if *op != AssignOp::Assign {
+                                            if let Some(v) = vid {
+                                                self.mark_struct_field_read(v, &sname, field, state);
+                                            }
+                                        }
+                                        self.analyze_expr(value, state);
+                                        if let Some(v) = vid {
+                                            let wid = self.alloc_write(
+                                                WriteOrigin::StructFieldAssign {
+                                                    var_id: v,
+                                                    var_name: var_name.clone(),
+                                                    struct_name: sname.clone(),
+                                                    field: field.clone(),
+                                                },
+                                                *span,
+                                            );
+                                            state.live.insert(
+                                                WriteKey::StructField(v, sname, field.clone()),
+                                                HashSet::from([wid]),
+                                            );
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Component field assignment (e.g., Position[0].x = ..., proj.vx = ..., Health.hp = ...)
+                        self.analyze_target_indices(target, state);
+                        let field_info = self.resolve_field_key(target);
+                        if *op != AssignOp::Assign {
+                            if let Some((comp, field, fkey)) = &field_info {
+                                self.mark_field_read(comp, field, fkey.as_ref(), state);
+                            }
+                        }
+                        self.analyze_expr(value, state);
+                        if let Some((comp, field, fkey)) = field_info {
+                            self.field_writes.push((comp.clone(), field.clone(), *span));
+                            let wid = self.alloc_write(
+                                WriteOrigin::FieldAssign {
+                                    comp: comp.clone(),
+                                    field: field.clone(),
+                                },
+                                *span,
+                            );
+                            if let Some(key) = fkey {
+                                state.live.insert(WriteKey::Field(key), HashSet::from([wid]));
+                            } else {
+                                // Dynamic index: cannot prove overwrite, mark escaped for intra-proc check.
+                                self.escaped_field_writes.insert(wid);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.analyze_expr(target, state);
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+                self.analyze_block(then_branch, &mut then_state);
+                self.analyze_block(else_branch, &mut else_state);
+                let mut merged = FlowState {
+                    live: HashMap::new(),
+                    diverged: true,
+                };
+                merged.merge(&then_state);
+                merged.merge(&else_state);
+                *state = merged;
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.analyze_expr(condition, state);
+                let mut then_state = state.clone();
+                self.analyze_block(then_branch, &mut then_state);
+
+                let mut else_state = state.clone();
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.analyze_block(b, &mut else_state),
+                        ElseBranch::If(nested) => self.analyze_stmt(nested, &mut else_state),
+                    }
+                }
+
+                let mut merged = FlowState {
+                    live: HashMap::new(),
+                    diverged: true,
+                };
+                merged.merge(&then_state);
+                merged.merge(&else_state);
+                *state = merged;
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                // Two-pass loop fixpoint so writes in one iteration feed reads in the next.
+                let mut loop_entry = state.clone();
+                for _ in 0..2 {
+                    self.analyze_expr(condition, &mut loop_entry);
+                    let mut body_state = loop_entry.clone();
+                    self.analyze_block(body, &mut body_state);
+                    loop_entry.merge(&body_state);
+                }
+                self.analyze_expr(condition, &mut loop_entry);
+                *state = loop_entry;
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.analyze_expr(scrutinee, state);
+                let mut merged = FlowState {
+                    live: HashMap::new(),
+                    diverged: true,
+                };
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    self.var_scopes.push(HashMap::new());
+                    self.type_env.push_scope();
+                    if let (Some(binding), Some(bspan)) = (&arm.binding, arm.binding_span) {
+                        let vid = self.alloc_var(binding.clone(), false, bspan);
+                        if let Some(top) = self.var_scopes.last_mut() {
+                            top.insert(binding.clone(), vid);
+                        }
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            self.type_env.insert(binding.clone(), payload_ty.clone());
+                        }
+                    }
+                    for s in &arm.body.stmts {
+                        if arm_state.diverged {
+                            break;
+                        }
+                        self.analyze_stmt(s, &mut arm_state);
+                    }
+                    self.type_env.pop_scope();
+                    if let Some(popped) = self.var_scopes.pop() {
+                        for vid in popped.into_values() {
+                            arm_state.live.remove(&WriteKey::Local(vid));
+                            arm_state.live.retain(
+                                |k, _| !matches!(k, WriteKey::StructField(v, _, _) if *v == vid),
+                            );
+                        }
+                    }
+                    merged.merge(&arm_state);
+                }
+                if !arms.is_empty() {
+                    *state = merged;
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                span,
+                ..
+            } => {
+                let pre_state = state.clone();
+                let mut try_state = state.clone();
+                self.analyze_block(try_block, &mut try_state);
+
+                // Control may jump to catch from before or during try_block.
+                let mut catch_state = pre_state;
+                catch_state.merge(&try_state);
+                self.var_scopes.push(HashMap::new());
+                self.type_env.push_scope();
+                if let Some(binding) = catch_binding {
+                    let vid = self.alloc_var(binding.clone(), false, *span);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(binding.clone(), vid);
+                    }
+                    self.type_env.insert(binding.clone(), Type::String);
+                }
+                for s in &catch_block.stmts {
+                    if catch_state.diverged {
+                        break;
+                    }
+                    self.analyze_stmt(s, &mut catch_state);
+                }
+                self.type_env.pop_scope();
+                self.var_scopes.pop();
+
+                let mut merged = FlowState {
+                    live: HashMap::new(),
+                    diverged: true,
+                };
+                merged.merge(&try_state);
+                merged.merge(&catch_state);
+                *state = merged;
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.analyze_expr(e, state);
+                }
+                self.escape_live_fields(state);
+                state.diverged = true;
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.analyze_expr(e, state);
+                }
+                self.escape_live_fields(state);
+                state.diverged = true;
+            }
+            Stmt::Expr { expr, .. } => {
+                self.analyze_expr(expr, state);
+            }
+        }
+    }
+
+    fn analyze_target_indices(&mut self, target: &Expr, state: &mut FlowState) {
+        match target {
+            Expr::FieldAccess { object, .. } => {
+                // If accessing `proj.vx = ...`, reading `proj` handle itself counts as using variable `proj`.
+                if let Expr::Ident(name, _) = object.as_ref() {
+                    if let Some(vid) = self.lookup_var(name) {
+                        self.mark_var_read(vid, state);
+                    }
+                } else {
+                    self.analyze_target_indices(object, state);
+                }
+            }
+            Expr::Index { object, index, .. } => {
+                self.analyze_target_indices(object, state);
+                self.analyze_expr(index, state);
+            }
+            _ => {}
+        }
+    }
+
+    fn analyze_expr(&mut self, expr: &Expr, state: &mut FlowState) {
+        match expr {
+            Expr::Ident(name, _) => {
+                if let Some(vid) = self.lookup_var(name) {
+                    self.mark_var_read(vid, state);
+                    // Passing/returning a whole struct value escapes its currently live fields.
+                    let mut escaped_fields: Vec<(String, String, WriteId)> = Vec::new();
+                    for (k, wids) in &state.live {
+                        if let WriteKey::StructField(v, sname, fname) = k {
+                            if *v == vid {
+                                for &wid in wids {
+                                    escaped_fields.push((sname.clone(), fname.clone(), wid));
+                                }
+                            }
+                        }
+                    }
+                    for (sname, fname, wid) in escaped_fields {
+                        self.escaped_struct_writes.insert(wid);
+                        let span = self.writes[wid.0].span;
+                        self.struct_field_writes.push((sname, fname, span));
+                    }
+                }
+            }
+            Expr::StructLit { name, fields, .. } => {
+                for (fname, fexpr, fspan) in fields {
+                    self.analyze_expr(fexpr, state);
+                    self.struct_field_writes
+                        .push((name.clone(), fname.clone(), *fspan));
+                }
+            }
+            Expr::FieldAccess { object, field, .. } => {
+                // Check user struct field read first (local var or chained expression like `logs.get(i).raw`)
+                if let Expr::Ident(var_name, _) = object.as_ref() {
+                    if let Some(Type::Named(sname)) = self.type_env.lookup(var_name).cloned() {
+                        if self.structs.contains_key(&sname) {
+                            if let Some(vid) = self.lookup_var(var_name) {
+                                self.mark_struct_field_read(vid, &sname, field, state);
+                            }
+                            return;
+                        }
+                    }
+                } else if let Some(Type::Named(sname)) = self.type_env.infer_expr_type(object) {
+                    if self.structs.contains_key(&sname) {
+                        self.struct_field_reads.insert((sname, field.clone()));
+                        self.analyze_expr(object, state);
+                        return;
+                    }
+                }
+                self.analyze_target_indices(expr, state);
+                if let Some((comp, field, fkey)) = self.resolve_field_key(expr) {
+                    self.mark_field_read(&comp, &field, fkey.as_ref(), state);
+                } else {
+                    self.analyze_expr(object, state);
+                }
+            }
+            Expr::Index { object, index, .. } => {
+                self.analyze_expr(object, state);
+                self.analyze_expr(index, state);
+            }
+            Expr::Alive { target, .. } => {
+                self.analyze_expr(target, state);
+            }
+            Expr::Unary { operand, .. } => {
+                self.analyze_expr(operand, state);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.analyze_expr(left, state);
+                self.analyze_expr(right, state);
+            }
+            Expr::Call { callee, args, span } => {
+                for arg in args {
+                    self.analyze_expr(arg, state);
+                }
+                if let Expr::Ident(callee_name, _) = callee.as_ref() {
+                    // Any component read by the callee consumes live writes to that component.
+                    if let Some(read_comps) = self.effective_reads.get(callee_name) {
+                        for (k, wids) in &state.live {
+                            if let WriteKey::Field(fk) = k {
+                                if read_comps.contains(fk.component()) {
+                                    self.used_writes.extend(wids.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                } else if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                    if let Expr::Ident(name, _) = object.as_ref() {
+                        if self.components.contains(name) && (field == "spawn" || field == "tick") {
+                            if field == "tick" {
+                                for (k, wids) in &state.live {
+                                    if let WriteKey::Field(fk) = k {
+                                        if fk.component() == name {
+                                            self.used_writes.extend(wids.iter().copied());
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if matches!(self.type_env.lookup(name), Some(Type::List(_))) {
+                            if let Some(vid) = self.lookup_var(name) {
+                                match field.as_str() {
+                                    "push" | "set" => {
+                                        self.mutated_list_vars.insert(vid);
+                                        let wid = self.alloc_write(
+                                            WriteOrigin::ListMut {
+                                                var_id: vid,
+                                                name: name.clone(),
+                                                method: field.clone(),
+                                            },
+                                            *span,
+                                        );
+                                        state
+                                            .live
+                                            .entry(WriteKey::Local(vid))
+                                            .or_default()
+                                            .insert(wid);
+                                    }
+                                    "clear" => {
+                                        self.mutated_list_vars.insert(vid);
+                                        let wid = self.alloc_write(
+                                            WriteOrigin::ListMut {
+                                                var_id: vid,
+                                                name: name.clone(),
+                                                method: field.clone(),
+                                            },
+                                            *span,
+                                        );
+                                        state.live.insert(WriteKey::Local(vid), HashSet::from([wid]));
+                                    }
+                                    "get" | "len" => {
+                                        self.mark_var_read(vid, state);
+                                    }
+                                    _ => {
+                                        self.mark_var_read(vid, state);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    self.analyze_expr(callee, state);
+                } else {
+                    self.analyze_expr(callee, state);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::ListNew { .. } => {}
+        }
+    }
+
+    fn mark_var_read(&mut self, vid: VarId, state: &FlowState) {
+        self.ever_read_vars.insert(vid);
+        if let Some(wids) = state.live.get(&WriteKey::Local(vid)) {
+            self.used_writes.extend(wids.iter().copied());
+        }
+    }
+
+    fn mark_struct_field_read(
+        &mut self,
+        vid: VarId,
+        struct_name: &str,
+        field: &str,
+        state: &FlowState,
+    ) {
+        self.ever_read_vars.insert(vid);
+        if let Some(wids) = state.live.get(&WriteKey::Local(vid)) {
+            self.used_writes.extend(wids.iter().copied());
+        }
+        self.struct_field_reads
+            .insert((struct_name.to_string(), field.to_string()));
+        let key = WriteKey::StructField(vid, struct_name.to_string(), field.to_string());
+        if let Some(wids) = state.live.get(&key) {
+            self.used_writes.extend(wids.iter().copied());
+        }
+    }
+
+    fn mark_field_read(
+        &mut self,
+        comp: &str,
+        field: &str,
+        specific_key: Option<&FieldKey>,
+        state: &FlowState,
+    ) {
+        self.field_reads.insert((comp.to_string(), field.to_string()));
+        if let Some(key) = specific_key {
+            if let Some(wids) = state.live.get(&WriteKey::Field(key.clone())) {
+                self.used_writes.extend(wids.iter().copied());
+            }
+        } else {
+            // Dynamic index read could alias any live write to `(comp, field)`.
+            for (k, wids) in &state.live {
+                if let WriteKey::Field(fk) = k {
+                    if fk.component() == comp && fk.field() == field {
+                        self.used_writes.extend(wids.iter().copied());
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_indexed_var_fields(&mut self, vid: VarId, state: &mut FlowState) {
+        let keys_to_flush: Vec<WriteKey> = state
+            .live
+            .keys()
+            .filter(|k| matches!(k, WriteKey::Field(fk) if fk.uses_index_var(vid)))
+            .cloned()
+            .collect();
+        for k in keys_to_flush {
+            if let Some(wids) = state.live.remove(&k) {
+                self.escaped_field_writes.extend(wids);
+            }
+        }
+    }
+
+    fn resolve_field_key(&self, expr: &Expr) -> Option<(String, String, Option<FieldKey>)> {
+        let Expr::FieldAccess { object, field, .. } = expr else {
+            return None;
+        };
+        match object.as_ref() {
+            Expr::Ident(name, _) => {
+                if self.components.contains(name) {
+                    Some((
+                        name.clone(),
+                        field.clone(),
+                        Some(FieldKey::Whole(name.clone(), field.clone())),
+                    ))
+                } else if let Some(Type::Named(ty_name)) = self.type_env.lookup(name) {
+                    if self.components.contains(ty_name) {
+                        let fkey = self
+                            .lookup_var(name)
+                            .map(|vid| FieldKey::VarField(vid, ty_name.clone(), field.clone()));
+                        Some((ty_name.clone(), field.clone(), fkey))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Index {
+                object: arr,
+                index,
+                ..
+            } => {
+                if let Expr::Ident(comp_name, _) = arr.as_ref() {
+                    if self.components.contains(comp_name) {
+                        let fkey = match index.as_ref() {
+                            Expr::IntLit(i, _) => {
+                                Some(FieldKey::IndexedConst(comp_name.clone(), *i, field.clone()))
+                            }
+                            Expr::Ident(idx_var, _) => self.lookup_var(idx_var).map(|vid| {
+                                FieldKey::IndexedVar(comp_name.clone(), vid, field.clone())
+                            }),
+                            _ => None,
+                        };
+                        return Some((comp_name.clone(), field.clone(), fkey));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_errors(
+        &self,
+        file: &str,
+        intra_dead_field_spans: &mut HashSet<Span>,
+    ) -> Vec<AuditError> {
+        let mut errors = Vec::new();
+        let mut unread_vars = HashSet::new();
+
+        for (idx, var) in self.vars.iter().enumerate() {
+            let vid = VarId(idx);
+            if !self.ever_read_vars.contains(&vid) {
+                unread_vars.insert(vid);
+                if self.mutated_list_vars.contains(&vid) {
+                    errors.push(AuditError {
+                        rule: AuditRule::UnreadOrDeadWrite,
+                        file: file.to_string(),
+                        span: Some(var.span),
+                        message: format!(
+                            "dead-end write-only list '{}' in function '{}': elements were written but '.get()' or '.len()' is never read",
+                            var.name, self.func.name
+                        ),
+                    });
+                } else {
+                    let kind = if var.is_param { "parameter" } else { "variable" };
+                    errors.push(AuditError {
+                        rule: AuditRule::UnreadOrDeadWrite,
+                        file: file.to_string(),
+                        span: Some(var.span),
+                        message: format!(
+                            "unread {kind} '{}' in function '{}'",
+                            var.name, self.func.name
+                        ),
+                    });
+                }
+            }
+        }
+
+        for (idx, rec) in self.writes.iter().enumerate() {
+            let wid = WriteId(idx);
+            if self.used_writes.contains(&wid) {
+                continue;
+            }
+            match &rec.origin {
+                WriteOrigin::LocalInit { var_id, name } => {
+                    if !unread_vars.contains(var_id) {
+                        errors.push(AuditError {
+                            rule: AuditRule::UnreadOrDeadWrite,
+                            file: file.to_string(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "dead-end write to variable '{name}': initial value is overwritten before being read"
+                            ),
+                        });
+                    }
+                }
+                WriteOrigin::LocalAssign { var_id, name } => {
+                    if !unread_vars.contains(var_id) {
+                        errors.push(AuditError {
+                            rule: AuditRule::UnreadOrDeadWrite,
+                            file: file.to_string(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "dead-end write to variable '{name}': assigned value is never read before being overwritten or exiting scope"
+                            ),
+                        });
+                    }
+                }
+                WriteOrigin::ListMut {
+                    var_id,
+                    name,
+                    method,
+                } => {
+                    if !unread_vars.contains(var_id) {
+                        errors.push(AuditError {
+                            rule: AuditRule::UnreadOrDeadWrite,
+                            file: file.to_string(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "dead-end write to list '{name}': '.{method}()' mutation is never read before being cleared or exiting scope"
+                            ),
+                        });
+                    }
+                }
+                WriteOrigin::StructFieldInit {
+                    var_id,
+                    var_name,
+                    struct_name,
+                    field,
+                } => {
+                    if !unread_vars.contains(var_id) && !self.escaped_struct_writes.contains(&wid) {
+                        intra_dead_field_spans.insert(rec.span);
+                        errors.push(AuditError {
+                            rule: AuditRule::UnreadOrDeadWrite,
+                            file: file.to_string(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "dead-end / unread struct field '{struct_name}.{field}' on '{var_name}': initial value is never read"
+                            ),
+                        });
+                    }
+                }
+                WriteOrigin::StructFieldAssign {
+                    var_id,
+                    var_name,
+                    struct_name,
+                    field,
+                } => {
+                    if !unread_vars.contains(var_id) && !self.escaped_struct_writes.contains(&wid) {
+                        intra_dead_field_spans.insert(rec.span);
+                        errors.push(AuditError {
+                            rule: AuditRule::UnreadOrDeadWrite,
+                            file: file.to_string(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "dead-end write to struct field '{struct_name}.{field}' on '{var_name}': value is never read before being overwritten or exiting scope"
+                            ),
+                        });
+                    }
+                }
+                WriteOrigin::FieldAssign { comp, field } => {
+                    if !self.escaped_field_writes.contains(&wid) {
+                        intra_dead_field_spans.insert(rec.span);
+                        errors.push(AuditError {
+                            rule: AuditRule::UnreadOrDeadWrite,
+                            file: file.to_string(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "dead-end write to component field '{comp}.{field}': overwritten before being read"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        errors
+    }
+}
+
+fn collect_raw_calls_in_block(block: &Block, calls: &mut Vec<(String, Span)>) {
+    for stmt in &block.stmts {
+        collect_raw_calls_in_stmt(stmt, calls);
+    }
+}
+
+fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
+    match stmt {
+        Stmt::Let { value, .. } => collect_raw_calls_in_expr(value, calls),
+        Stmt::Assign { target, value, .. } => {
+            collect_raw_calls_in_expr(target, calls);
+            collect_raw_calls_in_expr(value, calls);
+        }
+        Stmt::IfAlive {
+            target,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_raw_calls_in_expr(target, calls);
+            collect_raw_calls_in_block(then_branch, calls);
+            collect_raw_calls_in_block(else_branch, calls);
+        }
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_raw_calls_in_expr(condition, calls);
+            collect_raw_calls_in_block(then_branch, calls);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => collect_raw_calls_in_block(b, calls),
+                    ElseBranch::If(nested) => collect_raw_calls_in_stmt(nested, calls),
+                }
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            collect_raw_calls_in_expr(condition, calls);
+            collect_raw_calls_in_block(body, calls);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_raw_calls_in_expr(scrutinee, calls);
+            for arm in arms {
+                collect_raw_calls_in_block(&arm.body, calls);
+            }
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_raw_calls_in_block(try_block, calls);
+            collect_raw_calls_in_block(catch_block, calls);
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(e) = value {
+                collect_raw_calls_in_expr(e, calls);
+            }
+        }
+        Stmt::Fail { message, .. } => {
+            if let Some(e) = message {
+                collect_raw_calls_in_expr(e, calls);
+            }
+        }
+        Stmt::Expr { expr, .. } => collect_raw_calls_in_expr(expr, calls),
+    }
+}
+
+fn collect_raw_calls_in_expr(expr: &Expr, calls: &mut Vec<(String, Span)>) {
+    match expr {
+        Expr::Call { callee, args, span } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                calls.push((name.clone(), *span));
+            } else {
+                collect_raw_calls_in_expr(callee, calls);
+            }
+            for arg in args {
+                collect_raw_calls_in_expr(arg, calls);
+            }
+        }
+        Expr::FieldAccess { object, .. } => collect_raw_calls_in_expr(object, calls),
+        Expr::Index { object, index, .. } => {
+            collect_raw_calls_in_expr(object, calls);
+            collect_raw_calls_in_expr(index, calls);
+        }
+        Expr::Alive { target, .. } => collect_raw_calls_in_expr(target, calls),
+        Expr::Unary { operand, .. } => collect_raw_calls_in_expr(operand, calls),
+        Expr::Binary { left, right, .. } => {
+            collect_raw_calls_in_expr(left, calls);
+            collect_raw_calls_in_expr(right, calls);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, val, _) in fields {
+                collect_raw_calls_in_expr(val, calls);
+            }
+        }
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StringLit(_, _)
+        | Expr::ListNew { .. }
+        | Expr::Ident(_, _) => {}
+    }
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (for bridge.lock integrity verification)
+// ============================================================================
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+// ============================================================================
+// Stage 3 Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(src: &str) -> Program {
+        let tokens = Lexer::new(src).tokenize().expect("lex should succeed");
+        Parser::new(tokens)
+            .parse_program()
+            .expect("parse should succeed")
+    }
+
+    fn sample_bridge() -> (BridgeLock, Vec<(String, Program)>) {
+        let bridge_src = r#"
+            extern fn aware_rt_log(tag: String, code: Int) -> Int;
+
+            fn os_log(tag: String, code: Int) -> Int {
+                let rc: Int = aware_rt_log(tag, code);
+                return rc;
+            }
+        "#;
+        let hash = sha256_hex(bridge_src.as_bytes());
+        let lock_text = format!(
+            "file os_bridge/io.aware sha256={hash}\nexport os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n"
+        );
+        let lock = BridgeLock::parse(&lock_text).expect("bridge.lock should parse");
+        let bridge_prog = parse(bridge_src);
+        (lock, vec![("os_bridge/io.aware".to_string(), bridge_prog)])
+    }
+
+    #[test]
+    fn sha256_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn passes_fully_valid_program() {
+        let (lock, bridge_mods) = sample_bridge();
+        let src = r#"
+            component Position {
+                x: Float,
+            }
+
+            component Health {
+                hp: Int,
+            }
+
+            lease component Projectile {
+                vx: Float,
+                damage: Int,
+            }
+
+            fn advance(proj: Projectile, dt: Float) -> Bool reads [Position, Projectile] writes [Position, Projectile, OsConsole] {
+                let mut hit: Bool = false;
+                if alive(proj) {
+                    Position[0].x = Position[0].x + proj.vx * dt;
+                    proj.vx = proj.vx * 0.95;
+                    hit = proj.damage > 0;
+                } else {
+                    os_log("expired", 0);
+                }
+                return hit;
+            }
+
+            fn take_damage(id: Int, dmg: Int) -> Int reads [Health] writes [Health] {
+                try (Health) {
+                    Health[id].hp = Health[id].hp - dmg;
+                    if Health[id].hp < 0 {
+                        fail "underflow";
+                    }
+                } catch {
+                    Health[id].hp = 0;
+                }
+                return Health[id].hp;
+            }
+
+            fn main(proj: Projectile) -> Int reads [Position, Health, Projectile] writes [Position, Health, Projectile, OsConsole] {
+                let hit: Bool = advance(proj, 0.016);
+                let mut hp: Int = 100;
+                if hit {
+                    hp = take_damage(0, 25);
+                }
+                let rc: Int = os_log("done", hp);
+                return rc;
+            }
+        "#;
+
+        let prog = parse(src);
+        let res = audit_in_memory("game/sim.aware", &prog, Some(&lock), &bridge_mods);
+        assert!(res.is_ok(), "expected clean audit, got: {res:?}");
+    }
+
+    // --- Rule 1: Orphan Functions ---
+
+    #[test]
+    fn rule1_flags_orphan_function() {
+        let src = r#"
+            fn unused_helper(x: Int) -> Int reads [] writes [] {
+                return x + 1;
+            }
+
+            fn main() -> Int reads [] writes [] {
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.rule == AuditRule::OrphanFunction && e.message.contains("unused_helper")),
+            "expected orphan function error, got: {errs:?}"
+        );
+    }
+
+    // --- Rule 2: Unread Variables & Dead-End Writes ---
+
+    #[test]
+    fn rule2_flags_unread_variable() {
+        let src = r#"
+            fn main() -> Int reads [] writes [] {
+                let secret: Int = 42;
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite && e.message.contains("unread variable 'secret'")
+            }),
+            "expected unread variable error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule2_flags_dead_end_overwrite_and_exit_write() {
+        let src = r#"
+            fn main() -> Int reads [] writes [] {
+                let mut x: Int = 10;
+                x = 20;
+                let out: Int = x;
+                x = 30;
+                return out;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        let dead_writes: Vec<_> = errs
+            .iter()
+            .filter(|e| e.rule == AuditRule::UnreadOrDeadWrite)
+            .collect();
+        assert_eq!(
+            dead_writes.len(),
+            2,
+            "expected 2 dead-end writes (initial 10 overwritten, final 30 unread at exit), got: {dead_writes:?}"
+        );
+    }
+
+    #[test]
+    fn rule2_flags_dead_end_component_field_overwrite() {
+        let src = r#"
+            component Position {
+                x: Float,
+            }
+
+            fn main() -> Float reads [Position] writes [Position] {
+                Position[0].x = 1.0;
+                Position[0].x = 2.0;
+                return Position[0].x;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.message.contains("Position.x")
+                    && e.message.contains("overwritten before being read")
+            }),
+            "expected dead-end component field overwrite error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule2_flags_global_never_read_component_field() {
+        let src = r#"
+            component Position {
+                x: Float,
+            }
+
+            fn main() -> Int reads [] writes [Position] {
+                Position[0].x = 42.0;
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.message.contains("Position.x")
+                    && e.message.contains("never read anywhere")
+            }),
+            "expected global dead-end component field write error, got: {errs:?}"
+        );
+    }
+
+    // --- Rule 3: Explicit reads / writes Contracts ---
+
+    #[test]
+    fn rule3_flags_undeclared_direct_and_transitive_contracts() {
+        let src = r#"
+            component Position {
+                x: Float,
+            }
+
+            fn bad_direct() -> Float reads [] writes [] {
+                Position[0].x = Position[0].x + 1.0;
+                return Position[0].x;
+            }
+
+            fn main() -> Float reads [] writes [] {
+                let v: Float = bad_direct();
+                return v;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("bad_direct")
+                    && e.message.contains("reads component 'Position'")
+            }),
+            "expected direct reads [Position] error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("bad_direct")
+                    && e.message.contains("writes component 'Position'")
+            }),
+            "expected direct writes [Position] error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("main")
+                    && e.message.contains("reads [Position]")
+            }),
+            "expected transitive reads [Position] error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("main")
+                    && e.message.contains("writes [Position]")
+            }),
+            "expected transitive writes [Position] error, got: {errs:?}"
+        );
+    }
+
+    // --- Rule 4: Two-Zone OS Bridge & bridge.lock ---
+
+    #[test]
+    fn rule4_flags_extern_outside_os_bridge() {
+        let (lock, bridge_mods) = sample_bridge();
+        let src = r#"
+            extern fn raw_syscall(n: Int) -> Int;
+
+            fn main() -> Int reads [] writes [] {
+                let r: Int = raw_syscall(1);
+                return r;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/sim.aware", &parse(src), Some(&lock), &bridge_mods).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.rule == AuditRule::OsBridge && e.message.contains("extern fn raw_syscall")),
+            "expected Rule 4 extern error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule4_flags_core_calling_bridge_without_required_permissions() {
+        let (lock, bridge_mods) = sample_bridge();
+        let src = r#"
+            fn main() -> Int reads [] writes [] {
+                let rc: Int = os_log("hi", 1);
+                return rc;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/sim.aware", &parse(src), Some(&lock), &bridge_mods).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::OsBridge
+                    && e.message.contains("os_log")
+                    && e.message.contains("OsConsole")
+            }),
+            "expected Rule 4 missing bridge permission error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule4_flags_os_bridge_calling_outward_to_game() {
+        let bad_bridge = r#"
+            extern fn aware_rt_log(tag: String, code: Int) -> Int;
+
+            fn os_log(tag: String, code: Int) -> Int {
+                let rc: Int = aware_rt_log(tag, code);
+                game_callback(rc);
+                return rc;
+            }
+        "#;
+        let hash = sha256_hex(bad_bridge.as_bytes());
+        let lock_text = format!(
+            "file os_bridge/io.aware sha256={hash}\nexport os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n"
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        let bprog = parse(bad_bridge);
+
+        let errs = audit_in_memory(
+            "os_bridge/io.aware",
+            &bprog,
+            Some(&lock),
+            &[("os_bridge/io.aware".to_string(), bprog.clone())],
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::OsBridge
+                    && e.message.contains("game_callback")
+                    && e.message.contains("inward-only")
+            }),
+            "expected inward-only bridge violation, got: {errs:?}"
+        );
+    }
+
+    // --- Rule 5: Component-Scoped try / catch ---
+
+    #[test]
+    fn rule5_flags_mixed_component_try_and_noop_catch() {
+        let src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            component Position {
+                x: Float,
+            }
+
+            fn main() -> Int reads [Health, Position] writes [Health, Position] {
+                try (Health) {
+                    Health[0].hp = Health[0].hp - 10;
+                    Position[0].x = Position[0].x + 1.0;
+                } catch {
+                    let note: Int = 1;
+                    let dummy: Int = note;
+                    let _keep: Int = dummy;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TryCatchPurity
+                    && e.message.contains("try (Health)")
+                    && e.message.contains("Position")
+            }),
+            "expected mixed-component try error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TryCatchPurity
+                    && e.message.contains("'catch' block")
+                    && e.message.contains("must mutate/recover 'Health'")
+            }),
+            "expected missing catch recovery error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule5_flags_empty_catch_block_and_includes_line_numbers() {
+        let src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                try (Health) {
+                    Health[0].hp = Health[0].hp - 1;
+                } catch {
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        let catch_err = errs
+            .iter()
+            .find(|e| e.rule == AuditRule::TryCatchPurity && e.message.contains("cannot be empty"))
+            .expect("expected empty catch block error");
+        let rendered = catch_err.to_string();
+        assert!(
+            rendered.contains("game/sim.aware:9:"),
+            "expected line-numbered diagnostic, got: {rendered}"
+        );
+    }
+
+    // --- Rule 6: Mandatory alive() Guards ---
+
+    #[test]
+    fn rule6_flags_unguarded_lease_access_and_else_branch_access() {
+        let src = r#"
+            lease component Projectile {
+                vx: Float,
+            }
+
+            fn main(proj: Projectile) -> Float reads [Projectile] writes [Projectile] {
+                let direct: Float = proj.vx;
+                if alive(proj) {
+                    proj.vx = direct * 0.5;
+                } else {
+                    proj.vx = 0.0;
+                }
+                return direct;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        let alive_errs: Vec<_> = errs
+            .iter()
+            .filter(|e| e.rule == AuditRule::MandatoryAliveGuard)
+            .collect();
+        assert_eq!(
+            alive_errs.len(),
+            2,
+            "expected 2 Rule 6 errors (before if alive, and inside else branch), got: {alive_errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule6_rejects_raw_lease_handle_in_if_and_while_without_alive() {
+        let src = r#"
+            lease component Projectile {
+                vx: Float,
+            }
+
+            fn main(proj: Projectile) -> Int reads [Projectile] writes [Projectile] {
+                let mut count: Int = 0;
+                if (proj) {
+                    count += 1;
+                }
+                while (proj) {
+                    count += 1;
+                }
+                if (!proj || count < 0) {
+                    count += 1;
+                }
+                return count;
+            }
+        "#;
+        let errs = audit_in_memory("game/sim.aware", &parse(src), None, &[]).unwrap_err();
+        let alive_errs: Vec<_> = errs
+            .iter()
+            .filter(|e| {
+                e.rule == AuditRule::MandatoryAliveGuard
+                    && e.message.contains("cannot be used directly")
+            })
+            .collect();
+        assert_eq!(
+            alive_errs.len(),
+            3,
+            "expected 3 Rule 6 errors (if(proj), while(proj), !proj), got: {alive_errs:?}"
+        );
+    }
+
+    #[test]
+    fn audits_while_loops_and_if_else_branches_for_liveness_contracts_and_try_purity() {
+        // 1. Valid loop over multiple packed SoA slots with all comparison & logical operators
+        let valid_src = r#"
+            component Position {
+                x: Float,
+            }
+
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Position, Health] writes [Position, Health] {
+                let mut i: Int = 0;
+                while (i < 4) {
+                    Position[i].x = 0.0;
+                    Health[i].hp = 10 + i * 5;
+                    i += 1;
+                }
+
+                let mut j: Int = 0;
+                let mut alive_count: Int = 0;
+                while (j <= 3 && j >= 0) {
+                    if (Health[j].hp > 0 && Position[j].x == 0.0 || Health[j].hp != 0) {
+                        Position[j].x = Position[j].x + 1.0;
+                        alive_count += 1;
+                    } else {
+                        Health[j].hp = 0;
+                    }
+                    j += 1;
+                }
+
+                if (Position[0].x > 0.0) {
+                    return alive_count;
+                }
+                return 0;
+            }
+        "#;
+        audit_in_memory("game/loop_ok.aware", &parse(valid_src), None, &[])
+            .expect("valid while + if/else program should pass Stage 3");
+
+        // 2. Deliberate failures inside while/if-else: dead-end write, undeclared read/write, mixed try
+        let bad_src = r#"
+            component Position {
+                x: Float,
+            }
+
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                let mut i: Int = 0;
+                while (i < 2 && Position[i].x >= 0.0) {
+                    let mut dead: Int = 1;
+                    dead = 2;
+                    try (Health) {
+                        if (Position[i].x == 0.0) {
+                            Health[i].hp = Health[i].hp - dead;
+                        }
+                    } catch {
+                        Health[i].hp = 0;
+                    }
+                    i += 1;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let errs = audit_in_memory("game/loop_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite && e.message.contains("dead-end write")
+            }),
+            "expected Rule 2 dead-end write inside while loop, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract && e.message.contains("Position")
+            }),
+            "expected Rule 3 undeclared reads [Position] in while condition, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TryCatchPurity && e.message.contains("Position")
+            }),
+            "expected Rule 5 mixed-component try inside while loop, got: {errs:?}"
+        );
+    }
+
+    // --- List<T> AI-Audit Checks ---
+
+    #[test]
+    fn list_enforces_element_type_safety_on_push_and_set() {
+        let src = r#"
+            fn main() -> Int reads [] writes [] {
+                let scores: List<Int> = List.new();
+                scores.push("not_an_int");
+                scores.set(0, 3.14);
+                return scores.get(0);
+            }
+        "#;
+        let errs = audit_in_memory("game/list_type.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("List<Int>.push")
+                    && e.message.contains("String")
+            }),
+            "expected push type mismatch error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("List<Int>.set")
+                    && e.message.contains("Float")
+            }),
+            "expected set type mismatch error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn list_flags_unread_and_write_only_lists_under_rule2() {
+        let src = r#"
+            fn main() -> Int reads [] writes [] {
+                let empty_unused: List<Int> = List.new();
+                let write_only: List<Int> = List.new();
+                write_only.push(10);
+                write_only.push(20);
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/list_dead.aware", &parse(src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.message.contains("unread variable 'empty_unused'")
+            }),
+            "expected unread list error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.message.contains("write-only list 'write_only'")
+            }),
+            "expected write-only list error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn list_enforces_rule5_try_scope_and_allows_local_list_in_try() {
+        // Outer list mutation inside try (Health) must fail Rule 5
+        let bad_src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                let outer_log: List<Int> = List.new();
+                try (Health) {
+                    Health[0].hp = Health[0].hp - 10;
+                    outer_log.push(Health[0].hp);
+                } catch {
+                    Health[0].hp = 0;
+                }
+                return outer_log.len() + Health[0].hp;
+            }
+        "#;
+        let errs = audit_in_memory("game/list_try_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TryCatchPurity
+                    && e.message.contains("cannot mutate outer list 'outer_log'")
+            }),
+            "expected Rule 5 outer list mutation error, got: {errs:?}"
+        );
+
+        // Local list declared inside try (Health) is allowed
+        let ok_src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                try (Health) {
+                    let deltas: List<Int> = List.new();
+                    deltas.push(5);
+                    Health[0].hp = Health[0].hp - deltas.get(0);
+                    if (Health[0].hp < 0) {
+                        fail "underflow";
+                    }
+                } catch {
+                    Health[0].hp = 0;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        audit_in_memory("game/list_try_ok.aware", &parse(ok_src), None, &[])
+            .expect("local list inside try (Health) should pass Stage 3");
+    }
+
+    #[test]
+    fn list_of_lease_components_requires_alive_guard_under_rule6() {
+        // Unguarded access on handle retrieved from List<Projectile> must fail Rule 6
+        let bad_src = r#"
+            lease component Projectile {
+                damage: Int,
+            }
+
+            fn main() -> Int reads [Projectile] writes [Projectile] {
+                let bullets: List<Projectile> = List.new();
+                let b: Projectile = Projectile.spawn(2);
+                bullets.push(b);
+                let direct_dmg: Int = bullets.get(0).damage;
+                let fetched = bullets.get(0);
+                let unguarded: Int = fetched.damage;
+                return direct_dmg + unguarded;
+            }
+        "#;
+        let errs = audit_in_memory("game/list_lease_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        let rule6_errs: Vec<_> = errs
+            .iter()
+            .filter(|e| e.rule == AuditRule::MandatoryAliveGuard)
+            .collect();
+        assert_eq!(
+            rule6_errs.len(),
+            2,
+            "expected 2 Rule 6 errors (chained bullets.get(0).damage and unguarded fetched.damage), got: {rule6_errs:?}"
+        );
+
+        // Guarded access via if alive(fetched) { ... } else { ... } passes cleanly
+        let ok_src = r#"
+            lease component Projectile {
+                damage: Int,
+            }
+
+            fn main() -> Int reads [Projectile] writes [Projectile] {
+                let bullets: List<Projectile> = List.new();
+                let b: Projectile = Projectile.spawn(2);
+                bullets.push(b);
+                let fetched = bullets.get(0);
+                let mut total: Int = 0;
+                if alive(fetched) {
+                    fetched.damage = 15;
+                    total += fetched.damage;
+                } else {
+                    total += 0;
+                }
+                return total;
+            }
+        "#;
+        audit_in_memory("game/list_lease_ok.aware", &parse(ok_src), None, &[])
+            .expect("guarded List<Projectile> access should pass Stage 3");
+    }
+
+    #[test]
+    fn fs_bridge_allows_try_recovery_and_enforces_osfs_permissions() {
+        let fs_src = r#"
+            extern fn aware_rt_read_file(path: String) -> String;
+            extern fn aware_rt_write_file(path: String, content: String) -> Bool;
+            extern fn aware_rt_file_exists(path: String) -> Bool;
+
+            fn fs_read(path: String) -> String {
+                let data: String = aware_rt_read_file(path);
+                return data;
+            }
+
+            fn fs_write(path: String, content: String) -> Bool {
+                let ok: Bool = aware_rt_write_file(path, content);
+                return ok;
+            }
+
+            fn fs_exists(path: String) -> Bool {
+                let present: Bool = aware_rt_file_exists(path);
+                return present;
+            }
+        "#;
+        let hash = sha256_hex(fs_src.as_bytes());
+        let lock_text = format!(
+            "file os_bridge/fs.aware sha256={hash}\n\
+             export fs_read from os_bridge/fs.aware reads=[OsFs] writes=[]\n\
+             export fs_write from os_bridge/fs.aware reads=[] writes=[OsFs]\n\
+             export fs_exists from os_bridge/fs.aware reads=[OsFs] writes=[]\n"
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        let mods = vec![("os_bridge/fs.aware".to_string(), parse(fs_src))];
+
+        let ok_src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health, OsFs] writes [Health, OsFs] {
+                let wrote: Bool = fs_write("state.tmp", "ok");
+                if (wrote && fs_exists("state.tmp")) {
+                    try (Health) {
+                        let data: String = fs_read("missing.tmp");
+                        if (data != "") {
+                            Health[0].hp = 50;
+                        }
+                    } catch {
+                        Health[0].hp = 100;
+                    }
+                }
+                return Health[0].hp;
+            }
+        "#;
+        audit_in_memory("game/fs_ok.aware", &parse(ok_src), Some(&lock), &mods)
+            .expect("fs_read inside try (Health) with OsFs contract should pass");
+
+        let missing_perm = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                try (Health) {
+                    let data: String = fs_read("missing.tmp");
+                    if (data != "") {
+                        Health[0].hp = 50;
+                    }
+                } catch {
+                    Health[0].hp = 100;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/fs_bad.aware", &parse(missing_perm), Some(&lock), &mods)
+                .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::OsBridge
+                    && e.message.contains("fs_read")
+                    && e.message.contains("OsFs")
+            }),
+            "expected missing reads [OsFs] error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn string_methods_conversions_typecheck_and_try_recovery() {
+        let valid_src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                let cmd: String = "hp=" + int_to_str(42);
+                try (Health) {
+                    if (cmd.starts_with("hp=") && cmd.contains("=")) {
+                        let raw: String = cmd.slice(3, cmd.len());
+                        let first: String = raw.char_at(0);
+                        if (first != "-") {
+                            Health[0].hp = str_to_int(raw);
+                        }
+                    }
+                } catch {
+                    Health[0].hp = 100;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        audit_in_memory("game/str_ok.aware", &parse(valid_src), None, &[])
+            .expect("valid string operations inside try (Health) should pass Stage 3");
+
+        let bad_src = r#"
+            fn main() -> Int reads [] writes [] {
+                let s: String = "abc";
+                let bad_slice: String = s.slice("0", 2);
+                let bad_starts: Bool = s.starts_with(123);
+                let bad_char: String = s.char_at("0");
+                let bad_concat: String = s + 5;
+                let bad_conv: Int = str_to_int(99);
+                let bad_int_to_str: String = int_to_str("99");
+                if (bad_starts && bad_slice == bad_char && bad_concat == bad_int_to_str) {
+                    return bad_conv;
+                }
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/str_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        let type_errs: Vec<_> = errs
+            .iter()
+            .filter(|e| e.rule == AuditRule::TypeSafety)
+            .collect();
+        assert_eq!(
+            type_errs.len(),
+            6,
+            "expected 6 TypeSafety errors on string methods/concat/conversions, got: {type_errs:?}"
+        );
+    }
+
+    // --- Struct, Enum & Match AI-Audit Checks ---
+
+    #[test]
+    fn struct_literal_checks_missing_fields_unread_fields_and_dead_writes() {
+        let missing_src = r#"
+            struct CommandLog {
+                raw: String,
+                applied_hp: Int,
+            }
+
+            fn main() -> Int reads [] writes [] {
+                let entry: CommandLog = CommandLog { raw: "set_hp:10" };
+                if (entry.raw == "set_hp:10") {
+                    return 0;
+                }
+                return 1;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/struct_missing.aware", &parse(missing_src), None, &[])
+                .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("missing required field 'applied_hp'")
+            }),
+            "expected missing struct field error, got: {errs:?}"
+        );
+
+        let dead_field_src = r#"
+            struct CommandLog {
+                raw: String,
+                applied_hp: Int,
+            }
+
+            fn main() -> Int reads [] writes [] {
+                let mut entry: CommandLog = CommandLog { raw: "unused", applied_hp: 10 };
+                entry.applied_hp = 20;
+                return entry.applied_hp;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/struct_dead.aware", &parse(dead_field_src), None, &[])
+                .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite && e.message.contains("CommandLog.raw")
+            }),
+            "expected unread struct field 'CommandLog.raw' error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.message.contains("CommandLog.applied_hp")
+            }),
+            "expected dead-end overwrite on 'CommandLog.applied_hp', got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn match_enforces_exhaustiveness_and_payload_binding_liveness() {
+        let non_exhaustive = r#"
+            enum Command {
+                SetHp(Int),
+                Reset,
+                Invalid,
+            }
+
+            fn main() -> Int reads [] writes [] {
+                let cmd: Command = Command.SetHp(50);
+                let mut out: Int = 0;
+                match cmd {
+                    Command.SetHp(unused_val) => {
+                        out = 1;
+                    },
+                    Command.Reset => {
+                        out = 2;
+                    },
+                }
+                return out;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/match_bad.aware", &parse(non_exhaustive), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TypeSafety
+                    && e.message.contains("non-exhaustive")
+                    && e.message.contains("Command.Invalid")
+            }),
+            "expected non-exhaustive match error for Command.Invalid, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.message.contains("unread variable 'unused_val'")
+            }),
+            "expected unread payload binding error for 'unused_val', got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn struct_mutation_in_try_enforces_rule5_scope() {
+        let bad_outer = r#"
+            component Health {
+                hp: Int,
+            }
+
+            struct CommandLog {
+                applied_hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                let mut outer_log: CommandLog = CommandLog { applied_hp: 10 };
+                try (Health) {
+                    Health[0].hp = outer_log.applied_hp;
+                    outer_log.applied_hp = 99;
+                } catch {
+                    Health[0].hp = 0;
+                }
+                return Health[0].hp + outer_log.applied_hp;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/struct_try_bad.aware", &parse(bad_outer), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::TryCatchPurity
+                    && e.message.contains("cannot mutate outer variable/struct 'outer_log'")
+            }),
+            "expected Rule 5 outer struct mutation error, got: {errs:?}"
+        );
+
+        let ok_local = r#"
+            component Health {
+                hp: Int,
+            }
+
+            struct Delta {
+                amount: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health] {
+                try (Health) {
+                    let mut d: Delta = Delta { amount: 5 };
+                    d.amount = d.amount + 5;
+                    Health[0].hp = Health[0].hp - d.amount;
+                    if (Health[0].hp < 0) {
+                        fail "underflow";
+                    }
+                } catch {
+                    Health[0].hp = 0;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        audit_in_memory("game/struct_try_ok.aware", &parse(ok_local), None, &[])
+            .expect("local struct mutation inside try (Health) should pass Stage 3");
+    }
+
+    // --- Multi-File Import & Two-Zone Isolation Checks ---
+
+    #[test]
+    fn multifile_import_deduplicates_diamonds_detects_cycles_and_enforces_bridge_zone() {
+        let dir = std::env::temp_dir().join(format!("awarec_imp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+
+        // 1. Valid diamond import: main -> (left, right), both -> leaf
+        fs::write(
+            dir.join("leaf.aware"),
+            r#"
+                fn base_val(x: Int) -> Int reads [] writes [] {
+                    return x + 1;
+                }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("left.aware"),
+            r#"
+                import "leaf.aware";
+                fn left_fn(x: Int) -> Int reads [] writes [] {
+                    return base_val(x) * 2;
+                }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("right.aware"),
+            r#"
+                import "leaf.aware";
+                fn right_fn(x: Int) -> Int reads [] writes [] {
+                    return base_val(x) + 3;
+                }
+            "#,
+        )
+        .unwrap();
+        let main_path = dir.join("main.aware");
+        let main_src = r#"
+            import "left.aware";
+            import "right.aware";
+            fn main() -> Int reads [] writes [] {
+                return left_fn(2) + right_fn(2);
+            }
+        "#;
+        fs::write(&main_path, main_src).unwrap();
+
+        let audited = audit_project_file(&main_path, &parse(main_src))
+            .expect("diamond import should deduplicate and pass Stage 3");
+        // leaf, left, right, main = 4 functions total (leaf not duplicated!)
+        let fn_count = audited
+            .merged_program
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Fn(_)))
+            .count();
+        assert_eq!(fn_count, 4, "leaf.aware should be deduplicated");
+
+        // 2. Cycle detection: cyc_a -> cyc_b -> cyc_a
+        let cyc_a = dir.join("cyc_a.aware");
+        let cyc_a_src = r#"
+            import "cyc_b.aware";
+            fn main() -> Int reads [] writes [] { return 0; }
+        "#;
+        fs::write(&cyc_a, cyc_a_src).unwrap();
+        fs::write(
+            dir.join("cyc_b.aware"),
+            r#"
+                import "cyc_a.aware";
+                fn helper() -> Int reads [] writes [] { return 1; }
+            "#,
+        )
+        .unwrap();
+        let errs = audit_project_file(&cyc_a, &parse(cyc_a_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("circular import")),
+            "expected circular import error, got: {errs:?}"
+        );
+
+        // 3. Rule 4: /os_bridge/ file importing outside /os_bridge/ must fail
+        let bad_bridge = dir.join("os_bridge").join("bad.aware");
+        let bad_bridge_src = r#"
+            import "../leaf.aware";
+            extern fn raw_noop() -> Int;
+            fn bridge_fn() -> Int {
+                let r: Int = raw_noop();
+                return r;
+            }
+        "#;
+        fs::write(&bad_bridge, bad_bridge_src).unwrap();
+        generate_bridge_lock(&dir).expect("lock should generate");
+
+        let errs = audit_project_file(&bad_bridge, &parse(bad_bridge_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::OsBridge && e.message.contains("cannot import")
+            }),
+            "expected Rule 4 outward import error from /os_bridge/, got: {errs:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

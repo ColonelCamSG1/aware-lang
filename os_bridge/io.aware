@@ -1,0 +1,10 @@
+// Zone 1: Approved OS bridge bindings for standard output / logging.
+// Raw C/Linux extern declarations are permitted only in /os_bridge/ files
+// listed and hash-verified in bridge.lock.
+
+extern fn aware_rt_log(tag: String, code: Int) -> Int;
+
+fn os_log(tag: String, code: Int) -> Int {
+    let rc: Int = aware_rt_log(tag, code);
+    return rc;
+}

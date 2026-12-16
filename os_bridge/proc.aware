@@ -1,0 +1,22 @@
+// Zone 1: Approved OS bridge bindings for process execution and CLI arguments.
+// Raw C extern declarations are permitted only in /os_bridge/ files
+// listed and hash-verified in bridge.lock.
+
+extern fn aware_rt_exec(cmd: String) -> Int;
+extern fn aware_rt_arg_count() -> Int;
+extern fn aware_rt_arg_get(index: Int) -> String;
+
+fn proc_exec(cmd: String) -> Int {
+    let rc: Int = aware_rt_exec(cmd);
+    return rc;
+}
+
+fn cli_argc() -> Int {
+    let n: Int = aware_rt_arg_count();
+    return n;
+}
+
+fn cli_argv(index: Int) -> String {
+    let arg: String = aware_rt_arg_get(index);
+    return arg;
+}

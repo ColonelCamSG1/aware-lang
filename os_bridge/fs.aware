@@ -1,0 +1,22 @@
+// Zone 1: Approved OS bridge bindings for cross-platform file I/O.
+// Raw C extern declarations are permitted only in /os_bridge/ files
+// listed and hash-verified in bridge.lock.
+
+extern fn aware_rt_read_file(path: String) -> String;
+extern fn aware_rt_write_file(path: String, content: String) -> Bool;
+extern fn aware_rt_file_exists(path: String) -> Bool;
+
+fn fs_read(path: String) -> String {
+    let data: String = aware_rt_read_file(path);
+    return data;
+}
+
+fn fs_write(path: String, content: String) -> Bool {
+    let ok: Bool = aware_rt_write_file(path, content);
+    return ok;
+}
+
+fn fs_exists(path: String) -> Bool {
+    let present: Bool = aware_rt_file_exists(path);
+    return present;
+}

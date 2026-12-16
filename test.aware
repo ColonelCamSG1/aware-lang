@@ -1,0 +1,257 @@
+// End-to-end Aware v0.3 program exercising:
+// - Multi-file imports (`game_math.aware` + locked `os_bridge/proc.aware`)
+// - Packed SoA components (Position, Health) iterated with while loops
+// - User-defined struct (CommandLog), enum (Command), and exhaustive match
+// - Typed dynamic List<Int> & List<CommandLog> (.new, .push, .set, .get, .len, .clear)
+// - String operations (+, ==, !=, .len, .slice, .contains, .starts_with, .char_at, int_to_str, str_to_int)
+// - Timing-wheel lease component (Projectile) with live & expired if alive(...) guards
+// - Component-scoped try (Health) { ... } catch { ... } with underflow, missing-file & parse recovery
+// - Locked /os_bridge/ calls (os_log, fs_write, fs_exists, fs_read, cli_argc, cli_argv, proc_exec)
+
+import "game_math.aware";
+import "os_bridge/proc.aware";
+
+component Position {
+    x: Float,
+    y: Float,
+}
+
+component Health {
+    hp: Int,
+    shielded: Bool,
+}
+
+lease component Projectile {
+    vx: Float,
+    vy: Float,
+    damage: Int,
+}
+
+struct CommandLog {
+    raw: String,
+    applied_hp: Int,
+}
+
+enum Command {
+    SetHp(Int),
+    Reset,
+    Invalid,
+}
+
+fn init_entities(count: Int) -> Void reads [] writes [Position, Health] {
+    let mut i: Int = 0;
+    while (i < count) {
+        Position[i].x = 0.0;
+        Position[i].y = 0.0;
+        Health[i].hp = 15 + i * 15;
+        Health[i].shielded = i == 2;
+        i += 1;
+    }
+}
+
+fn step_projectile(proj: Projectile, count: Int, dt: Float) -> Bool reads [Position, Projectile] writes [Position, Projectile, OsConsole] {
+    let mut hit: Bool = false;
+
+    if alive(proj) {
+        let mut i: Int = 0;
+        while (i < count) {
+            Position[i].x = Position[i].x + proj.vx * dt;
+            Position[i].y = Position[i].y + proj.vy * dt;
+            i += 1;
+        }
+        proj.vx = apply_drag(proj.vx, 0.98);
+        hit = proj.damage > 0;
+        os_log("projectile_live_damage", proj.damage);
+    } else {
+        os_log("projectile_expired", 0);
+    }
+
+    return hit;
+}
+
+fn apply_damage(entity_id: Int, amount: Int) -> Int reads [Health] writes [Health] {
+    try (Health) {
+        if (!Health[entity_id].shielded) {
+            Health[entity_id].hp = Health[entity_id].hp - amount;
+        }
+        if (Health[entity_id].hp < 0) {
+            fail "health underflow";
+        }
+    } catch {
+        Health[entity_id].hp = 0;
+    }
+
+    return Health[entity_id].hp;
+}
+
+fn parse_health_command(raw: String) -> Command reads [Health] writes [Health] {
+    let mut parsed: Command = Command.Invalid;
+    if (raw == "reset") {
+        return Command.Reset;
+    }
+    if (raw.starts_with("set_hp:") && raw.contains(":")) {
+        let arg: String = raw.slice(7, raw.len());
+        let first: String = arg.char_at(0);
+        if (first != "-") {
+            try (Health) {
+                let hp_val: Int = str_to_int(arg);
+                Health[0].hp = hp_val;
+            } catch {
+                Health[0].hp = -1;
+            }
+            if (Health[0].hp >= 0) {
+                parsed = Command.SetHp(Health[0].hp);
+            }
+        }
+    }
+    return parsed;
+}
+
+fn execute_command(entity_id: Int, cmd: Command) -> Int reads [Health] writes [Health] {
+    try (Health) {
+        match cmd {
+            Command.SetHp(val) => {
+                Health[entity_id].hp = val;
+            },
+            Command.Reset => {
+                Health[entity_id].hp = 100;
+            },
+            Command.Invalid => {
+                fail "invalid command";
+            },
+        }
+    } catch {
+        Health[entity_id].hp = 50;
+    }
+    return Health[entity_id].hp;
+}
+
+fn main() -> Int reads [Position, Health, Projectile, OsFs, OsProc] writes [Position, Health, Projectile, OsConsole, OsFs, OsProc] {
+    // Inspect CLI arguments and execute a portable subprocess via /os_bridge/proc.aware
+    let argc: Int = cli_argc();
+    os_log("cli_argc", argc);
+    if (argc > 0) {
+        let prog_name: String = cli_argv(0);
+        if (prog_name.len() > 0) {
+            os_log("cli_argv0_len", prog_name.len());
+        }
+    }
+    let exec_rc: Int = proc_exec("echo aware_proc_ok");
+    os_log("proc_exec_rc", exec_rc);
+
+    let count: Int = 4;
+    init_entities(count);
+
+    // Spawn a timing-wheel lease handle with TTL = 2 ticks
+    let bullet: Projectile = Projectile.spawn(2);
+    if alive(bullet) {
+        bullet.vx = 100.0;
+        bullet.vy = 25.0;
+        bullet.damage = 35;
+    } else {
+        os_log("spawn_failed", 1);
+    }
+
+    // Step 1: handle is LIVE -> moves all 4 packed SoA Position slots
+    let dt: Float = 0.5;
+    let did_hit: Bool = step_projectile(bullet, count, dt);
+
+    // Collect surviving entity IDs and event scores in typed dynamic Lists
+    let survivor_ids: List<Int> = List.new();
+    let event_scores = List<Int>.new();
+
+    let mut idx: Int = 0;
+    let mut defeated: Int = 0;
+    while (idx <= count - 1 && idx >= 0) {
+        let mut hp_now: Int = Health[idx].hp;
+        if (did_hit && Position[idx].x > 0.0 && Position[idx].y > 0.0) {
+            hp_now = apply_damage(idx, 35);
+        }
+
+        if (hp_now > 0 && hp_now != 0) {
+            survivor_ids.push(idx);
+            event_scores.push(hp_now);
+        } else {
+            defeated += 1;
+        }
+        idx += 1;
+    }
+
+    // Award a +10 bonus using helper imported from game_math.aware
+    if (event_scores.len() > 0) {
+        event_scores.set(0, compute_bonus_score(event_scores.get(0), 10));
+    }
+
+    // Iterate dynamic List<Int> to sum event scores and inspect surviving entity IDs
+    let mut k: Int = 0;
+    let mut total_score: Int = 0;
+    while (k < survivor_ids.len()) {
+        let ent_id: Int = survivor_ids.get(k);
+        let score: Int = event_scores.get(k);
+        os_log("survivor_entity_id", ent_id);
+        total_score += score;
+        k += 1;
+    }
+
+    os_log("entities_survivors", survivor_ids.len());
+    os_log("entities_defeated", defeated);
+    os_log("total_event_score", total_score);
+
+    // Clear dynamic score buffer and verify len() == 0
+    event_scores.clear();
+    os_log("scores_after_clear", event_scores.len());
+
+    // Build config command with string concat + int_to_str, persist via fs_write, read back,
+    // parse into Command enum, dispatch via exhaustive match, and record in List<CommandLog>
+    let logs: List<CommandLog> = List.new();
+    let save_path: String = "aware_state.dat";
+    let cfg_cmd: String = "set_hp:" + int_to_str(total_score + 60);
+    let saved_ok: Bool = fs_write(save_path, cfg_cmd);
+    if (saved_ok && fs_exists(save_path)) {
+        let loaded: String = fs_read(save_path);
+        if (loaded == cfg_cmd) {
+            let hp1: Int = execute_command(0, parse_health_command(loaded));
+            logs.push(CommandLog { raw: loaded, applied_hp: hp1 });
+        }
+    }
+
+    let reset_raw: String = "reset";
+    let hp2: Int = execute_command(0, parse_health_command(reset_raw));
+    logs.push(CommandLog { raw: reset_raw, applied_hp: hp2 });
+
+    let invalid_raw: String = "set_hp:invalid";
+    let hp3: Int = execute_command(0, parse_health_command(invalid_raw));
+    logs.push(CommandLog { raw: invalid_raw, applied_hp: hp3 });
+
+    // Iterate List<CommandLog> and log every applied command
+    let mut m: Int = 0;
+    while (m < logs.len()) {
+        let entry: CommandLog = logs.get(m);
+        os_log("cmd_log_" + entry.raw, entry.applied_hp);
+        m += 1;
+    }
+
+    // Verify missing-file recovery inside a component-scoped try (Health) block
+    try (Health) {
+        let missing_save: String = fs_read("missing_aware_save.dat");
+        if (missing_save != "") {
+            Health[0].hp = 999;
+        }
+    } catch {
+        Health[0].hp = 100;
+    }
+    os_log("health_after_missing_file_catch", Health[0].hp);
+
+    // Advance timing wheel by 2 ticks -> bullet expires in its wheel bucket
+    Projectile.tick();
+    Projectile.tick();
+
+    // Step 2: handle is EXPIRED -> aware_alive(bullet) is false -> enters else branch
+    let expired_hit: Bool = step_projectile(bullet, count, dt);
+    if (!expired_hit && (survivor_ids.len() == 2 || defeated != 0)) {
+        let rc: Int = os_log("tick_complete", total_score);
+        return rc;
+    }
+
+    return 1;
+}

@@ -1,0 +1,14 @@
+// Core game math helper module imported via `import "game_math.aware";`.
+// Strictly audited across the merged multi-file graph (explicit contracts,
+// zero orphan functions, zero dead writes).
+
+fn apply_drag(velocity: Float, damping: Float) -> Float reads [] writes [] {
+    return velocity * damping;
+}
+
+fn compute_bonus_score(base_score: Int, bonus: Int) -> Int reads [] writes [] {
+    if (base_score > 0) {
+        return base_score + bonus;
+    }
+    return 0;
+}

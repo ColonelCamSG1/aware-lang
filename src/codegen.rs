@@ -1,0 +1,3159 @@
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fmt::{self, Write as _};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+use crate::parser::{
+    AssignOp, BinaryOp, Block, ComponentDecl, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl,
+    Item, Program, Stmt, StructDecl, Type, UnaryOp,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodegenError {
+    pub message: String,
+}
+
+impl fmt::Display for CodegenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "codegen error: {}", self.message)
+    }
+}
+
+impl std::error::Error for CodegenError {}
+
+/// Compilation target platform supported by Stage 4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPlatform {
+    LinuxX86_64,
+    WindowsX86_64,
+}
+
+impl TargetPlatform {
+    pub fn parse(value: &str) -> Result<Self, CodegenError> {
+        match value.to_ascii_lowercase().as_str() {
+            "linux" | "x86_64-linux" => Ok(TargetPlatform::LinuxX86_64),
+            "windows" | "win64" | "x86_64-windows" => Ok(TargetPlatform::WindowsX86_64),
+            other => Err(CodegenError {
+                message: format!(
+                    "unsupported target '{other}' (expected 'linux' or 'windows')"
+                ),
+            }),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetPlatform::LinuxX86_64 => "x86_64 Linux",
+            TargetPlatform::WindowsX86_64 => "x86_64 Windows",
+        }
+    }
+
+    pub fn normalize_output_path(self, path: PathBuf) -> PathBuf {
+        match self {
+            TargetPlatform::LinuxX86_64 => path,
+            TargetPlatform::WindowsX86_64 => {
+                let has_exe = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                if has_exe {
+                    path
+                } else {
+                    let mut os = path.into_os_string();
+                    os.push(".exe");
+                    PathBuf::from(os)
+                }
+            }
+        }
+    }
+}
+
+/// Generates a standalone, deterministic C11 translation unit from an audited
+/// Aware `Program` and its verified `/os_bridge/` modules.
+pub fn generate_c(
+    program: &Program,
+    bridge_modules: &[(String, Program)],
+    target: TargetPlatform,
+) -> Result<String, CodegenError> {
+    let mut cg = CGenerator::new(program, bridge_modules, target);
+    cg.emit_translation_unit()?;
+    Ok(cg.out)
+}
+
+/// Writes generated C11 to `emit_c_path` (if provided) or a temporary `.c` file
+/// and compiles it into a native executable for `target` via `gcc`/`clang`/`cc`
+/// (Linux) or `x86_64-w64-mingw32-gcc` (Windows).
+pub fn compile_c_to_binary(
+    c_source: &str,
+    output_binary: &Path,
+    emit_c_path: Option<&Path>,
+    target: TargetPlatform,
+) -> Result<String, CodegenError> {
+    let (c_path, should_cleanup) = match emit_c_path {
+        Some(path) => (path.to_path_buf(), false),
+        None => {
+            let stem = output_binary
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("aware_out");
+            let pid = process::id();
+            let tmp = env::temp_dir().join(format!("awarec_{pid}_{stem}.c"));
+            (tmp, true)
+        }
+    };
+
+    if let Some(parent) = c_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| CodegenError {
+                message: format!(
+                    "failed to create directory '{}': {err}",
+                    parent.display()
+                ),
+            })?;
+        }
+    }
+
+    fs::write(&c_path, c_source).map_err(|err| CodegenError {
+        message: format!("failed to write C file '{}': {err}", c_path.display()),
+    })?;
+
+    if let Some(parent) = output_binary.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| CodegenError {
+                message: format!(
+                    "failed to create output directory '{}': {err}",
+                    parent.display()
+                ),
+            })?;
+        }
+    }
+
+    let cc = find_c_compiler(target)?;
+
+    let output = Command::new(&cc)
+        .arg("-std=c11")
+        .arg("-O2")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-o")
+        .arg(output_binary)
+        .arg(&c_path)
+        .arg("-lm")
+        .output()
+        .map_err(|err| CodegenError {
+            message: format!("failed to invoke C compiler '{cc}': {err}"),
+        })?;
+
+    if should_cleanup {
+        let _ = fs::remove_file(&c_path);
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CodegenError {
+            message: format!(
+                "C compiler '{cc}' failed with status {}:\n{}",
+                output.status,
+                stderr.trim()
+            ),
+        });
+    }
+
+    Ok(cc)
+}
+
+fn find_c_compiler(target: TargetPlatform) -> Result<String, CodegenError> {
+    let candidates: &[&str] = match target {
+        TargetPlatform::LinuxX86_64 => &["gcc", "clang", "cc"],
+        TargetPlatform::WindowsX86_64 => &["x86_64-w64-mingw32-gcc"],
+    };
+
+    for &candidate in candidates {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+
+    Err(CodegenError {
+        message: format!(
+            "no C compiler found on PATH for {} (tried: {})",
+            target.label(),
+            candidates.join(", ")
+        ),
+    })
+}
+
+// ============================================================================
+// C11 Code Generator
+// ============================================================================
+
+struct CGenerator<'a> {
+    out: String,
+    indent: usize,
+    target: TargetPlatform,
+
+    soa_components: Vec<&'a ComponentDecl>,
+    lease_components: Vec<&'a ComponentDecl>,
+    user_structs: Vec<&'a StructDecl>,
+    user_enums: Vec<&'a EnumDecl>,
+    extern_fns: Vec<&'a ExternFnDecl>,
+    bridge_fns: Vec<&'a FnDecl>,
+    core_fns: Vec<&'a FnDecl>,
+
+    soa_names: HashSet<String>,
+    lease_names: HashSet<String>,
+    struct_names: HashSet<String>,
+    enum_names: HashSet<String>,
+    extern_names: HashSet<String>,
+    comp_field_types: HashMap<(String, String), Type>,
+    struct_field_types: HashMap<(String, String), Type>,
+    enum_variants: HashMap<(String, String), Option<Type>>,
+    fn_return_types: HashMap<String, Type>,
+    list_elem_types: Vec<Type>,
+
+    /// Per-function state during body emission.
+    var_scopes: Vec<HashMap<String, Type>>,
+    active_try_frames: Vec<String>,
+    try_counter: usize,
+    match_counter: usize,
+}
+
+impl<'a> CGenerator<'a> {
+    fn new(
+        program: &'a Program,
+        bridge_modules: &'a [(String, Program)],
+        target: TargetPlatform,
+    ) -> Self {
+        let mut soa_components = Vec::new();
+        let mut lease_components = Vec::new();
+        let mut user_structs = Vec::new();
+        let mut user_enums = Vec::new();
+        let mut extern_fns = Vec::new();
+        let mut bridge_fns = Vec::new();
+        let mut core_fns = Vec::new();
+
+        let mut soa_names = HashSet::new();
+        let mut lease_names = HashSet::new();
+        let mut struct_names = HashSet::new();
+        let mut enum_names = HashSet::new();
+        let mut extern_names = HashSet::new();
+        let mut seen_fn_names = HashSet::new();
+        let mut comp_field_types = HashMap::new();
+        let mut struct_field_types = HashMap::new();
+        let mut enum_variants = HashMap::new();
+        let mut fn_return_types = HashMap::new();
+
+        // Collect from bridge modules first.
+        for (_, bprog) in bridge_modules {
+            for item in &bprog.items {
+                match item {
+                    Item::Component(c) => {
+                        if soa_names.insert(c.name.clone()) {
+                            for field in &c.fields {
+                                comp_field_types
+                                    .insert((c.name.clone(), field.name.clone()), field.ty.clone());
+                            }
+                            soa_components.push(c);
+                        }
+                    }
+                    Item::LeaseComponent(c) => {
+                        if lease_names.insert(c.name.clone()) {
+                            for field in &c.fields {
+                                comp_field_types
+                                    .insert((c.name.clone(), field.name.clone()), field.ty.clone());
+                            }
+                            lease_components.push(c);
+                        }
+                    }
+                    Item::Struct(s) => {
+                        if struct_names.insert(s.name.clone()) {
+                            for field in &s.fields {
+                                struct_field_types
+                                    .insert((s.name.clone(), field.name.clone()), field.ty.clone());
+                            }
+                            user_structs.push(s);
+                        }
+                    }
+                    Item::Enum(e) => {
+                        if enum_names.insert(e.name.clone()) {
+                            for v in &e.variants {
+                                enum_variants
+                                    .insert((e.name.clone(), v.name.clone()), v.payload.clone());
+                            }
+                            user_enums.push(e);
+                        }
+                    }
+                    Item::Import(_) => {}
+                    Item::ExternFn(e) => {
+                        if extern_names.insert(e.name.clone()) {
+                            fn_return_types.insert(e.name.clone(), e.return_type.clone());
+                            extern_fns.push(e);
+                        }
+                    }
+                    Item::Fn(f) => {
+                        if seen_fn_names.insert(f.name.clone()) {
+                            fn_return_types.insert(f.name.clone(), f.return_type.clone());
+                            bridge_fns.push(f);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect from primary program.
+        for item in &program.items {
+            match item {
+                Item::Component(c) => {
+                    if soa_names.insert(c.name.clone()) {
+                        for field in &c.fields {
+                            comp_field_types
+                                .insert((c.name.clone(), field.name.clone()), field.ty.clone());
+                        }
+                        soa_components.push(c);
+                    }
+                }
+                Item::LeaseComponent(c) => {
+                    if lease_names.insert(c.name.clone()) {
+                        for field in &c.fields {
+                            comp_field_types
+                                .insert((c.name.clone(), field.name.clone()), field.ty.clone());
+                        }
+                        lease_components.push(c);
+                    }
+                }
+                Item::Struct(s) => {
+                    if struct_names.insert(s.name.clone()) {
+                        for field in &s.fields {
+                            struct_field_types
+                                .insert((s.name.clone(), field.name.clone()), field.ty.clone());
+                        }
+                        user_structs.push(s);
+                    }
+                }
+                Item::Enum(e) => {
+                    if enum_names.insert(e.name.clone()) {
+                        for v in &e.variants {
+                            enum_variants
+                                .insert((e.name.clone(), v.name.clone()), v.payload.clone());
+                        }
+                        user_enums.push(e);
+                    }
+                }
+                Item::Import(_) => {}
+                Item::ExternFn(e) => {
+                    if extern_names.insert(e.name.clone()) {
+                        fn_return_types.insert(e.name.clone(), e.return_type.clone());
+                        extern_fns.push(e);
+                    }
+                }
+                Item::Fn(f) => {
+                    if seen_fn_names.insert(f.name.clone()) {
+                        fn_return_types.insert(f.name.clone(), f.return_type.clone());
+                        core_fns.push(f);
+                    }
+                }
+            }
+        }
+
+        let mut list_elem_types = Vec::new();
+        let mut seen_list_suffixes = HashSet::new();
+        for (_, bprog) in bridge_modules {
+            collect_list_types_in_program(bprog, &mut seen_list_suffixes, &mut list_elem_types);
+        }
+        collect_list_types_in_program(program, &mut seen_list_suffixes, &mut list_elem_types);
+
+        Self {
+            out: String::with_capacity(8192),
+            indent: 0,
+            target,
+            soa_components,
+            lease_components,
+            user_structs,
+            user_enums,
+            extern_fns,
+            bridge_fns,
+            core_fns,
+            soa_names,
+            lease_names,
+            struct_names,
+            enum_names,
+            extern_names,
+            comp_field_types,
+            struct_field_types,
+            enum_variants,
+            fn_return_types,
+            list_elem_types,
+            var_scopes: Vec::new(),
+            active_try_frames: Vec::new(),
+            try_counter: 0,
+            match_counter: 0,
+        }
+    }
+
+    fn emit_translation_unit(&mut self) -> Result<(), CodegenError> {
+        self.emit_preamble();
+        self.emit_soa_components();
+        self.emit_lease_runtime();
+        self.emit_try_runtime();
+        self.emit_string_runtime();
+        self.emit_list_bounds_helper();
+        self.emit_list_runtime_filtered(false);
+        self.emit_user_structs_and_enums();
+        self.emit_list_runtime_filtered(true);
+        self.emit_os_bridge_externs();
+        self.emit_runtime_init();
+        self.emit_fn_prototypes();
+
+        // Emit bridge module functions first (as `static inline` so unused exports
+        // never trigger `-Wunused-function`), then core functions.
+        let bridge_fns = self.bridge_fns.clone();
+        for f in bridge_fns {
+            self.emit_fn_def(f, true)?;
+        }
+        let core_fns = self.core_fns.clone();
+        for f in core_fns {
+            self.emit_fn_def(f, false)?;
+        }
+
+        self.emit_c_main()?;
+        Ok(())
+    }
+
+    fn emit_preamble(&mut self) {
+        let _ = writeln!(
+            self.out,
+            "/* Generated by awarec (Stage 4: Deterministic C11 Backend — Target: {}) */",
+            self.target.label()
+        );
+        self.out.push_str(
+            r#"#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#include <inttypes.h>
+#include <math.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define AWARE_SOA_CAPACITY 1024u
+#define AWARE_LEASE_CAPACITY 256u
+#define AWARE_WHEEL_BUCKETS 64u
+
+typedef struct {
+    const char *ptr;
+    size_t len;
+} AwareString;
+
+static inline AwareString aware_str(const char *s) {
+    AwareString res;
+    res.ptr = s ? s : "";
+    res.len = strlen(res.ptr);
+    return res;
+}
+
+static inline bool aware_str_eq(AwareString a, AwareString b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+static int aware_g_argc = 0;
+static char **aware_g_argv = NULL;
+
+"#,
+        );
+    }
+
+    fn emit_soa_components(&mut self) {
+        if self.soa_components.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Stage 4.1: Packed SoA Component Arrays === */\n");
+        let comps = self.soa_components.clone();
+        for comp in comps {
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    size_t count;");
+            let _ = writeln!(self.out, "    size_t capacity;");
+            for field in &comp.fields {
+                let c_ty = self.c_type(&field.ty);
+                let _ = writeln!(
+                    self.out,
+                    "    {c_ty} f_{}[AWARE_SOA_CAPACITY];",
+                    field.name
+                );
+            }
+            let _ = writeln!(self.out, "}} AwareSoA_{};", comp.name);
+            let _ = writeln!(
+                self.out,
+                "static AwareSoA_{0} aware_soa_{0} = {{ .count = 0, .capacity = AWARE_SOA_CAPACITY }};\n",
+                comp.name
+            );
+        }
+    }
+
+    fn emit_lease_runtime(&mut self) {
+        if self.lease_components.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Stage 4.2: Timing-Wheel Lease Component Runtime === */\n");
+        let leases = self.lease_components.clone();
+        for lease in &leases {
+            let name = &lease.name;
+            let _ = writeln!(
+                self.out,
+                "typedef struct {{\n    uint32_t slot;\n    uint32_t gen;\n}} AwareLeaseHandle_{name};\n"
+            );
+
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    uint32_t gen[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    bool occupied[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    int32_t bucket_head[AWARE_WHEEL_BUCKETS];");
+            let _ = writeln!(self.out, "    int32_t next_in_bucket[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    uint32_t expire_tick[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    uint32_t free_stack[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    uint32_t free_top;");
+            let _ = writeln!(self.out, "    uint32_t current_tick;");
+            for field in &lease.fields {
+                let c_ty = self.c_type(&field.ty);
+                let _ = writeln!(
+                    self.out,
+                    "    {c_ty} f_{}[AWARE_LEASE_CAPACITY];",
+                    field.name
+                );
+            }
+            let _ = writeln!(self.out, "}} AwareLeasePool_{name};");
+            let _ = writeln!(
+                self.out,
+                "static AwareLeasePool_{name} aware_lease_{name};\n"
+            );
+
+            // Init
+            let _ = writeln!(self.out, "static void aware_lease_init_{name}(void) {{");
+            let _ = writeln!(self.out, "    aware_lease_{name}.current_tick = 0u;");
+            let _ = writeln!(
+                self.out,
+                "    for (uint32_t b = 0u; b < AWARE_WHEEL_BUCKETS; ++b) {{"
+            );
+            let _ = writeln!(self.out, "        aware_lease_{name}.bucket_head[b] = -1;");
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(
+                self.out,
+                "    for (uint32_t s = 0u; s < AWARE_LEASE_CAPACITY; ++s) {{"
+            );
+            let _ = writeln!(self.out, "        aware_lease_{name}.gen[s] = 1u;");
+            let _ = writeln!(self.out, "        aware_lease_{name}.occupied[s] = false;");
+            let _ = writeln!(self.out, "        aware_lease_{name}.next_in_bucket[s] = -1;");
+            let _ = writeln!(self.out, "        aware_lease_{name}.expire_tick[s] = 0u;");
+            let _ = writeln!(
+                self.out,
+                "        aware_lease_{name}.free_stack[s] = (AWARE_LEASE_CAPACITY - 1u) - s;"
+            );
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(
+                self.out,
+                "    aware_lease_{name}.free_top = AWARE_LEASE_CAPACITY;"
+            );
+            let _ = writeln!(self.out, "}}\n");
+
+            // Inline alive check (validates bounds, occupancy, and generation counter)
+            let _ = writeln!(
+                self.out,
+                "static inline bool aware_alive_{name}(AwareLeaseHandle_{name} h) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "    return h.gen != 0u && h.slot < AWARE_LEASE_CAPACITY && aware_lease_{name}.occupied[h.slot] && aware_lease_{name}.gen[h.slot] == h.gen;"
+            );
+            let _ = writeln!(self.out, "}}\n");
+
+            // Spawn with TTL ticks placed into timing-wheel bucket
+            let _ = writeln!(
+                self.out,
+                "static AwareLeaseHandle_{name} aware_lease_spawn_{name}(int64_t ttl_ticks) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "    if (ttl_ticks <= 0 || aware_lease_{name}.free_top == 0u) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "        return (AwareLeaseHandle_{name}){{ .slot = 0u, .gen = 0u }};"
+            );
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(
+                self.out,
+                "    uint32_t slot = aware_lease_{name}.free_stack[--aware_lease_{name}.free_top];"
+            );
+            let _ = writeln!(self.out, "    aware_lease_{name}.occupied[slot] = true;");
+            for field in &lease.fields {
+                let zero = self.c_zero_value(&field.ty);
+                let _ = writeln!(
+                    self.out,
+                    "    aware_lease_{name}.f_{}[slot] = {zero};",
+                    field.name
+                );
+            }
+            let _ = writeln!(
+                self.out,
+                "    uint32_t exp = aware_lease_{name}.current_tick + (uint32_t)ttl_ticks;"
+            );
+            let _ = writeln!(
+                self.out,
+                "    uint32_t bucket = exp & (AWARE_WHEEL_BUCKETS - 1u);"
+            );
+            let _ = writeln!(self.out, "    aware_lease_{name}.expire_tick[slot] = exp;");
+            let _ = writeln!(
+                self.out,
+                "    aware_lease_{name}.next_in_bucket[slot] = aware_lease_{name}.bucket_head[bucket];"
+            );
+            let _ = writeln!(
+                self.out,
+                "    aware_lease_{name}.bucket_head[bucket] = (int32_t)slot;"
+            );
+            let _ = writeln!(
+                self.out,
+                "    return (AwareLeaseHandle_{name}){{ .slot = slot, .gen = aware_lease_{name}.gen[slot] }};"
+            );
+            let _ = writeln!(self.out, "}}\n");
+
+            // Timing-wheel tick advancing bucket expiration
+            let _ = writeln!(self.out, "static void aware_lease_tick_{name}(void) {{");
+            let _ = writeln!(self.out, "    aware_lease_{name}.current_tick += 1u;");
+            let _ = writeln!(
+                self.out,
+                "    uint32_t bucket = aware_lease_{name}.current_tick & (AWARE_WHEEL_BUCKETS - 1u);"
+            );
+            let _ = writeln!(
+                self.out,
+                "    int32_t *link = &aware_lease_{name}.bucket_head[bucket];"
+            );
+            let _ = writeln!(self.out, "    while (*link >= 0) {{");
+            let _ = writeln!(self.out, "        uint32_t slot = (uint32_t)(*link);");
+            let _ = writeln!(
+                self.out,
+                "        if (aware_lease_{name}.expire_tick[slot] <= aware_lease_{name}.current_tick) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "            *link = aware_lease_{name}.next_in_bucket[slot];"
+            );
+            let _ = writeln!(
+                self.out,
+                "            aware_lease_{name}.next_in_bucket[slot] = -1;"
+            );
+            let _ = writeln!(
+                self.out,
+                "            aware_lease_{name}.occupied[slot] = false;"
+            );
+            let _ = writeln!(self.out, "            aware_lease_{name}.gen[slot] += 1u;");
+            let _ = writeln!(
+                self.out,
+                "            if (aware_lease_{name}.gen[slot] == 0u) aware_lease_{name}.gen[slot] = 1u;"
+            );
+            let _ = writeln!(
+                self.out,
+                "            aware_lease_{name}.free_stack[aware_lease_{name}.free_top++] = slot;"
+            );
+            let _ = writeln!(self.out, "        }} else {{");
+            let _ = writeln!(
+                self.out,
+                "            link = &aware_lease_{name}.next_in_bucket[slot];"
+            );
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(self.out, "}}\n");
+        }
+
+        // C11 _Generic dispatch macro `aware_alive(handle)` across all lease types.
+        self.out.push_str("#define aware_alive(h) _Generic((h)");
+        for lease in &leases {
+            let _ = write!(
+                self.out,
+                ", \\\n    AwareLeaseHandle_{0}: aware_alive_{0}",
+                lease.name
+            );
+        }
+        self.out.push_str(" \\\n)(h)\n\n");
+    }
+
+    fn emit_try_runtime(&mut self) {
+        self.out.push_str(
+            r#"/* === Stage 4.3: Component-Scoped Try/Catch Runtime (setjmp/longjmp) === */
+typedef struct AwareTryFrame {
+    jmp_buf env;
+    AwareString error_msg;
+    struct AwareTryFrame *prev;
+} AwareTryFrame;
+
+static AwareTryFrame *aware_try_top = NULL;
+
+static _Noreturn void aware_fail(AwareString msg) {
+    if (aware_try_top != NULL) {
+        aware_try_top->error_msg = msg;
+        longjmp(aware_try_top->env, 1);
+    }
+    fprintf(stderr, "aware fatal fail: %.*s\n", (int)msg.len, msg.ptr);
+    exit(1);
+}
+
+"#,
+        );
+    }
+
+    fn emit_string_runtime(&mut self) {
+        self.out.push_str(
+            r#"/* === Stage 4.3a: Portable C11 String Operations & Conversions === */
+static inline AwareString aware_str_concat(AwareString a, AwareString b) {
+    size_t total = a.len + b.len;
+    char *buf = (char *)malloc(total + 1u);
+    if (buf == NULL) {
+        aware_fail(aware_str("String concat out of memory"));
+    }
+    if (a.len > 0u) {
+        memcpy(buf, a.ptr, a.len);
+    }
+    if (b.len > 0u) {
+        memcpy(buf + a.len, b.ptr, b.len);
+    }
+    buf[total] = '\0';
+    AwareString res;
+    res.ptr = buf;
+    res.len = total;
+    return res;
+}
+
+static inline int64_t aware_str_len(AwareString s) {
+    return (int64_t)s.len;
+}
+
+static inline AwareString aware_str_slice(AwareString s, int64_t start, int64_t end, int line) {
+    if (start < 0 || end < start || (uint64_t)end > (uint64_t)s.len) {
+        static char err_buf[160];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "String.slice out of bounds at line %d (start=%" PRId64 ", end=%" PRId64 ", len=%" PRIu64 ")",
+            line,
+            start,
+            end,
+            (uint64_t)s.len
+        );
+        aware_fail(aware_str(err_buf));
+    }
+    size_t slice_len = (size_t)(end - start);
+    char *buf = (char *)malloc(slice_len + 1u);
+    if (buf == NULL) {
+        aware_fail(aware_str("String.slice out of memory"));
+    }
+    if (slice_len > 0u) {
+        memcpy(buf, s.ptr + (size_t)start, slice_len);
+    }
+    buf[slice_len] = '\0';
+    AwareString res;
+    res.ptr = buf;
+    res.len = slice_len;
+    return res;
+}
+
+static inline bool aware_str_contains(AwareString s, AwareString sub) {
+    if (sub.len == 0u) {
+        return true;
+    }
+    if (sub.len > s.len) {
+        return false;
+    }
+    size_t limit = s.len - sub.len;
+    for (size_t i = 0u; i <= limit; ++i) {
+        if (memcmp(s.ptr + i, sub.ptr, sub.len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool aware_str_starts_with(AwareString s, AwareString prefix) {
+    return prefix.len <= s.len && (prefix.len == 0u || memcmp(s.ptr, prefix.ptr, prefix.len) == 0);
+}
+
+static inline AwareString aware_str_char_at(AwareString s, int64_t index, int line) {
+    if (index < 0 || (uint64_t)index >= (uint64_t)s.len) {
+        static char err_buf[160];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "String.char_at out of bounds at line %d (index=%" PRId64 ", len=%" PRIu64 ")",
+            line,
+            index,
+            (uint64_t)s.len
+        );
+        aware_fail(aware_str(err_buf));
+    }
+    char *buf = (char *)malloc(2u);
+    if (buf == NULL) {
+        aware_fail(aware_str("String.char_at out of memory"));
+    }
+    buf[0] = s.ptr[(size_t)index];
+    buf[1] = '\0';
+    AwareString res;
+    res.ptr = buf;
+    res.len = 1u;
+    return res;
+}
+
+static inline AwareString aware_int_to_str(int64_t n) {
+    char tmp[32];
+    int len = snprintf(tmp, sizeof(tmp), "%" PRId64, n);
+    if (len < 0) {
+        aware_fail(aware_str("int_to_str formatting error"));
+    }
+    size_t ulen = (size_t)len;
+    char *buf = (char *)malloc(ulen + 1u);
+    if (buf == NULL) {
+        aware_fail(aware_str("int_to_str out of memory"));
+    }
+    memcpy(buf, tmp, ulen + 1u);
+    AwareString res;
+    res.ptr = buf;
+    res.len = ulen;
+    return res;
+}
+
+static inline int64_t aware_str_to_int(AwareString s, int line) {
+    if (s.len == 0u) {
+        static char err_buf[160];
+        snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: empty string", line);
+        aware_fail(aware_str(err_buf));
+    }
+    size_t pos = 0u;
+    bool neg = false;
+    if (s.ptr[pos] == '-') {
+        neg = true;
+        pos += 1u;
+    } else if (s.ptr[pos] == '+') {
+        pos += 1u;
+    }
+    if (pos >= s.len) {
+        static char err_buf[160];
+        snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: no digits", line);
+        aware_fail(aware_str(err_buf));
+    }
+    uint64_t acc = 0u;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+    for (; pos < s.len; ++pos) {
+        char c = s.ptr[pos];
+        if (c < '0' || c > '9') {
+            static char err_buf[160];
+            snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: invalid integer", line);
+            aware_fail(aware_str(err_buf));
+        }
+        uint64_t digit = (uint64_t)(c - '0');
+        if (acc > (limit - digit) / 10u) {
+            static char err_buf[160];
+            snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: integer overflow", line);
+            aware_fail(aware_str(err_buf));
+        }
+        acc = acc * 10u + digit;
+    }
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1u) {
+            return INT64_MIN;
+        }
+        return -(int64_t)acc;
+    }
+    return (int64_t)acc;
+}
+
+"#,
+        );
+    }
+
+    fn emit_list_bounds_helper(&mut self) {
+        if self.list_elem_types.is_empty() {
+            return;
+        }
+        self.out.push_str(
+            r#"/* === Stage 4.3b: Typed Dynamic List<T> Runtime (Bounds-Checked) === */
+static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, size_t len, int line) {
+    static char buf[160];
+    snprintf(
+        buf,
+        sizeof(buf),
+        "%s index out of bounds at line %d (index=%" PRId64 ", len=%" PRIu64 ")",
+        op,
+        line,
+        index,
+        (uint64_t)len
+    );
+    if (aware_try_top != NULL) {
+        aware_try_top->error_msg = aware_str(buf);
+        longjmp(aware_try_top->env, 1);
+    }
+    fprintf(stderr, "aware fatal bounds error: %s\n", buf);
+    exit(1);
+}
+
+"#,
+        );
+    }
+
+    fn type_references_user_def(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Named(n) => self.struct_names.contains(n) || self.enum_names.contains(n),
+            Type::List(inner) => self.type_references_user_def(inner),
+            _ => false,
+        }
+    }
+
+    fn emit_user_structs_and_enums(&mut self) {
+        if self.user_structs.is_empty() && self.user_enums.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Stage 4.3c: User-Defined Structs & Tagged-Union Enums === */\n");
+
+        let structs = self.user_structs.clone();
+        for s in structs {
+            let _ = writeln!(self.out, "typedef struct {{");
+            if s.fields.is_empty() {
+                let _ = writeln!(self.out, "    int _aware_empty_struct;");
+            } else {
+                for field in &s.fields {
+                    let c_ty = self.c_type(&field.ty);
+                    let _ = writeln!(self.out, "    {c_ty} f_{};", field.name);
+                }
+            }
+            let _ = writeln!(self.out, "}} AwareStruct_{};\n", s.name);
+        }
+
+        let enums = self.user_enums.clone();
+        for e in enums {
+            let _ = writeln!(self.out, "typedef enum {{");
+            for (idx, v) in e.variants.iter().enumerate() {
+                let comma = if idx + 1 < e.variants.len() { "," } else { "" };
+                let _ = writeln!(
+                    self.out,
+                    "    AWARE_TAG_{}_{} = {idx}{comma}",
+                    e.name, v.name
+                );
+            }
+            let _ = writeln!(self.out, "}} AwareTag_{};\n", e.name);
+
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    AwareTag_{} tag;", e.name);
+            let _ = writeln!(self.out, "    union {{");
+            let _ = writeln!(self.out, "        int _aware_empty_unit;");
+            for v in &e.variants {
+                if let Some(pty) = &v.payload {
+                    let c_ty = self.c_type(pty);
+                    let _ = writeln!(self.out, "        {c_ty} v_{};", v.name);
+                }
+            }
+            let _ = writeln!(self.out, "    }} payload;");
+            let _ = writeln!(self.out, "}} AwareEnum_{};\n", e.name);
+        }
+    }
+
+    fn emit_list_runtime_filtered(&mut self, user_defs_only: bool) {
+        let elem_types: Vec<Type> = self
+            .list_elem_types
+            .iter()
+            .filter(|t| self.type_references_user_def(t) == user_defs_only)
+            .cloned()
+            .collect();
+        for elem_ty in elem_types {
+            let suffix = c_list_suffix(&elem_ty);
+            let c_elem = self.c_type(&elem_ty);
+            let display_ty = elem_ty.to_string();
+
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    {c_elem} *data;");
+            let _ = writeln!(self.out, "    size_t len;");
+            let _ = writeln!(self.out, "    size_t cap;");
+            let _ = writeln!(self.out, "}} AwareList_{suffix};\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline AwareList_{suffix} aware_list_{suffix}_new(void) {{"
+            );
+            let _ = writeln!(self.out, "    AwareList_{suffix} list;");
+            let _ = writeln!(self.out, "    list.data = NULL;");
+            let _ = writeln!(self.out, "    list.len = 0u;");
+            let _ = writeln!(self.out, "    list.cap = 0u;");
+            let _ = writeln!(self.out, "    return list;");
+            let _ = writeln!(self.out, "}}\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline void aware_list_{suffix}_push(AwareList_{suffix} *list, {c_elem} val) {{"
+            );
+            let _ = writeln!(self.out, "    if (list->len >= list->cap) {{");
+            let _ = writeln!(
+                self.out,
+                "        size_t new_cap = (list->cap == 0u) ? 8u : (list->cap * 2u);"
+            );
+            let _ = writeln!(
+                self.out,
+                "        {c_elem} *new_data = ({c_elem} *)realloc(list->data, new_cap * sizeof({c_elem}));"
+            );
+            let _ = writeln!(self.out, "        if (new_data == NULL) {{");
+            let _ = writeln!(
+                self.out,
+                "            aware_fail(aware_str(\"List<{display_ty}> out of memory\"));"
+            );
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "        list->data = new_data;");
+            let _ = writeln!(self.out, "        list->cap = new_cap;");
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(self.out, "    list->data[list->len++] = val;");
+            let _ = writeln!(self.out, "}}\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline {c_elem} aware_list_{suffix}_get(const AwareList_{suffix} *list, int64_t index, int line) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "    if (index < 0 || (size_t)index >= list->len) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "        aware_bounds_fail(\"List<{display_ty}>.get\", index, list->len, line);"
+            );
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(self.out, "    return list->data[(size_t)index];");
+            let _ = writeln!(self.out, "}}\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline void aware_list_{suffix}_set(AwareList_{suffix} *list, int64_t index, {c_elem} val, int line) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "    if (index < 0 || (size_t)index >= list->len) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "        aware_bounds_fail(\"List<{display_ty}>.set\", index, list->len, line);"
+            );
+            let _ = writeln!(self.out, "    }}");
+            let _ = writeln!(self.out, "    list->data[(size_t)index] = val;");
+            let _ = writeln!(self.out, "}}\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline int64_t aware_list_{suffix}_len(const AwareList_{suffix} *list) {{"
+            );
+            let _ = writeln!(self.out, "    return (int64_t)list->len;");
+            let _ = writeln!(self.out, "}}\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline void aware_list_{suffix}_clear(AwareList_{suffix} *list) {{"
+            );
+            let _ = writeln!(self.out, "    list->len = 0u;");
+            let _ = writeln!(self.out, "}}\n");
+        }
+    }
+
+    fn emit_os_bridge_externs(&mut self) {
+        if self.extern_fns.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Stage 4.4: OS Bridge Extern Runtime Glue === */\n");
+
+        let needs_cstr_dup = self.extern_fns.iter().any(|e| {
+            matches!(
+                e.name.as_str(),
+                "aware_rt_read_file"
+                    | "aware_rt_write_file"
+                    | "aware_rt_file_exists"
+                    | "aware_rt_exec"
+            )
+        });
+        if needs_cstr_dup {
+            self.out.push_str(
+                r#"static inline char *aware_cstr_dup(AwareString s) {
+    char *buf = (char *)malloc(s.len + 1u);
+    if (buf == NULL) {
+        aware_fail(aware_str("out of memory duplicating path string"));
+    }
+    if (s.len > 0u) {
+        memcpy(buf, s.ptr, s.len);
+    }
+    buf[s.len] = '\0';
+    return buf;
+}
+
+"#,
+            );
+        }
+
+        let externs = self.extern_fns.clone();
+        for ext in externs {
+            match ext.name.as_str() {
+                "aware_rt_log" => {
+                    self.out.push_str(
+                        r#"static inline int64_t aware_rt_log(AwareString tag, int64_t code) {
+    printf("[aware] %.*s: %" PRId64 "\n", (int)tag.len, tag.ptr, code);
+    fflush(stdout);
+    return 0;
+}
+
+"#,
+                    );
+                }
+                "aware_rt_file_exists" => {
+                    self.out.push_str(
+                        r#"static inline bool aware_rt_file_exists(AwareString path) {
+    char *cpath = aware_cstr_dup(path);
+    FILE *fp = fopen(cpath, "rb");
+    free(cpath);
+    if (fp != NULL) {
+        fclose(fp);
+        return true;
+    }
+    return false;
+}
+
+"#,
+                    );
+                }
+                "aware_rt_read_file" => {
+                    self.out.push_str(
+                        r#"static inline AwareString aware_rt_read_file(AwareString path) {
+    char *cpath = aware_cstr_dup(path);
+    FILE *fp = fopen(cpath, "rb");
+    free(cpath);
+    if (fp == NULL) {
+        static char err_buf[256];
+        int show_len = (int)(path.len > 180u ? 180u : path.len);
+        snprintf(err_buf, sizeof(err_buf), "fs_read failed: cannot open '%.*s'", show_len, path.ptr);
+        aware_fail(aware_str(err_buf));
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        aware_fail(aware_str("fs_read failed: fseek error"));
+    }
+    long sz = ftell(fp);
+    if (sz < 0) {
+        fclose(fp);
+        aware_fail(aware_str("fs_read failed: ftell error"));
+    }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (buf == NULL) {
+        fclose(fp);
+        aware_fail(aware_str("fs_read failed: out of memory"));
+    }
+    size_t nread = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[nread] = '\0';
+    AwareString res;
+    res.ptr = buf;
+    res.len = nread;
+    return res;
+}
+
+"#,
+                    );
+                }
+                "aware_rt_write_file" => {
+                    self.out.push_str(
+                        r#"static inline bool aware_rt_write_file(AwareString path, AwareString content) {
+    char *cpath = aware_cstr_dup(path);
+    FILE *fp = fopen(cpath, "wb");
+    free(cpath);
+    if (fp == NULL) {
+        static char err_buf[256];
+        int show_len = (int)(path.len > 180u ? 180u : path.len);
+        snprintf(err_buf, sizeof(err_buf), "fs_write failed: cannot open '%.*s'", show_len, path.ptr);
+        aware_fail(aware_str(err_buf));
+    }
+    size_t written = 0u;
+    if (content.len > 0u) {
+        written = fwrite(content.ptr, 1u, content.len, fp);
+    }
+    int close_rc = fclose(fp);
+    if (written != content.len || close_rc != 0) {
+        aware_fail(aware_str("fs_write failed: short write or close error"));
+    }
+    return true;
+}
+
+"#,
+                    );
+                }
+                "aware_rt_exec" => {
+                    self.out.push_str(
+                        r#"static inline int64_t aware_rt_exec(AwareString cmd) {
+    char *ccmd = aware_cstr_dup(cmd);
+    int rc = system(ccmd);
+    free(ccmd);
+    if (rc < 0) {
+        aware_fail(aware_str("proc_exec failed: unable to spawn command"));
+    }
+#ifdef _WIN32
+    return (int64_t)rc;
+#else
+    if ((rc & 0x7f) == 0) {
+        return (int64_t)((rc >> 8) & 0xff);
+    }
+    return (int64_t)rc;
+#endif
+}
+
+"#,
+                    );
+                }
+                "aware_rt_arg_count" => {
+                    self.out.push_str(
+                        r#"static inline int64_t aware_rt_arg_count(void) {
+    return (int64_t)aware_g_argc;
+}
+
+"#,
+                    );
+                }
+                "aware_rt_arg_get" => {
+                    self.out.push_str(
+                        r#"static inline AwareString aware_rt_arg_get(int64_t index) {
+    if (index < 0 || index >= (int64_t)aware_g_argc || aware_g_argv == NULL) {
+        static char err_buf[160];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "cli_argv index out of bounds (index=%" PRId64 ", argc=%d)",
+            index,
+            aware_g_argc
+        );
+        aware_fail(aware_str(err_buf));
+    }
+    return aware_str(aware_g_argv[(size_t)index]);
+}
+
+"#,
+                    );
+                }
+                _ => {
+                    let ret = self.c_type(&ext.return_type);
+                    let params = self.format_c_params(&ext.params);
+                    let _ = writeln!(self.out, "extern {ret} {}({params});", ext.name);
+                }
+            }
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_runtime_init(&mut self) {
+        self.out.push_str("static void aware_runtime_init(void) {\n");
+        self.out.push_str("#ifdef _WIN32\n");
+        self.out.push_str("    SetConsoleOutputCP(CP_UTF8);\n");
+        self.out.push_str("#endif\n");
+        let leases = self.lease_components.clone();
+        for lease in leases {
+            let _ = writeln!(self.out, "    aware_lease_init_{}();", lease.name);
+        }
+        self.out.push_str("}\n\n");
+    }
+
+    fn emit_fn_prototypes(&mut self) {
+        self.out
+            .push_str("/* === Aware Function Prototypes === */\n");
+        let bridge_fns = self.bridge_fns.clone();
+        for f in bridge_fns {
+            let ret = self.c_type(&f.return_type);
+            let params = self.format_c_params(&f.params);
+            let _ = writeln!(self.out, "static inline {ret} aware_fn_{}({params});", f.name);
+        }
+        let core_fns = self.core_fns.clone();
+        for f in core_fns {
+            let ret = self.c_type(&f.return_type);
+            let params = self.format_c_params(&f.params);
+            let _ = writeln!(self.out, "static {ret} aware_fn_{}({params});", f.name);
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_fn_def(&mut self, f: &FnDecl, is_bridge: bool) -> Result<(), CodegenError> {
+        let ret = self.c_type(&f.return_type);
+        let params = self.format_c_params(&f.params);
+        let qual = if is_bridge { "static inline" } else { "static" };
+        let _ = writeln!(self.out, "{qual} {ret} aware_fn_{}({params}) {{", f.name);
+
+        self.var_scopes.clear();
+        self.active_try_frames.clear();
+        let mut root = HashMap::new();
+        for p in &f.params {
+            root.insert(p.name.clone(), p.ty.clone());
+        }
+        self.var_scopes.push(root);
+
+        self.indent = 1;
+        for stmt in &f.body.stmts {
+            self.emit_stmt(stmt)?;
+        }
+        self.indent = 0;
+
+        self.var_scopes.clear();
+        self.out.push_str("}\n\n");
+        Ok(())
+    }
+
+    fn emit_c_main(&mut self) -> Result<(), CodegenError> {
+        let Some(main_fn) = self.core_fns.iter().find(|f| f.name == "main").copied() else {
+            return Ok(());
+        };
+        if !main_fn.params.is_empty() {
+            return Err(CodegenError {
+                message: format!(
+                    "entry point 'main' takes {} parameter(s), but standalone Linux executables require 'fn main()' with 0 parameters",
+                    main_fn.params.len()
+                ),
+            });
+        }
+
+        self.out.push_str("int main(int argc, char **argv) {\n");
+        self.out.push_str("    aware_g_argc = argc;\n");
+        self.out.push_str("    aware_g_argv = argv;\n");
+        self.out.push_str("    aware_runtime_init();\n");
+        match main_fn.return_type {
+            Type::Int => {
+                self.out.push_str("    int64_t rc = aware_fn_main();\n");
+                self.out.push_str("    return (int)rc;\n");
+            }
+            Type::Void => {
+                self.out.push_str("    aware_fn_main();\n");
+                self.out.push_str("    return 0;\n");
+            }
+            _ => {
+                self.out.push_str("    (void)aware_fn_main();\n");
+                self.out.push_str("    return 0;\n");
+            }
+        }
+        self.out.push_str("}\n");
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Statements
+    // ------------------------------------------------------------------------
+
+    fn emit_block(&mut self, block: &Block) -> Result<(), CodegenError> {
+        self.var_scopes.push(HashMap::new());
+        for stmt in &block.stmts {
+            self.emit_stmt(stmt)?;
+        }
+        self.var_scopes.pop();
+        Ok(())
+    }
+
+    fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), CodegenError> {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let resolved_ty = ty
+                    .clone()
+                    .or_else(|| self.infer_expr_type(value))
+                    .ok_or_else(|| CodegenError {
+                        message: format!("could not infer C type for local variable '{name}'"),
+                    })?;
+                let c_ty = self.c_type(&resolved_ty);
+                let val_code = if let Expr::ListNew { .. } = value {
+                    if let Type::List(inner) = &resolved_ty {
+                        format!("aware_list_{}_new()", c_list_suffix(inner))
+                    } else {
+                        return Err(CodegenError {
+                            message: format!(
+                                "cannot initialize non-list variable '{name}' with 'List.new()'"
+                            ),
+                        });
+                    }
+                } else {
+                    self.emit_expr(value)?
+                };
+                self.write_indent();
+                let _ = writeln!(self.out, "{c_ty} aware_v_{name} = {val_code};");
+                if let Some(top) = self.var_scopes.last_mut() {
+                    top.insert(name.clone(), resolved_ty);
+                }
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                let lhs = self.emit_expr(target)?;
+                let rhs = self.emit_expr(value)?;
+                let op_str = match op {
+                    AssignOp::Assign => "=",
+                    AssignOp::AddAssign => "+=",
+                    AssignOp::SubAssign => "-=",
+                    AssignOp::MulAssign => "*=",
+                    AssignOp::DivAssign => "/=",
+                };
+                self.write_indent();
+                let _ = writeln!(self.out, "{lhs} {op_str} {rhs};");
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let handle_expr = self.emit_expr(target)?;
+                self.write_indent();
+                let _ = writeln!(self.out, "if (aware_alive({handle_expr})) {{");
+                self.indent += 1;
+                self.emit_block(then_branch)?;
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("} else {\n");
+                self.indent += 1;
+                self.emit_block(else_branch)?;
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let cond_code = self.emit_expr(condition)?;
+                self.write_indent();
+                let _ = writeln!(self.out, "if ({cond_code}) {{");
+                self.indent += 1;
+                self.emit_block(then_branch)?;
+                self.indent -= 1;
+                if let Some(eb) = else_branch {
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    match eb {
+                        ElseBranch::Block(b) => self.emit_block(b)?,
+                        ElseBranch::If(nested) => self.emit_stmt(nested)?,
+                    }
+                    self.indent -= 1;
+                }
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                let cond_code = self.emit_expr(condition)?;
+                self.write_indent();
+                let _ = writeln!(self.out, "while ({cond_code}) {{");
+                self.indent += 1;
+                self.emit_block(body)?;
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let scrut_code = self.emit_expr(scrutinee)?;
+                let scrut_ty = self.infer_expr_type(scrutinee).ok_or_else(|| CodegenError {
+                    message: "cannot infer enum type for 'match' scrutinee in Stage 4".to_string(),
+                })?;
+                let c_ty = self.c_type(&scrut_ty);
+                let match_id = self.match_counter;
+                self.match_counter += 1;
+                let match_var = format!("aware_match_{match_id}");
+
+                self.write_indent();
+                let _ = writeln!(self.out, "{{");
+                self.indent += 1;
+                self.write_indent();
+                let _ = writeln!(self.out, "{c_ty} {match_var} = {scrut_code};");
+                self.write_indent();
+                let _ = writeln!(self.out, "switch ({match_var}.tag) {{");
+                self.indent += 1;
+
+                for arm in arms {
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "case AWARE_TAG_{}_{}: {{",
+                        arm.enum_name, arm.variant_name
+                    );
+                    self.indent += 1;
+                    self.var_scopes.push(HashMap::new());
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(payload_ty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                            .cloned()
+                        {
+                            let p_c_ty = self.c_type(&payload_ty);
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "{p_c_ty} aware_v_{binding} = {match_var}.payload.v_{};",
+                                arm.variant_name
+                            );
+                            if let Some(top) = self.var_scopes.last_mut() {
+                                top.insert(binding.clone(), payload_ty);
+                            }
+                        }
+                    }
+                    for s in &arm.body.stmts {
+                        self.emit_stmt(s)?;
+                    }
+                    self.var_scopes.pop();
+                    self.write_indent();
+                    self.out.push_str("break;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
+
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            Stmt::TryCatch {
+                component,
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                let frame_id = self.try_counter;
+                self.try_counter += 1;
+                let frame_var = format!("aware_try_frame_{frame_id}");
+
+                self.write_indent();
+                let _ = writeln!(self.out, "{{ /* try ({component}) */");
+                self.indent += 1;
+
+                self.write_indent();
+                let _ = writeln!(self.out, "AwareTryFrame {frame_var};");
+                self.write_indent();
+                let _ = writeln!(self.out, "{frame_var}.error_msg = aware_str(\"\");");
+                self.write_indent();
+                let _ = writeln!(self.out, "{frame_var}.prev = aware_try_top;");
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_try_top = &{frame_var};");
+                self.write_indent();
+                let _ = writeln!(self.out, "if (setjmp({frame_var}.env) == 0) {{");
+
+                self.indent += 1;
+                self.active_try_frames.push(frame_var.clone());
+                self.emit_block(try_block)?;
+                self.active_try_frames.pop();
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_try_top = {frame_var}.prev;");
+                self.indent -= 1;
+
+                self.write_indent();
+                self.out.push_str("} else {\n");
+                self.indent += 1;
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_try_top = {frame_var}.prev;");
+
+                self.var_scopes.push(HashMap::new());
+                if let Some(binding) = catch_binding {
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "AwareString aware_v_{binding} = {frame_var}.error_msg;"
+                    );
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(binding.clone(), Type::String);
+                    }
+                }
+                for s in &catch_block.stmts {
+                    self.emit_stmt(s)?;
+                }
+                self.var_scopes.pop();
+
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            Stmt::Return { value, .. } => {
+                // Evaluate return value BEFORE unwinding active try frames if returning inside try,
+                // or simply unwind active try frames right before returning.
+                if let Some(outer_frame) = self.active_try_frames.first().cloned() {
+                    if let Some(expr) = value {
+                        let ret_code = self.emit_expr(expr)?;
+                        let ret_ty = self.infer_expr_type(expr).unwrap_or(Type::Int);
+                        let c_ty = self.c_type(&ret_ty);
+                        self.write_indent();
+                        let _ = writeln!(self.out, "{{");
+                        self.indent += 1;
+                        self.write_indent();
+                        let _ = writeln!(self.out, "{c_ty} aware_ret_tmp = {ret_code};");
+                        self.write_indent();
+                        let _ = writeln!(self.out, "aware_try_top = {outer_frame}.prev;");
+                        self.write_indent();
+                        self.out.push_str("return aware_ret_tmp;\n");
+                        self.indent -= 1;
+                        self.write_indent();
+                        self.out.push_str("}\n");
+                    } else {
+                        self.write_indent();
+                        let _ = writeln!(self.out, "aware_try_top = {outer_frame}.prev;");
+                        self.write_indent();
+                        self.out.push_str("return;\n");
+                    }
+                } else if let Some(expr) = value {
+                    let ret_code = self.emit_expr(expr)?;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "return {ret_code};");
+                } else {
+                    self.write_indent();
+                    self.out.push_str("return;\n");
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                let msg_code = match message {
+                    Some(expr) => self.emit_expr(expr)?,
+                    None => "aware_str(\"fail\")".to_string(),
+                };
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_fail({msg_code});");
+            }
+            Stmt::Expr { expr, .. } => {
+                let code = self.emit_expr(expr)?;
+                self.write_indent();
+                let _ = writeln!(self.out, "{code};");
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Expressions
+    // ------------------------------------------------------------------------
+
+    fn emit_expr(&self, expr: &Expr) -> Result<String, CodegenError> {
+        match expr {
+            Expr::IntLit(v, _) => Ok(format!("{v}LL")),
+            Expr::FloatLit(v, _) => Ok(format!("{v:?}")),
+            Expr::BoolLit(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
+            Expr::StringLit(s, _) => Ok(format!("aware_str(\"{}\")", escape_c_string(s))),
+            Expr::Ident(name, _) => Ok(format!("aware_v_{name}")),
+            Expr::ListNew { elem_ty, .. } => match elem_ty {
+                Some(inner) => Ok(format!("aware_list_{}_new()", c_list_suffix(inner))),
+                None => Err(CodegenError {
+                    message: "untyped 'List.new()' requires a 'List<T>' type annotation or 'List<T>.new()'".to_string(),
+                }),
+            },
+            Expr::StructLit { name, fields, .. } => {
+                let mut inits = Vec::with_capacity(fields.len());
+                for (fname, fexpr, _) in fields {
+                    let val = self.emit_expr(fexpr)?;
+                    inits.push(format!(".f_{fname} = {val}"));
+                }
+                if inits.is_empty() {
+                    Ok(format!("((AwareStruct_{name}){{ 0 }})"))
+                } else {
+                    Ok(format!("((AwareStruct_{name}){{ {} }})", inits.join(", ")))
+                }
+            }
+            Expr::Alive { target, .. } => {
+                let inner = self.emit_expr(target)?;
+                Ok(format!("aware_alive({inner})"))
+            }
+            Expr::Unary { op, operand, .. } => {
+                let inner = self.emit_expr(operand)?;
+                let sym = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                };
+                Ok(format!("({sym}{inner})"))
+            }
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                let l = self.emit_expr(left)?;
+                let r = self.emit_expr(right)?;
+                let is_str = matches!(self.infer_expr_type(left), Some(Type::String))
+                    || matches!(self.infer_expr_type(right), Some(Type::String));
+
+                if is_str {
+                    match op {
+                        BinaryOp::Add => return Ok(format!("aware_str_concat({l}, {r})")),
+                        BinaryOp::Eq => return Ok(format!("aware_str_eq({l}, {r})")),
+                        BinaryOp::Neq => return Ok(format!("(!aware_str_eq({l}, {r}))")),
+                        _ => {}
+                    }
+                }
+
+                let sym = match op {
+                    BinaryOp::Or => "||",
+                    BinaryOp::And => "&&",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::Neq => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::LtEq => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::GtEq => ">=",
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                };
+                Ok(format!("({l} {sym} {r})"))
+            }
+            Expr::Call { callee, args, span } => {
+                // Lease runtime intrinsics & enum payload constructors
+                if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                    if let Expr::Ident(name, _) = object.as_ref() {
+                        if self.enum_names.contains(name) {
+                            let val = self.emit_expr(&args[0])?;
+                            return Ok(format!(
+                                "((AwareEnum_{name}){{ .tag = AWARE_TAG_{name}_{field}, .payload = {{ .v_{field} = {val} }} }})"
+                            ));
+                        }
+                        if self.lease_names.contains(name) {
+                            let comp = name;
+                            match field.as_str() {
+                                "spawn" => {
+                                    if args.len() != 1 {
+                                        return Err(CodegenError {
+                                            message: format!(
+                                                "'{comp}.spawn' expects exactly 1 argument (ttl ticks), found {}",
+                                                args.len()
+                                            ),
+                                        });
+                                    }
+                                    let ttl = self.emit_expr(&args[0])?;
+                                    return Ok(format!("aware_lease_spawn_{comp}({ttl})"));
+                                }
+                                "tick" => {
+                                    if !args.is_empty() {
+                                        return Err(CodegenError {
+                                            message: format!(
+                                                "'{comp}.tick' expects 0 arguments, found {}",
+                                                args.len()
+                                            ),
+                                        });
+                                    }
+                                    return Ok(format!("aware_lease_tick_{comp}()"));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // Dynamic List<T> method lowering
+                    if let Some(Type::List(elem_ty)) = self.infer_expr_type(object) {
+                        let suffix = c_list_suffix(&elem_ty);
+                        let recv = self.emit_expr(object)?;
+                        return match field.as_str() {
+                            "push" => {
+                                let val = self.emit_expr(&args[0])?;
+                                Ok(format!("aware_list_{suffix}_push(&{recv}, {val})"))
+                            }
+                            "get" => {
+                                let idx = self.emit_expr(&args[0])?;
+                                Ok(format!(
+                                    "aware_list_{suffix}_get(&{recv}, {idx}, {})",
+                                    span.line
+                                ))
+                            }
+                            "set" => {
+                                let idx = self.emit_expr(&args[0])?;
+                                let val = self.emit_expr(&args[1])?;
+                                Ok(format!(
+                                    "aware_list_{suffix}_set(&{recv}, {idx}, {val}, {})",
+                                    span.line
+                                ))
+                            }
+                            "len" => Ok(format!("aware_list_{suffix}_len(&{recv})")),
+                            "clear" => Ok(format!("aware_list_{suffix}_clear(&{recv})")),
+                            other => Err(CodegenError {
+                                message: format!("unknown List<{elem_ty}> method '.{other}'"),
+                            }),
+                        };
+                    }
+                    // String method lowering
+                    if self.infer_expr_type(object) == Some(Type::String) {
+                        let recv = self.emit_expr(object)?;
+                        return match field.as_str() {
+                            "len" => Ok(format!("aware_str_len({recv})")),
+                            "slice" => {
+                                let start = self.emit_expr(&args[0])?;
+                                let end = self.emit_expr(&args[1])?;
+                                Ok(format!(
+                                    "aware_str_slice({recv}, {start}, {end}, {})",
+                                    span.line
+                                ))
+                            }
+                            "contains" => {
+                                let sub = self.emit_expr(&args[0])?;
+                                Ok(format!("aware_str_contains({recv}, {sub})"))
+                            }
+                            "starts_with" => {
+                                let pre = self.emit_expr(&args[0])?;
+                                Ok(format!("aware_str_starts_with({recv}, {pre})"))
+                            }
+                            "char_at" => {
+                                let idx = self.emit_expr(&args[0])?;
+                                Ok(format!(
+                                    "aware_str_char_at({recv}, {idx}, {})",
+                                    span.line
+                                ))
+                            }
+                            other => Err(CodegenError {
+                                message: format!("unknown String method '.{other}'"),
+                            }),
+                        };
+                    }
+                }
+
+                let mut arg_strs = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_strs.push(self.emit_expr(arg)?);
+                }
+                let joined = arg_strs.join(", ");
+
+                if let Expr::Ident(name, _) = callee.as_ref() {
+                    if name == "int_to_str" {
+                        return Ok(format!("aware_int_to_str({joined})"));
+                    }
+                    if name == "str_to_int" {
+                        return Ok(format!("aware_str_to_int({joined}, {})", span.line));
+                    }
+                    if self.extern_names.contains(name) {
+                        Ok(format!("{name}({joined})"))
+                    } else {
+                        Ok(format!("aware_fn_{name}({joined})"))
+                    }
+                } else {
+                    let callee_code = self.emit_expr(callee)?;
+                    Ok(format!("{callee_code}({joined})"))
+                }
+            }
+            Expr::FieldAccess { object, field, .. } => match object.as_ref() {
+                // `Position[idx].x` -> `aware_soa_Position.f_x[(size_t)(idx)]`
+                Expr::Index {
+                    object: arr, index, ..
+                } => {
+                    if let Expr::Ident(comp, _) = arr.as_ref() {
+                        if self.soa_names.contains(comp) {
+                            let idx_code = self.emit_expr(index)?;
+                            return Ok(format!(
+                                "aware_soa_{comp}.f_{field}[(size_t)({idx_code})]"
+                            ));
+                        }
+                    }
+                    Err(CodegenError {
+                        message: format!(
+                            "unsupported indexed field access '.{field}' in Stage 4 codegen"
+                        ),
+                    })
+                }
+                // `Health.hp` (SoA), `Command.Reset` (enum unit variant), `proj.vx` (lease), or `val.field` (struct)
+                Expr::Ident(name, _) => {
+                    if self.enum_names.contains(name) {
+                        return Ok(format!(
+                            "((AwareEnum_{name}){{ .tag = AWARE_TAG_{name}_{field} }})"
+                        ));
+                    }
+                    if self.soa_names.contains(name) {
+                        return Ok(format!("aware_soa_{name}.f_{field}[0]"));
+                    }
+                    if let Some(Type::Named(ty_name)) = self.lookup_var_type(name) {
+                        if self.lease_names.contains(ty_name) {
+                            return Ok(format!(
+                                "aware_lease_{ty_name}.f_{field}[aware_v_{name}.slot]"
+                            ));
+                        }
+                        if self.struct_names.contains(ty_name) {
+                            return Ok(format!("aware_v_{name}.f_{field}"));
+                        }
+                        if self.soa_names.contains(ty_name) {
+                            return Ok(format!(
+                                "aware_soa_{ty_name}.f_{field}[(size_t)aware_v_{name}]"
+                            ));
+                        }
+                    }
+                    Err(CodegenError {
+                        message: format!(
+                            "cannot lower field access '{name}.{field}': unknown component, struct, enum, or handle type"
+                        ),
+                    })
+                }
+                other => {
+                    if let Some(Type::Named(sname)) = self.infer_expr_type(other) {
+                        if self.struct_names.contains(&sname) {
+                            let obj_code = self.emit_expr(other)?;
+                            return Ok(format!("({obj_code}).f_{field}"));
+                        }
+                    }
+                    Err(CodegenError {
+                        message: format!("unsupported field access '.{field}' in Stage 4 codegen"),
+                    })
+                }
+            },
+            Expr::Index { object, index, .. } => {
+                let obj = self.emit_expr(object)?;
+                let idx = self.emit_expr(index)?;
+                Ok(format!("{obj}[(size_t)({idx})]"))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------------
+
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn c_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int => "int64_t".to_string(),
+            Type::Float => "double".to_string(),
+            Type::Bool => "bool".to_string(),
+            Type::String => "AwareString".to_string(),
+            Type::Void => "void".to_string(),
+            Type::List(inner) => format!("AwareList_{}", c_list_suffix(inner)),
+            Type::Named(name) => {
+                if self.lease_names.contains(name) {
+                    format!("AwareLeaseHandle_{name}")
+                } else if self.struct_names.contains(name) {
+                    format!("AwareStruct_{name}")
+                } else if self.enum_names.contains(name) {
+                    format!("AwareEnum_{name}")
+                } else {
+                    "int64_t".to_string()
+                }
+            }
+        }
+    }
+
+    fn c_zero_value(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int => "0LL".to_string(),
+            Type::Float => "0.0".to_string(),
+            Type::Bool => "false".to_string(),
+            Type::String => "aware_str(\"\")".to_string(),
+            Type::Void => "0".to_string(),
+            Type::List(inner) => format!("aware_list_{}_new()", c_list_suffix(inner)),
+            Type::Named(name) => {
+                if self.lease_names.contains(name) {
+                    format!("(AwareLeaseHandle_{name}){{ .slot = 0u, .gen = 0u }}")
+                } else if self.struct_names.contains(name) {
+                    format!("(AwareStruct_{name}){{ 0 }}")
+                } else if self.enum_names.contains(name) {
+                    format!("(AwareEnum_{name}){{ .tag = 0 }}")
+                } else {
+                    "0LL".to_string()
+                }
+            }
+        }
+    }
+
+    fn format_c_params(&self, params: &[crate::parser::Param]) -> String {
+        if params.is_empty() {
+            return "void".to_string();
+        }
+        params
+            .iter()
+            .map(|p| format!("{} aware_v_{}", self.c_type(&p.ty), p.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn lookup_var_type(&self, name: &str) -> Option<&Type> {
+        for scope in self.var_scopes.iter().rev() {
+            if let Some(t) = scope.get(name) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::IntLit(_, _) => Some(Type::Int),
+            Expr::FloatLit(_, _) => Some(Type::Float),
+            Expr::BoolLit(_, _) | Expr::Alive { .. } => Some(Type::Bool),
+            Expr::StringLit(_, _) => Some(Type::String),
+            Expr::Ident(name, _) => self.lookup_var_type(name).cloned(),
+            Expr::ListNew { elem_ty, .. } => {
+                elem_ty.as_ref().map(|t| Type::List(Box::new(t.clone())))
+            }
+            Expr::StructLit { name, .. } => Some(Type::Named(name.clone())),
+            Expr::Unary { op, operand, .. } => match op {
+                UnaryOp::Not => Some(Type::Bool),
+                UnaryOp::Neg => self.infer_expr_type(operand),
+            },
+            Expr::Binary {
+                left, op, right, ..
+            } => match op {
+                BinaryOp::Or
+                | BinaryOp::And
+                | BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq => Some(Type::Bool),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod => {
+                    let lt = self.infer_expr_type(left);
+                    let rt = self.infer_expr_type(right);
+                    if *op == BinaryOp::Add && (lt == Some(Type::String) || rt == Some(Type::String))
+                    {
+                        Some(Type::String)
+                    } else if lt == Some(Type::Float) || rt == Some(Type::Float) {
+                        Some(Type::Float)
+                    } else {
+                        lt.or(rt)
+                    }
+                }
+            },
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(name, _) => match name.as_str() {
+                    "int_to_str" => Some(Type::String),
+                    "str_to_int" => Some(Type::Int),
+                    _ => self.fn_return_types.get(name).cloned(),
+                },
+                Expr::FieldAccess { object, field, .. } => {
+                    if let Expr::Ident(name, _) = object.as_ref() {
+                        if self.enum_names.contains(name) {
+                            return Some(Type::Named(name.clone()));
+                        }
+                        if field == "spawn" && self.lease_names.contains(name) {
+                            return Some(Type::Named(name.clone()));
+                        }
+                        if field == "tick" && self.lease_names.contains(name) {
+                            return Some(Type::Void);
+                        }
+                    }
+                    match self.infer_expr_type(object) {
+                        Some(Type::List(elem_ty)) => match field.as_str() {
+                            "get" => Some(*elem_ty),
+                            "len" => Some(Type::Int),
+                            "push" | "set" | "clear" => Some(Type::Void),
+                            _ => None,
+                        },
+                        Some(Type::String) => match field.as_str() {
+                            "len" => Some(Type::Int),
+                            "slice" | "char_at" => Some(Type::String),
+                            "contains" | "starts_with" => Some(Type::Bool),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            Expr::FieldAccess { object, field, .. } => {
+                if let Expr::Ident(name, _) = object.as_ref() {
+                    if self.enum_names.contains(name) {
+                        return Some(Type::Named(name.clone()));
+                    }
+                    if self.soa_names.contains(name) {
+                        return self
+                            .comp_field_types
+                            .get(&(name.clone(), field.clone()))
+                            .cloned();
+                    }
+                    if let Some(Type::Named(ty_name)) = self.lookup_var_type(name) {
+                        if let Some(ty) = self
+                            .comp_field_types
+                            .get(&(ty_name.clone(), field.clone()))
+                        {
+                            return Some(ty.clone());
+                        }
+                        if let Some(ty) = self
+                            .struct_field_types
+                            .get(&(ty_name.clone(), field.clone()))
+                        {
+                            return Some(ty.clone());
+                        }
+                    }
+                    return None;
+                }
+                if let Expr::Index { object: arr, .. } = object.as_ref() {
+                    if let Expr::Ident(comp, _) = arr.as_ref() {
+                        return self
+                            .comp_field_types
+                            .get(&(comp.clone(), field.clone()))
+                            .cloned();
+                    }
+                }
+                if let Some(Type::Named(sname)) = self.infer_expr_type(object) {
+                    return self
+                        .struct_field_types
+                        .get(&(sname, field.clone()))
+                        .cloned();
+                }
+                None
+            }
+            Expr::Index { .. } => None,
+        }
+    }
+}
+
+fn c_list_suffix(ty: &Type) -> String {
+    match ty {
+        Type::Int => "Int".to_string(),
+        Type::Float => "Float".to_string(),
+        Type::Bool => "Bool".to_string(),
+        Type::String => "String".to_string(),
+        Type::Void => "Void".to_string(),
+        Type::Named(name) => name.clone(),
+        Type::List(inner) => format!("List_{}", c_list_suffix(inner)),
+    }
+}
+
+fn register_list_type(ty: &Type, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+    if let Type::List(inner) = ty {
+        // Register nested inner list types first so C typedefs appear in dependency order.
+        register_list_type(inner, seen, out);
+        let suffix = c_list_suffix(inner);
+        if seen.insert(suffix) {
+            out.push((**inner).clone());
+        }
+    }
+}
+
+fn collect_list_types_in_program(
+    program: &Program,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Type>,
+) {
+    for item in &program.items {
+        match item {
+            Item::Import(_) => {}
+            Item::Component(c) | Item::LeaseComponent(c) => {
+                for f in &c.fields {
+                    register_list_type(&f.ty, seen, out);
+                }
+            }
+            Item::Struct(s) => {
+                for f in &s.fields {
+                    register_list_type(&f.ty, seen, out);
+                }
+            }
+            Item::Enum(e) => {
+                for v in &e.variants {
+                    if let Some(pty) = &v.payload {
+                        register_list_type(pty, seen, out);
+                    }
+                }
+            }
+            Item::ExternFn(e) => {
+                for p in &e.params {
+                    register_list_type(&p.ty, seen, out);
+                }
+                register_list_type(&e.return_type, seen, out);
+            }
+            Item::Fn(f) => {
+                for p in &f.params {
+                    register_list_type(&p.ty, seen, out);
+                }
+                register_list_type(&f.return_type, seen, out);
+                collect_list_types_in_block(&f.body, seen, out);
+            }
+        }
+    }
+}
+
+fn collect_list_types_in_block(block: &Block, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+    for stmt in &block.stmts {
+        collect_list_types_in_stmt(stmt, seen, out);
+    }
+}
+
+fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+    match stmt {
+        Stmt::Let { ty, value, .. } => {
+            if let Some(t) = ty {
+                register_list_type(t, seen, out);
+            }
+            collect_list_types_in_expr(value, seen, out);
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_list_types_in_expr(target, seen, out);
+            collect_list_types_in_expr(value, seen, out);
+        }
+        Stmt::IfAlive {
+            target,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_list_types_in_expr(target, seen, out);
+            collect_list_types_in_block(then_branch, seen, out);
+            collect_list_types_in_block(else_branch, seen, out);
+        }
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_list_types_in_expr(condition, seen, out);
+            collect_list_types_in_block(then_branch, seen, out);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => collect_list_types_in_block(b, seen, out),
+                    ElseBranch::If(nested) => collect_list_types_in_stmt(nested, seen, out),
+                }
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            collect_list_types_in_expr(condition, seen, out);
+            collect_list_types_in_block(body, seen, out);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_list_types_in_expr(scrutinee, seen, out);
+            for arm in arms {
+                collect_list_types_in_block(&arm.body, seen, out);
+            }
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_list_types_in_block(try_block, seen, out);
+            collect_list_types_in_block(catch_block, seen, out);
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(e) = value {
+                collect_list_types_in_expr(e, seen, out);
+            }
+        }
+        Stmt::Fail { message, .. } => {
+            if let Some(e) = message {
+                collect_list_types_in_expr(e, seen, out);
+            }
+        }
+        Stmt::Expr { expr, .. } => collect_list_types_in_expr(expr, seen, out),
+    }
+}
+
+fn collect_list_types_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+    match expr {
+        Expr::ListNew {
+            elem_ty: Some(t), ..
+        } => {
+            register_list_type(&Type::List(Box::new(t.clone())), seen, out);
+        }
+        Expr::Unary { operand, .. } | Expr::Alive { target: operand, .. } => {
+            collect_list_types_in_expr(operand, seen, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_list_types_in_expr(left, seen, out);
+            collect_list_types_in_expr(right, seen, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_list_types_in_expr(callee, seen, out);
+            for arg in args {
+                collect_list_types_in_expr(arg, seen, out);
+            }
+        }
+        Expr::FieldAccess { object, .. } => collect_list_types_in_expr(object, seen, out),
+        Expr::Index { object, index, .. } => {
+            collect_list_types_in_expr(object, seen, out);
+            collect_list_types_in_expr(index, seen, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, val, _) in fields {
+                collect_list_types_in_expr(val, seen, out);
+            }
+        }
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StringLit(_, _)
+        | Expr::Ident(_, _)
+        | Expr::ListNew { elem_ty: None, .. } => {}
+    }
+}
+
+fn escape_c_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Computes the default output binary path for `<file.aware>` and `target`
+/// (e.g. `test.aware` -> `test` on Linux, `test.exe` on Windows).
+pub fn default_output_path(input: &Path, target: TargetPlatform) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("a.out");
+    target.normalize_output_path(PathBuf::from(stem))
+}
+
+// ============================================================================
+// Stage 4 Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{audit_in_memory, sha256_hex, BridgeLock};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn parse(src: &str) -> Program {
+        let tokens = Lexer::new(src).tokenize().expect("lex should succeed");
+        Parser::new(tokens)
+            .parse_program()
+            .expect("parse should succeed")
+    }
+
+    fn bridge_fixture() -> (BridgeLock, Vec<(String, Program)>) {
+        let bridge_src = r#"
+            extern fn aware_rt_log(tag: String, code: Int) -> Int;
+
+            fn os_log(tag: String, code: Int) -> Int {
+                let rc: Int = aware_rt_log(tag, code);
+                return rc;
+            }
+        "#;
+        let hash = sha256_hex(bridge_src.as_bytes());
+        let lock_text = format!(
+            "file os_bridge/io.aware sha256={hash}\nexport os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n"
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        (lock, vec![("os_bridge/io.aware".to_string(), parse(bridge_src))])
+    }
+
+    #[test]
+    fn emits_packed_soa_timing_wheel_and_setjmp_frames() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Position {
+                x: Float,
+                y: Float,
+            }
+
+            component Health {
+                hp: Int,
+            }
+
+            lease component Projectile {
+                vx: Float,
+                damage: Int,
+            }
+
+            fn main() -> Int reads [Position, Health, Projectile] writes [Position, Health, Projectile, OsConsole] {
+                Position[0].x = 1.5;
+                Position[0].y = 2.5;
+                let p: Projectile = Projectile.spawn(2);
+                if alive(p) {
+                    p.vx = 10.0;
+                    p.damage = 25;
+                    Position[0].x = Position[0].x + p.vx;
+                    if Position[0].y > 0.0 {
+                        os_log("live", p.damage);
+                    }
+                } else {
+                    os_log("expired", 0);
+                }
+
+                try (Health) {
+                    Health[0].hp = Health[0].hp - 50;
+                    if Health[0].hp < 0 {
+                        fail "underflow";
+                    }
+                } catch {
+                    Health[0].hp = 0;
+                }
+
+                let rc: Int = os_log("hp", Health[0].hp);
+                if Position[0].x > 0.0 {
+                    return rc;
+                }
+                return 1;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/test.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        // 1. Packed SoA arrays
+        assert!(c_code.contains("typedef struct {\n    size_t count;\n    size_t capacity;\n    double f_x[AWARE_SOA_CAPACITY];\n    double f_y[AWARE_SOA_CAPACITY];\n} AwareSoA_Position;"));
+        assert!(c_code.contains("aware_soa_Position.f_x[(size_t)(0LL)]"));
+
+        // 2. Timing-wheel generational lease handle + aware_alive
+        assert!(c_code.contains("uint32_t slot;\n    uint32_t gen;\n} AwareLeaseHandle_Projectile;"));
+        assert!(c_code.contains("aware_lease_spawn_Projectile(2LL)"));
+        assert!(c_code.contains("if (aware_alive(aware_v_p))"));
+
+        // 3. Component-scoped setjmp/longjmp frame
+        assert!(c_code.contains("AwareTryFrame aware_try_frame_0;"));
+        assert!(c_code.contains("if (setjmp(aware_try_frame_0.env) == 0)"));
+        assert!(c_code.contains("aware_fail(aware_str(\"underflow\"))"));
+
+        // 4. OS bridge glue
+        assert!(c_code.contains("static inline int64_t aware_rt_log(AwareString tag, int64_t code)"));
+        assert!(c_code.contains("aware_fn_os_log("));
+    }
+
+    #[test]
+    fn compiles_and_executes_native_binary_with_live_and_expired_lease() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            lease component Projectile {
+                damage: Int,
+            }
+
+            fn check_bullet(b: Projectile) -> Int reads [Projectile] writes [OsConsole] {
+                if alive(b) {
+                    os_log("bullet_live", b.damage);
+                    return b.damage;
+                } else {
+                    os_log("bullet_expired", 0);
+                    return 0;
+                }
+            }
+
+            fn main() -> Int reads [Health, Projectile] writes [Health, Projectile, OsConsole] {
+                Health[0].hp = 20;
+                let b: Projectile = Projectile.spawn(2);
+                if alive(b) {
+                    b.damage = 35;
+                } else {
+                    os_log("spawn_failed", 1);
+                }
+
+                let dmg1: Int = check_bullet(b);
+
+                try (Health) {
+                    Health[0].hp = Health[0].hp - dmg1;
+                    if Health[0].hp < 0 {
+                        fail "hp underflow";
+                    }
+                } catch {
+                    Health[0].hp = 0;
+                }
+                os_log("hp_after_recovery", Health[0].hp);
+
+                Projectile.tick();
+                Projectile.tick();
+
+                let dmg2: Int = check_bullet(b);
+                return dmg2;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        let bin_path = env::temp_dir().join(format!("awarec_e2e_test_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            run_out.status.success(),
+            "expected exit code 0, got: {:?}",
+            run_out.status
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] bullet_live: 35"),
+            "missing live lease output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] hp_after_recovery: 0"),
+            "missing try/catch recovery output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] bullet_expired: 0"),
+            "missing expired timing-wheel output:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn emits_portable_windows_c11_and_normalizes_exe_output() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Counter {
+                val: Int,
+            }
+
+            fn main() -> Int reads [Counter] writes [Counter, OsConsole] {
+                Counter[0].val = 7;
+                let rc: Int = os_log("win_counter", Counter[0].val);
+                return rc;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/win.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::WindowsX86_64)
+            .expect("Windows C11 codegen should succeed");
+
+        assert!(c_code.contains("Target: x86_64 Windows"));
+        assert!(c_code.contains("#ifdef _WIN32"));
+        assert!(c_code.contains("#include <windows.h>"));
+        assert!(c_code.contains("#include <inttypes.h>"));
+        assert!(c_code.contains("PRId64"));
+        assert!(c_code.contains("SetConsoleOutputCP(CP_UTF8);"));
+        // Zero Linux-only headers may appear in generated C
+        assert!(!c_code.contains("<unistd.h>"));
+        assert!(!c_code.contains("<sys/"));
+        assert!(!c_code.contains("<linux/"));
+
+        // Verify `.exe` output normalization for Windows targets
+        assert_eq!(
+            TargetPlatform::WindowsX86_64.normalize_output_path(PathBuf::from("test")),
+            PathBuf::from("test.exe")
+        );
+        assert_eq!(
+            TargetPlatform::WindowsX86_64.normalize_output_path(PathBuf::from("test.exe")),
+            PathBuf::from("test.exe")
+        );
+        assert_eq!(
+            default_output_path(Path::new("game/demo.aware"), TargetPlatform::WindowsX86_64),
+            PathBuf::from("demo.exe")
+        );
+        assert_eq!(
+            default_output_path(Path::new("game/demo.aware"), TargetPlatform::LinuxX86_64),
+            PathBuf::from("demo")
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_while_loop_and_all_comparison_logical_ops() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Position {
+                x: Float,
+            }
+
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Position, Health] writes [Position, Health, OsConsole] {
+                let count: Int = 4;
+                let mut i: Int = 0;
+                while (i < count) {
+                    Position[i].x = 0.0;
+                    Health[i].hp = i * 10;
+                    i += 1;
+                }
+
+                let mut j: Int = 0;
+                let mut survivors: Int = 0;
+                while (j <= count - 1 && j >= 0) {
+                    if (Health[j].hp > 0 && Position[j].x == 0.0) {
+                        Position[j].x = Position[j].x + 2.5;
+                        survivors += 1;
+                    } else if (Health[j].hp == 0 || Position[j].x != 0.0) {
+                        Health[j].hp = 0;
+                    }
+                    j += 1;
+                }
+
+                if (Position[1].x > 0.0) {
+                    os_log("survivors", survivors);
+                }
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/ctrl.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        // Confirm all 8 comparison/logical operators and while/if/else lowered cleanly
+        assert!(c_code.contains("while ("));
+        assert!(c_code.contains("<="));
+        assert!(c_code.contains(">="));
+        assert!(c_code.contains("&&"));
+        assert!(c_code.contains("||"));
+        assert!(c_code.contains("=="));
+        assert!(c_code.contains("!="));
+
+        let bin_path = env::temp_dir().join(format!("awarec_ctrl_test_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] survivors: 3"),
+            "expected 3 survivors (slots 1,2,3 have hp>0), got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn emits_and_executes_typed_dynamic_list_with_growth_and_bounds_catch() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health, OsConsole] {
+                let scores: List<Int> = List.new();
+                let mut i: Int = 0;
+                while (i < 12) {
+                    scores.push(i + 1);
+                    i += 1;
+                }
+                scores.set(0, 100);
+
+                let mut sum: Int = 0;
+                let mut j: Int = 0;
+                while (j < scores.len()) {
+                    sum += scores.get(j);
+                    j += 1;
+                }
+                os_log("list_sum", sum);
+
+                scores.clear();
+                os_log("list_after_clear", scores.len());
+
+                Health[0].hp = 50;
+                try (Health) {
+                    let bad: Int = scores.get(99);
+                    Health[0].hp = Health[0].hp - bad;
+                } catch {
+                    Health[0].hp = 1;
+                }
+                os_log("hp_after_oob_catch", Health[0].hp);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/list_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("AwareList_Int"));
+        assert!(c_code.contains("realloc(list->data"));
+        assert!(c_code.contains("aware_list_Int_get("));
+        assert!(c_code.contains("aware_list_Int_set("));
+        assert!(c_code.contains("aware_bounds_fail("));
+
+        let bin_path = env::temp_dir().join(format!("awarec_list_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        // Sum of 1..12 is 78; replacing 1 with 100 gives 177.
+        assert!(
+            stdout.contains("[aware] list_sum: 177"),
+            "expected list_sum 177, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] list_after_clear: 0"),
+            "expected list_after_clear 0, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] hp_after_oob_catch: 1"),
+            "expected OOB inside try (Health) to jump to catch and set hp=1, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn list_out_of_bounds_outside_try_aborts_with_line_info() {
+        let src = r#"
+            fn main() -> Int reads [] writes [] {
+                let xs = List<Int>.new();
+                xs.push(10);
+                let bad: Int = xs.get(5);
+                return bad;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/list_oob.aware", &prog, None, &[])
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &[], TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        let bin_path = env::temp_dir().join(format!("awarec_list_oob_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            !run_out.status.success(),
+            "expected non-zero exit on out-of-bounds outside try"
+        );
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stderr.contains("index out of bounds at line 5") && stderr.contains("index=5, len=1"),
+            "expected line-numbered bounds error on stderr, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_fs_bridge_and_try_missing_file_recovery() {
+        let io_src = r#"
+            extern fn aware_rt_log(tag: String, code: Int) -> Int;
+            fn os_log(tag: String, code: Int) -> Int {
+                let rc: Int = aware_rt_log(tag, code);
+                return rc;
+            }
+        "#;
+        let fs_src = r#"
+            extern fn aware_rt_read_file(path: String) -> String;
+            extern fn aware_rt_write_file(path: String, content: String) -> Bool;
+            extern fn aware_rt_file_exists(path: String) -> Bool;
+            fn fs_read(path: String) -> String {
+                let data: String = aware_rt_read_file(path);
+                return data;
+            }
+            fn fs_write(path: String, content: String) -> Bool {
+                let ok: Bool = aware_rt_write_file(path, content);
+                return ok;
+            }
+            fn fs_exists(path: String) -> Bool {
+                let present: Bool = aware_rt_file_exists(path);
+                return present;
+            }
+        "#;
+        let lock_text = format!(
+            "file os_bridge/io.aware sha256={}\n\
+             file os_bridge/fs.aware sha256={}\n\
+             export os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n\
+             export fs_read from os_bridge/fs.aware reads=[OsFs] writes=[]\n\
+             export fs_write from os_bridge/fs.aware reads=[] writes=[OsFs]\n\
+             export fs_exists from os_bridge/fs.aware reads=[OsFs] writes=[]\n",
+            sha256_hex(io_src.as_bytes()),
+            sha256_hex(fs_src.as_bytes())
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        let mods = vec![
+            ("os_bridge/io.aware".to_string(), parse(io_src)),
+            ("os_bridge/fs.aware".to_string(), parse(fs_src)),
+        ];
+
+        let tmp_file = env::temp_dir().join(format!("awarec_fs_test_{}.txt", process::id()));
+        let tmp_path_str = tmp_file.to_string_lossy().replace('\\', "/");
+        let missing_path = env::temp_dir()
+            .join(format!("awarec_missing_{}.txt", process::id()))
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let src = format!(
+            r#"
+            component Health {{
+                hp: Int,
+            }}
+
+            fn main() -> Int reads [Health, OsFs] writes [Health, OsConsole, OsFs] {{
+                let path: String = "{tmp_path_str}";
+                let wrote: Bool = fs_write(path, "aware_saved_payload");
+                if (wrote && fs_exists(path)) {{
+                    let body: String = fs_read(path);
+                    if (body == "aware_saved_payload") {{
+                        os_log("fs_read_match", 1);
+                    }}
+                }}
+
+                try (Health) {{
+                    let ghost: String = fs_read("{missing_path}");
+                    if (ghost != "") {{
+                        Health[0].hp = 999;
+                    }}
+                }} catch {{
+                    Health[0].hp = 77;
+                }}
+                os_log("fs_missing_recovered_hp", Health[0].hp);
+                return 0;
+            }}
+        "#
+        );
+
+        let prog = parse(&src);
+        audit_in_memory("game/fs_e2e.aware", &prog, Some(&lock), &mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        let bin_path = env::temp_dir().join(format!("awarec_fs_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+        let _ = fs::remove_file(&tmp_file);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] fs_read_match: 1"),
+            "expected fs_read_match output, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] fs_missing_recovered_hp: 77"),
+            "expected missing-file catch recovery output, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_string_ops_conversions_and_try_recovery() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            fn main() -> Int reads [Health] writes [Health, OsConsole] {
+                let prefix: String = "set_hp:";
+                let cmd: String = prefix + int_to_str(250);
+                if (cmd.starts_with("set_hp:") && cmd.contains("250") && cmd.char_at(7) == "2") {
+                    let num_str: String = cmd.slice(7, cmd.len());
+                    try (Health) {
+                        Health[0].hp = str_to_int(num_str);
+                    } catch {
+                        Health[0].hp = 100;
+                    }
+                }
+                os_log("parsed_hp", Health[0].hp);
+
+                // Invalid integer inside try (Health) -> catch recovers to 55
+                try (Health) {
+                    Health[0].hp = str_to_int("not_a_num");
+                } catch {
+                    Health[0].hp = 55;
+                }
+                os_log("bad_int_recovered_hp", Health[0].hp);
+
+                // Out-of-bounds slice inside try (Health) -> catch recovers to 33
+                try (Health) {
+                    let bad_slice: String = cmd.slice(0, 999);
+                    if (bad_slice != "") {
+                        Health[0].hp = 1;
+                    }
+                } catch {
+                    Health[0].hp = 33;
+                }
+                os_log("bad_slice_recovered_hp", Health[0].hp);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/str_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("aware_str_concat("));
+        assert!(c_code.contains("aware_str_starts_with("));
+        assert!(c_code.contains("aware_str_contains("));
+        assert!(c_code.contains("aware_str_char_at("));
+        assert!(c_code.contains("aware_str_slice("));
+        assert!(c_code.contains("aware_int_to_str("));
+        assert!(c_code.contains("aware_str_to_int("));
+
+        let bin_path = env::temp_dir().join(format!("awarec_str_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] parsed_hp: 250"),
+            "expected parsed_hp 250, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] bad_int_recovered_hp: 55"),
+            "expected bad_int_recovered_hp 55, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] bad_slice_recovered_hp: 33"),
+            "expected bad_slice_recovered_hp 33, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_struct_enum_match_and_list_of_structs() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            component Health {
+                hp: Int,
+            }
+
+            struct CommandLog {
+                raw: String,
+                applied_hp: Int,
+            }
+
+            enum Command {
+                SetHp(Int),
+                Reset,
+                Invalid,
+            }
+
+            fn parse_command(raw: String) -> Command reads [] writes [] {
+                if (raw == "reset") {
+                    return Command.Reset;
+                }
+                if (raw.starts_with("set_hp:")) {
+                    let arg: String = raw.slice(7, raw.len());
+                    let first: String = arg.char_at(0);
+                    if (first != "-") {
+                        return Command.SetHp(str_to_int(arg));
+                    }
+                }
+                return Command.Invalid;
+            }
+
+            fn dispatch(cmd: Command) -> Int reads [Health] writes [Health] {
+                try (Health) {
+                    match cmd {
+                        Command.SetHp(v) => {
+                            Health[0].hp = v;
+                        },
+                        Command.Reset => {
+                            Health[0].hp = 100;
+                        },
+                        Command.Invalid => {
+                            fail "invalid command";
+                        },
+                    }
+                } catch {
+                    Health[0].hp = 50;
+                }
+                return Health[0].hp;
+            }
+
+            fn main() -> Int reads [Health] writes [Health, OsConsole] {
+                let logs: List<CommandLog> = List.new();
+                let r1: String = "set_hp:140";
+                let r2: String = "reset";
+                let r3: String = "bogus";
+
+                let hp1: Int = dispatch(parse_command(r1));
+                let hp2: Int = dispatch(parse_command(r2));
+                let hp3: Int = dispatch(parse_command(r3));
+
+                logs.push(CommandLog { raw: r1, applied_hp: hp1 });
+                logs.push(CommandLog { raw: r2, applied_hp: hp2 });
+                logs.push(CommandLog { raw: r3, applied_hp: hp3 });
+
+                let mut i: Int = 0;
+                let mut sum: Int = 0;
+                while (i < logs.len()) {
+                    let entry: CommandLog = logs.get(i);
+                    os_log(entry.raw, entry.applied_hp);
+                    sum += entry.applied_hp;
+                    i += 1;
+                }
+                os_log("log_sum", sum);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/enum_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("AwareStruct_CommandLog"));
+        assert!(c_code.contains("AwareTag_Command"));
+        assert!(c_code.contains("AwareEnum_Command"));
+        assert!(c_code.contains("AwareList_CommandLog"));
+        assert!(c_code.contains("switch (aware_match_0.tag)"));
+
+        let bin_path = env::temp_dir().join(format!("awarec_enum_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] set_hp:140: 140"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] reset: 100"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] bogus: 50"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] log_sum: 290"), "got:\n{stdout}");
+    }
+
+    #[test]
+    fn compiles_and_executes_proc_exec_and_cli_args() {
+        let io_src = r#"
+            extern fn aware_rt_log(tag: String, code: Int) -> Int;
+            fn os_log(tag: String, code: Int) -> Int {
+                let rc: Int = aware_rt_log(tag, code);
+                return rc;
+            }
+        "#;
+        let proc_src = r#"
+            extern fn aware_rt_exec(cmd: String) -> Int;
+            extern fn aware_rt_arg_count() -> Int;
+            extern fn aware_rt_arg_get(index: Int) -> String;
+            fn proc_exec(cmd: String) -> Int {
+                let rc: Int = aware_rt_exec(cmd);
+                return rc;
+            }
+            fn cli_argc() -> Int {
+                let n: Int = aware_rt_arg_count();
+                return n;
+            }
+            fn cli_argv(index: Int) -> String {
+                let a: String = aware_rt_arg_get(index);
+                return a;
+            }
+        "#;
+        let lock_text = format!(
+            "file os_bridge/io.aware sha256={}\n\
+             file os_bridge/proc.aware sha256={}\n\
+             export os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n\
+             export proc_exec from os_bridge/proc.aware reads=[] writes=[OsProc]\n\
+             export cli_argc from os_bridge/proc.aware reads=[OsProc] writes=[]\n\
+             export cli_argv from os_bridge/proc.aware reads=[OsProc] writes=[]\n",
+            sha256_hex(io_src.as_bytes()),
+            sha256_hex(proc_src.as_bytes())
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        let mods = vec![
+            ("os_bridge/io.aware".to_string(), parse(io_src)),
+            ("os_bridge/proc.aware".to_string(), parse(proc_src)),
+        ];
+
+        let src = r#"
+            fn main() -> Int reads [OsProc] writes [OsConsole, OsProc] {
+                let argc: Int = cli_argc();
+                os_log("argc", argc);
+                if (argc > 1) {
+                    let arg1: String = cli_argv(1);
+                    if (arg1 == "--hello") {
+                        os_log("arg1_match", 1);
+                    }
+                }
+                let rc: Int = proc_exec("echo aware_subproc_ok");
+                os_log("exec_rc", rc);
+                return rc;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/proc_e2e.aware", &prog, Some(&lock), &mods)
+            .expect("Stage 3 audit should pass");
+
+        let c_code = generate_c(&prog, &mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        let bin_path = env::temp_dir().join(format!("awarec_proc_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+
+        let run_out = Command::new(&bin_path)
+            .arg("--hello")
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] argc: 2"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] arg1_match: 1"), "got:\n{stdout}");
+        assert!(stdout.contains("aware_subproc_ok"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] exec_rc: 0"), "got:\n{stdout}");
+    }
+}
