@@ -5,8 +5,8 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 
 use crate::lexer::{Lexer, Span};
 use crate::parser::{
-    AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl, Item, Parser,
-    Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    ArrayLen, AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl, Item,
+    Parser, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 /// The AI-Audit hard compile error rules enforced in Stage 3.
@@ -879,6 +879,7 @@ struct Auditor<'a> {
     struct_field_types: HashMap<(String, String), Type>,
     enum_variants: HashMap<(String, String), Option<Type>>,
     const_types: HashMap<String, Type>,
+    const_int_values: HashMap<String, i64>,
     fn_decls: HashMap<String, &'a FnDecl>,
     extern_decls: HashSet<String>,
     extern_fn_decls: HashMap<String, &'a ExternFnDecl>,
@@ -929,6 +930,7 @@ impl<'a> Auditor<'a> {
         let mut struct_field_types = HashMap::new();
         let mut enum_variants = HashMap::new();
         let mut const_types = HashMap::new();
+        let mut const_int_values = HashMap::new();
         let mut fn_decls = HashMap::new();
         let mut extern_decls = HashSet::new();
         let mut extern_fn_decls = HashMap::new();
@@ -970,6 +972,9 @@ impl<'a> Auditor<'a> {
                 Item::Import(_) => {}
                 Item::Const(c) => {
                     const_types.insert(c.name.clone(), c.ty.clone());
+                    if let Some(iv) = const_int_literal_value(&c.value) {
+                        const_int_values.insert(c.name.clone(), iv);
+                    }
                 }
                 Item::Fn(f) => {
                     fn_decls.insert(f.name.clone(), f);
@@ -1016,6 +1021,9 @@ impl<'a> Auditor<'a> {
                     }
                     Item::Const(c) => {
                         const_types.insert(c.name.clone(), c.ty.clone());
+                        if let Some(iv) = const_int_literal_value(&c.value) {
+                            const_int_values.insert(c.name.clone(), iv);
+                        }
                     }
                     Item::Import(_) => {}
                 }
@@ -1040,6 +1048,7 @@ impl<'a> Auditor<'a> {
             struct_field_types,
             enum_variants,
             const_types,
+            const_int_values,
             fn_decls,
             extern_decls,
             extern_fn_decls,
@@ -1102,6 +1111,7 @@ impl<'a> Auditor<'a> {
             &self.fn_decls,
             &self.extra_fn_return_types,
             &self.const_types,
+            &self.const_int_values,
             &self.comp_field_types,
             &self.struct_field_types,
             &self.enum_variants,
@@ -1404,6 +1414,14 @@ impl<'a> Auditor<'a> {
                 for arg in args {
                     self.scan_expr_accesses(arg, env, reads, writes, calls);
                 }
+            }
+            Expr::ArrayLit { elements, .. } => {
+                for elem in elements {
+                    self.scan_expr_accesses(elem, env, reads, writes, calls);
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => {
+                self.scan_expr_accesses(value, env, reads, writes, calls);
             }
             Expr::StructLit { fields, .. } => {
                 for (_, val, _) in fields {
@@ -2716,6 +2734,32 @@ impl<'a> Auditor<'a> {
                     );
                 }
             }
+            Expr::ArrayLit { elements, .. } => {
+                for elem in elements {
+                    self.verify_try_expr_purity(
+                        policy,
+                        comps_display,
+                        scoped_comps,
+                        elem,
+                        env,
+                        outer_locals,
+                        inner_locals,
+                        used_comps,
+                    );
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => {
+                self.verify_try_expr_purity(
+                    policy,
+                    comps_display,
+                    scoped_comps,
+                    value,
+                    env,
+                    outer_locals,
+                    inner_locals,
+                    used_comps,
+                );
+            }
             Expr::StructLit { fields, .. } => {
                 for (_, val, _) in fields {
                     self.verify_try_expr_purity(
@@ -3150,6 +3194,14 @@ impl<'a> Auditor<'a> {
                     self.check_alive_expr(arg, env, guarded);
                 }
             }
+            Expr::ArrayLit { elements, .. } => {
+                for elem in elements {
+                    self.check_alive_expr(elem, env, guarded);
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => {
+                self.check_alive_expr(value, env, guarded);
+            }
             Expr::StructLit { fields, .. } => {
                 for (_, val, _) in fields {
                     self.check_alive_expr(val, env, guarded);
@@ -3187,11 +3239,111 @@ impl<'a> Auditor<'a> {
     // List<T> Element Type Safety
     // ------------------------------------------------------------------------
 
+    fn validate_array_len(&mut self, len: &ArrayLen, span: Span) {
+        match len {
+            ArrayLen::Lit(0) => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(span),
+                    "fixed-size array length must be a positive integer (> 0)",
+                );
+            }
+            ArrayLen::Lit(_) => {}
+            ArrayLen::Const(name) => match self.const_types.get(name) {
+                Some(Type::Int) => match self.const_int_values.get(name) {
+                    Some(&v) if v > 0 => {}
+                    Some(&v) => {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(span),
+                            format!(
+                                "fixed-size array length const '{name}' must be positive (> 0), found {v}"
+                            ),
+                        );
+                    }
+                    None => {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(span),
+                            format!(
+                                "fixed-size array length const '{name}' must be a compile-time integer literal"
+                            ),
+                        );
+                    }
+                },
+                Some(other) => {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(span),
+                        format!(
+                            "fixed-size array length const '{name}' must have type 'Int', found '{other}'"
+                        ),
+                    );
+                }
+                None => {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(span),
+                        format!(
+                            "unknown const '{name}' used as fixed-size array length"
+                        ),
+                    );
+                }
+            },
+        }
+    }
+
+    fn validate_type_array_lens(&mut self, ty: &Type, span: Span) {
+        match ty {
+            Type::Array(inner, len) => {
+                self.validate_array_len(len, span);
+                self.validate_type_array_lens(inner, span);
+            }
+            Type::List(inner) => self.validate_type_array_lens(inner, span),
+            _ => {}
+        }
+    }
+
     fn check_list_type_safety(&mut self) {
         for item in &self.program.items {
-            if let Item::Fn(f) = item {
-                let mut env = self.make_type_env(f);
-                self.check_list_types_block(&f.body, &mut env);
+            match item {
+                Item::Component(c) | Item::LeaseComponent(c) => {
+                    for f in &c.fields {
+                        self.validate_type_array_lens(&f.ty, f.span);
+                    }
+                }
+                Item::Struct(s) => {
+                    for f in &s.fields {
+                        self.validate_type_array_lens(&f.ty, f.span);
+                    }
+                }
+                Item::Enum(e) => {
+                    for v in &e.variants {
+                        if let Some(pty) = &v.payload {
+                            self.validate_type_array_lens(pty, v.span);
+                        }
+                    }
+                }
+                Item::ExternFn(e) => {
+                    for p in &e.params {
+                        self.validate_type_array_lens(&p.ty, p.span);
+                    }
+                    self.validate_type_array_lens(&e.return_type, e.span);
+                }
+                Item::Fn(f) => {
+                    for p in &f.params {
+                        self.validate_type_array_lens(&p.ty, p.span);
+                    }
+                    self.validate_type_array_lens(&f.return_type, f.span);
+                    let mut env = self.make_type_env(f);
+                    self.check_list_types_block(&f.body, &mut env);
+                }
+                Item::Import(_) | Item::Const(_) => {}
             }
         }
     }
@@ -3213,6 +3365,9 @@ impl<'a> Auditor<'a> {
                 span,
                 ..
             } => {
+                if let Some(ann_ty) = ty {
+                    self.validate_type_array_lens(ann_ty, *span);
+                }
                 if matches!(ty, Some(Type::Void)) {
                     self.push_error(
                         AuditRule::TypeSafety,
@@ -3222,6 +3377,9 @@ impl<'a> Auditor<'a> {
                     );
                 }
                 if let Expr::ListNew { elem_ty, .. } = value {
+                    if let Some(et) = elem_ty {
+                        self.validate_type_array_lens(et, *span);
+                    }
                     match (ty, elem_ty) {
                         (None, None) => {
                             self.push_error(
@@ -3233,7 +3391,7 @@ impl<'a> Auditor<'a> {
                                 ),
                             );
                         }
-                        (Some(Type::List(ann)), Some(ctor)) if ann.as_ref() != ctor => {
+                        (Some(Type::List(ann)), Some(ctor)) if !env.types_eq(ann.as_ref(), ctor) => {
                             self.push_error(
                                 AuditRule::TypeSafety,
                                 self.source_path.clone(),
@@ -3259,7 +3417,7 @@ impl<'a> Auditor<'a> {
                     self.check_list_types_expr(value, env);
                     let inferred = env.infer_expr_type(value);
                     match (ty, &inferred) {
-                        (Some(ann), Some(inf)) if ann != inf => {
+                        (Some(ann), Some(inf)) if !env.types_eq(ann, inf) => {
                             self.push_error(
                                 AuditRule::TypeSafety,
                                 self.source_path.clone(),
@@ -3293,7 +3451,10 @@ impl<'a> Auditor<'a> {
                     }
                 }
 
-                let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
                 if let Some(t) = resolved {
                     env.insert(name.clone(), t);
                 }
@@ -3309,9 +3470,9 @@ impl<'a> Auditor<'a> {
                 match target {
                     Expr::Ident(var_name, _) => {
                         if let (Some(expected_ty), Some(actual_ty)) =
-                            (env.lookup(var_name), env.infer_expr_type(value))
+                            (env.lookup(var_name).cloned(), env.infer_expr_type(value))
                         {
-                            if actual_ty != *expected_ty {
+                            if !env.types_eq(&actual_ty, &expected_ty) {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
@@ -3320,6 +3481,30 @@ impl<'a> Auditor<'a> {
                                         "type mismatch assigning to '{var_name}': expected '{expected_ty}', found '{actual_ty}'"
                                     ),
                                 );
+                            }
+                        }
+                    }
+                    Expr::Index { object, .. } => {
+                        if root_ident_name(target).is_none() {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                "cannot assign to indexed element of temporary expression",
+                            );
+                        }
+                        if let Some(Type::Array(elem_ty, _)) = env.infer_expr_type(object) {
+                            if let Some(actual_ty) = env.infer_expr_type(value) {
+                                if !env.types_eq(&actual_ty, &elem_ty) {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "type mismatch assigning to array element: expected '{elem_ty}', found '{actual_ty}'"
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3339,7 +3524,7 @@ impl<'a> Auditor<'a> {
                                 self.struct_field_types.get(&(sname.clone(), field.clone()))
                             {
                                 if let Some(actual_ty) = env.infer_expr_type(value) {
-                                    if actual_ty != *expected_ty {
+                                    if !env.types_eq(&actual_ty, expected_ty) {
                                         self.push_error(
                                             AuditRule::TypeSafety,
                                             self.source_path.clone(),
@@ -4146,7 +4331,7 @@ impl<'a> Auditor<'a> {
                         self.struct_field_types.get(&(name.clone(), fname.clone()))
                     {
                         if let Some(actual_ty) = env.infer_expr_type(val) {
-                            if actual_ty != *expected_ty {
+                            if !env.types_eq(&actual_ty, expected_ty) {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
@@ -4180,9 +4365,48 @@ impl<'a> Auditor<'a> {
                     }
                 }
             }
+            Expr::ArrayLit { elements, .. } => {
+                for elem in elements {
+                    self.check_list_types_expr(elem, env);
+                }
+                if let Some(first_ty) = elements.first().and_then(|e| env.infer_expr_type(e)) {
+                    for elem in elements.iter().skip(1) {
+                        if let Some(et) = env.infer_expr_type(elem) {
+                            if !env.types_eq(&et, &first_ty) {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(elem.span()),
+                                    format!(
+                                        "type mismatch in array literal: expected '{first_ty}', found '{et}'"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::ArrayRepeat { value, len, span } => {
+                self.check_list_types_expr(value, env);
+                self.validate_array_len(len, *span);
+            }
             Expr::Index { object, index, .. } => {
                 self.check_list_types_expr(object, env);
                 self.check_list_types_expr(index, env);
+                if matches!(env.infer_expr_type(object), Some(Type::Array(_, _))) {
+                    if let Some(idx_ty) = env.infer_expr_type(index) {
+                        if idx_ty != Type::Int {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(index.span()),
+                                format!(
+                                    "array index must have type 'Int', found '{idx_ty}'"
+                                ),
+                            );
+                        }
+                    }
+                }
             }
             Expr::Alive { target, .. } => self.check_list_types_expr(target, env),
             Expr::Unary { operand, .. } => self.check_list_types_expr(operand, env),
@@ -4226,7 +4450,36 @@ impl<'a> Auditor<'a> {
                 self.check_list_types_expr(right, env);
                 if let (Some(lt), Some(rt)) = (env.infer_expr_type(left), env.infer_expr_type(right))
                 {
-                    if (lt == Type::String || rt == Type::String) && lt != rt {
+                    if matches!(
+                        op,
+                        BinaryOp::BitAnd
+                            | BinaryOp::BitOr
+                            | BinaryOp::BitXor
+                            | BinaryOp::Shl
+                            | BinaryOp::Shr
+                    ) {
+                        if lt != Type::Int || rt != Type::Int {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "bitwise operator requires 'Int' operands, found '{lt}' and '{rt}'"
+                                ),
+                            );
+                        }
+                    } else if matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                        && (matches!(&lt, Type::Named(n) if self.enums.contains_key(n))
+                            || matches!(&rt, Type::Named(n) if self.enums.contains_key(n)))
+                        && lt != rt
+                    {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!("cannot compare enum '{lt}' with '{rt}'"),
+                        );
+                    } else if (lt == Type::String || rt == Type::String) && lt != rt {
                         match op {
                             BinaryOp::Add => {
                                 self.push_error(
@@ -4296,6 +4549,7 @@ impl<'a> Auditor<'a> {
                 &self.fn_decls,
                 &self.extra_fn_return_types,
                 &self.const_types,
+                &self.const_int_values,
                 &self.effective_reads,
             );
             tracker.analyze_function();
@@ -4619,19 +4873,23 @@ impl<'a> Auditor<'a> {
                                     );
                                 }
                             }
-                            Expr::FieldAccess { .. } => {
+                            Expr::FieldAccess { .. } | Expr::Index { .. } => {
                                 let is_value_struct = matches!(
                                     &b.ty,
                                     Some(Type::Named(sname)) if self.structs.contains_key(sname)
                                 );
-                                if is_value_struct && !b.mutable {
+                                let is_fixed_array = matches!(&b.ty, Some(Type::Array(_, _)));
+                                if (is_value_struct || is_fixed_array) && !b.mutable {
+                                    let kind = if is_fixed_array { "array" } else { "struct" };
+                                    let target_noun =
+                                        if is_fixed_array { "element" } else { "field" };
                                     let msg = if b.is_param {
                                         format!(
-                                            "cannot mutate field of immutable struct parameter '{root}'"
+                                            "cannot mutate {target_noun} of immutable {kind} parameter '{root}'"
                                         )
                                     } else {
                                         format!(
-                                            "cannot mutate field of immutable struct binding '{root}'; declare it with 'let mut {root}'"
+                                            "cannot mutate {target_noun} of immutable {kind} binding '{root}'; declare it with 'let mut {root}'"
                                         )
                                     };
                                     self.push_error(
@@ -4888,8 +5146,25 @@ fn collect_user_type_deps(
                 out.push((name.clone(), span));
             }
         }
-        Type::List(inner) => collect_user_type_deps(inner, structs, enums, span, out),
+        Type::List(inner) | Type::Array(inner, _) => {
+            collect_user_type_deps(inner, structs, enums, span, out)
+        }
         _ => {}
+    }
+}
+
+fn const_int_literal_value(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::IntLit(v, _) => Some(*v),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::IntLit(v, _) => v.checked_neg(),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -4936,17 +5211,20 @@ fn root_ident_name(expr: &Expr) -> Option<&str> {
 struct TypeEnv {
     scopes: Vec<HashMap<String, Type>>,
     fn_return_types: HashMap<String, Type>,
+    const_int_values: HashMap<String, i64>,
     comp_field_types: HashMap<(String, String), Type>,
     struct_field_types: HashMap<(String, String), Type>,
     enum_variants: HashMap<(String, String), Option<Type>>,
 }
 
 impl TypeEnv {
+    #[allow(clippy::too_many_arguments)]
     fn from_fn(
         f: &FnDecl,
         fn_decls: &HashMap<String, &FnDecl>,
         extra_fn_return_types: &HashMap<String, Type>,
         const_types: &HashMap<String, Type>,
+        const_int_values: &HashMap<String, i64>,
         comp_field_types: &HashMap<(String, String), Type>,
         struct_field_types: &HashMap<(String, String), Type>,
         enum_variants: &HashMap<(String, String), Option<Type>>,
@@ -4962,10 +5240,36 @@ impl TypeEnv {
         Self {
             scopes: vec![root],
             fn_return_types,
+            const_int_values: const_int_values.clone(),
             comp_field_types: comp_field_types.clone(),
             struct_field_types: struct_field_types.clone(),
             enum_variants: enum_variants.clone(),
         }
+    }
+
+    fn resolve_array_len(&self, len: &ArrayLen) -> ArrayLen {
+        match len {
+            ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+            ArrayLen::Const(name) => match self.const_int_values.get(name) {
+                Some(&v) if v > 0 => ArrayLen::Lit(v as usize),
+                _ => ArrayLen::Const(name.clone()),
+            },
+        }
+    }
+
+    fn resolve_type(&self, ty: &Type) -> Type {
+        match ty {
+            Type::List(inner) => Type::List(Box::new(self.resolve_type(inner))),
+            Type::Array(inner, len) => Type::Array(
+                Box::new(self.resolve_type(inner)),
+                self.resolve_array_len(len),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn types_eq(&self, a: &Type, b: &Type) -> bool {
+        self.resolve_type(a) == self.resolve_type(b)
     }
 
     fn push_scope(&mut self) {
@@ -5007,10 +5311,19 @@ impl TypeEnv {
             Expr::FloatLit(_, _) => Some(Type::Float),
             Expr::BoolLit(_, _) | Expr::Alive { .. } => Some(Type::Bool),
             Expr::StringLit(_, _) => Some(Type::String),
-            Expr::Ident(name, _) => self.lookup(name).cloned(),
+            Expr::Ident(name, _) => self.lookup(name).map(|t| self.resolve_type(t)),
             Expr::ListNew { elem_ty, .. } => {
-                elem_ty.as_ref().map(|t| Type::List(Box::new(t.clone())))
+                elem_ty
+                    .as_ref()
+                    .map(|t| Type::List(Box::new(self.resolve_type(t))))
             }
+            Expr::ArrayLit { elements, .. } => elements.first().and_then(|e| {
+                self.infer_expr_type(e)
+                    .map(|t| Type::Array(Box::new(t), ArrayLen::Lit(elements.len())))
+            }),
+            Expr::ArrayRepeat { value, len, .. } => self
+                .infer_expr_type(value)
+                .map(|t| Type::Array(Box::new(t), self.resolve_array_len(len))),
             Expr::StructLit { name, .. } => Some(Type::Named(name.clone())),
             Expr::Unary { op, operand, .. } => match op {
                 UnaryOp::Not => Some(Type::Bool),
@@ -5028,6 +5341,11 @@ impl TypeEnv {
                 | BinaryOp::LtEq
                 | BinaryOp::Gt
                 | BinaryOp::GtEq => Some(Type::Bool),
+                BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::BitAnd
+                | BinaryOp::Shl
+                | BinaryOp::Shr => Some(Type::Int),
                 BinaryOp::Add
                 | BinaryOp::Sub
                 | BinaryOp::Mul
@@ -5054,37 +5372,37 @@ impl TypeEnv {
                         return Some(Type::Named(name.clone()));
                     }
                     if let Some(ty) = self.comp_field_types.get(&(name.clone(), field.clone())) {
-                        return Some(ty.clone());
+                        return Some(self.resolve_type(ty));
                     }
                     if let Some(Type::Named(ty_name)) = self.lookup(name) {
                         if let Some(ty) = self
                             .comp_field_types
                             .get(&(ty_name.clone(), field.clone()))
                         {
-                            return Some(ty.clone());
+                            return Some(self.resolve_type(ty));
                         }
                         if let Some(ty) = self
                             .struct_field_types
                             .get(&(ty_name.clone(), field.clone()))
                         {
-                            return Some(ty.clone());
+                            return Some(self.resolve_type(ty));
                         }
                     }
                     return None;
                 }
                 if let Expr::Index { object: arr, .. } = object.as_ref() {
                     if let Expr::Ident(comp, _) = arr.as_ref() {
-                        return self
-                            .comp_field_types
-                            .get(&(comp.clone(), field.clone()))
-                            .cloned();
+                        if let Some(ty) = self.comp_field_types.get(&(comp.clone(), field.clone()))
+                        {
+                            return Some(self.resolve_type(ty));
+                        }
                     }
                 }
                 if let Some(Type::Named(sname)) = self.infer_expr_type(object) {
                     return self
                         .struct_field_types
                         .get(&(sname, field.clone()))
-                        .cloned();
+                        .map(|t| self.resolve_type(t));
                 }
                 None
             }
@@ -5096,7 +5414,7 @@ impl TypeEnv {
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
-                    _ => self.fn_return_types.get(name).cloned(),
+                    _ => self.fn_return_types.get(name).map(|t| self.resolve_type(t)),
                 },
                 Expr::FieldAccess { object, field, .. } => {
                     if let Expr::Ident(name, _) = object.as_ref() {
@@ -5112,7 +5430,7 @@ impl TypeEnv {
                     }
                     match self.infer_expr_type(object) {
                         Some(Type::List(elem_ty)) => match field.as_str() {
-                            "get" => Some(*elem_ty),
+                            "get" => Some(self.resolve_type(&elem_ty)),
                             "len" => Some(Type::Int),
                             "push" | "set" | "clear" => Some(Type::Void),
                             _ => None,
@@ -5128,7 +5446,10 @@ impl TypeEnv {
                 }
                 _ => None,
             },
-            Expr::Index { .. } => None,
+            Expr::Index { object, .. } => match self.infer_expr_type(object) {
+                Some(Type::Array(elem_ty, _)) => Some(self.resolve_type(&elem_ty)),
+                _ => None,
+            },
         }
     }
 }
@@ -5277,6 +5598,7 @@ impl<'a> LivenessTracker<'a> {
         fn_decls: &'a HashMap<String, &'a FnDecl>,
         extra_fn_return_types: &HashMap<String, Type>,
         const_types: &HashMap<String, Type>,
+        const_int_values: &HashMap<String, i64>,
         effective_reads: &'a HashMap<String, BTreeSet<String>>,
     ) -> Self {
         let mut tracker = Self {
@@ -5290,6 +5612,7 @@ impl<'a> LivenessTracker<'a> {
                 fn_decls,
                 extra_fn_return_types,
                 const_types,
+                const_int_values,
                 comp_field_types,
                 struct_field_types,
                 enum_variants,
@@ -5520,6 +5843,54 @@ impl<'a> LivenessTracker<'a> {
                                 HashSet::from([wid]),
                             );
                             return;
+                        }
+
+                        // Check fixed-size array element assignment (e.g., `arr[i] = val;`, `grid.cells[i] = val;`, `pts[i].x = 3.0;`)
+                        if let Some(root_name) = root_ident_name(target) {
+                            let root_ty = self.type_env.lookup(root_name).cloned();
+                            if matches!(root_ty, Some(Type::Array(_, _)))
+                                || matches!(&root_ty, Some(Type::Named(sn)) if self.structs.contains_key(sn))
+                            {
+                                // Collect all index expressions inside target without treating root array as read yet.
+                                self.analyze_array_target_indices(target, state);
+                                if *op != AssignOp::Assign {
+                                    self.analyze_expr(target, state);
+                                }
+                                self.analyze_expr(value, state);
+                                if let Some((vid, var_name, path)) =
+                                    self.resolve_struct_prefix_before_index(target)
+                                {
+                                    let (leaf_struct, leaf_field) = path.last().unwrap().clone();
+                                    let wid = self.alloc_write(
+                                        WriteOrigin::StructFieldAssign {
+                                            var_id: vid,
+                                            var_name,
+                                            struct_name: leaf_struct,
+                                            field: leaf_field,
+                                        },
+                                        *span,
+                                    );
+                                    state
+                                        .live
+                                        .entry(WriteKey::StructField(vid, path))
+                                        .or_default()
+                                        .insert(wid);
+                                } else if let Some(vid) = self.lookup_var(root_name) {
+                                    let wid = self.alloc_write(
+                                        WriteOrigin::LocalAssign {
+                                            var_id: vid,
+                                            name: root_name.to_string(),
+                                        },
+                                        *span,
+                                    );
+                                    state
+                                        .live
+                                        .entry(WriteKey::Local(vid))
+                                        .or_default()
+                                        .insert(wid);
+                                }
+                                return;
+                            }
                         }
 
                         // Component field assignment (e.g., Position[0].x = ..., proj.vx = ..., Health.hp = ...)
@@ -5814,6 +6185,14 @@ impl<'a> LivenessTracker<'a> {
                     }
                 }
             }
+            Expr::ArrayLit { elements, .. } => {
+                for elem in elements {
+                    self.analyze_expr(elem, state);
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => {
+                self.analyze_expr(value, state);
+            }
             Expr::StructLit { name, fields, .. } => {
                 for (fname, fexpr, fspan) in fields {
                     self.analyze_expr(fexpr, state);
@@ -5946,6 +6325,32 @@ impl<'a> LivenessTracker<'a> {
         self.ever_read_vars.insert(vid);
         if let Some(wids) = state.live.get(&WriteKey::Local(vid)) {
             self.used_writes.extend(wids.iter().copied());
+        }
+    }
+
+    fn analyze_array_target_indices(&mut self, target: &Expr, state: &mut FlowState) {
+        match target {
+            Expr::Index { object, index, .. } => {
+                self.analyze_array_target_indices(object, state);
+                self.analyze_expr(index, state);
+            }
+            Expr::FieldAccess { object, .. } => {
+                self.analyze_array_target_indices(object, state);
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_struct_prefix_before_index(
+        &self,
+        expr: &Expr,
+    ) -> Option<(VarId, String, Vec<(String, String)>)> {
+        match expr {
+            Expr::Index { object, .. } => self
+                .resolve_struct_field_chain(object)
+                .or_else(|| self.resolve_struct_prefix_before_index(object)),
+            Expr::FieldAccess { object, .. } => self.resolve_struct_prefix_before_index(object),
+            _ => None,
         }
     }
 
@@ -6354,6 +6759,12 @@ fn collect_raw_calls_in_expr(expr: &Expr, calls: &mut Vec<(String, Span)>) {
             collect_raw_calls_in_expr(left, calls);
             collect_raw_calls_in_expr(right, calls);
         }
+        Expr::ArrayLit { elements, .. } => {
+            for elem in elements {
+                collect_raw_calls_in_expr(elem, calls);
+            }
+        }
+        Expr::ArrayRepeat { value, .. } => collect_raw_calls_in_expr(value, calls),
         Expr::StructLit { fields, .. } => {
             for (_, val, _) in fields {
                 collect_raw_calls_in_expr(val, calls);
@@ -8061,6 +8472,104 @@ mod tests {
                 e.rule == AuditRule::UnreadOrDeadWrite && e.message.contains("Vec2.x")
             }),
             "expected dead-end write error for nested field Vec2.x, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_arrays_bitwise_ops_and_enum_coloncolon_audit_rules() {
+        // 1. Valid fixed-size stack arrays (with const length), inside structs, passed/returned by value,
+        //    bitwise ops on Int, and enum `::` construction + equality + match (all with `r [] w []`).
+        let ok_src = r#"
+            const LANES: Int = 3;
+
+            enum Mode {
+                Off,
+                Mask(Int),
+            }
+
+            struct Packet {
+                data: [Int; LANES],
+                mode: Mode,
+            }
+
+            fn transform(arr: [Int; LANES], shift: Int) -> [Int; LANES] r [] w [] {
+                let mut out = arr;
+                for i in 0..LANES {
+                    out[i] = ((out[i] << shift) | 1) ^ 3;
+                }
+                return out;
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut pkt = Packet {
+                    data: [2, 4, 6],
+                    mode: Mode::Mask(7),
+                };
+                pkt.data = transform(pkt.data, 1);
+                pkt.data[0] = pkt.data[0] & 15;
+                if (pkt.mode == Mode::Off) {
+                    return 0;
+                }
+                match pkt.mode {
+                    Mode::Off => { return 0; },
+                    Mode::Mask(m) => { return (pkt.data[0] + pkt.data[1] + pkt.data[2]) & m; },
+                }
+            }
+        "#;
+        audit_in_memory("game/arr_bits_ok.aware", &parse(ok_src), None, &[])
+            .expect("valid fixed arrays, bitwise ops, and :: enums should pass Stage 3");
+
+        // 2. Reject immutable array mutation, bad array const len, non-Int bitwise operands,
+        //    mismatched array element types, and mismatched enum comparison.
+        let bad_src = r#"
+            const ZERO: Int = 0;
+
+            enum A { X }
+            enum B { Y }
+
+            fn main() -> Int r [] w [] {
+                let bad_len: [Int; ZERO] = [1];
+                let imm = [1, 2, 3];
+                imm[0] = 9;
+                let mixed = [1, 2.5];
+                let bad_bit = 1.5 & 2;
+                let bad_idx = imm[1.0];
+                if (A::X == B::Y) {
+                    return bad_len[0] + mixed[0] + bad_bit + bad_idx;
+                }
+                return 0;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/arr_bits_bad.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("must be positive (> 0)")),
+            "expected non-positive const array length error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot mutate element of immutable array binding 'imm'")),
+            "expected immutable array mutation error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("type mismatch in array literal")),
+            "expected mixed array literal error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("bitwise operator requires 'Int' operands")),
+            "expected bitwise non-Int error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("array index must have type 'Int'")),
+            "expected non-Int array index error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot compare enum")),
+            "expected mismatched enum comparison error, got: {errs:?}"
         );
     }
 }

@@ -89,6 +89,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Colon,
+    ColonColon,
     Semicolon,
     Dot,
     DotDot,
@@ -115,6 +116,11 @@ pub enum TokenKind {
     SlashEq,
     AndAnd,
     OrOr,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
 
     Eof,
 }
@@ -208,7 +214,11 @@ impl<'a> Lexer<'a> {
                 }
                 ':' => {
                     self.advance_char();
-                    TokenKind::Colon
+                    if self.eat_char(':') {
+                        TokenKind::ColonColon
+                    } else {
+                        TokenKind::Colon
+                    }
                 }
                 ';' => {
                     self.advance_char();
@@ -282,6 +292,8 @@ impl<'a> Lexer<'a> {
                     self.advance_char();
                     if self.eat_char('=') {
                         TokenKind::LtEq
+                    } else if self.eat_char('<') {
+                        TokenKind::Shl
                     } else {
                         TokenKind::Lt
                     }
@@ -290,6 +302,8 @@ impl<'a> Lexer<'a> {
                     self.advance_char();
                     if self.eat_char('=') {
                         TokenKind::GtEq
+                    } else if self.eat_char('>') {
+                        TokenKind::Shr
                     } else {
                         TokenKind::Gt
                     }
@@ -299,10 +313,7 @@ impl<'a> Lexer<'a> {
                     if self.eat_char('&') {
                         TokenKind::AndAnd
                     } else {
-                        return Err(LexError {
-                            message: "unexpected '&'; did you mean '&&'?".to_string(),
-                            span: Span::new(start, self.pos, line, col),
-                        });
+                        TokenKind::Amp
                     }
                 }
                 '|' => {
@@ -310,11 +321,12 @@ impl<'a> Lexer<'a> {
                     if self.eat_char('|') {
                         TokenKind::OrOr
                     } else {
-                        return Err(LexError {
-                            message: "unexpected '|'; did you mean '||'?".to_string(),
-                            span: Span::new(start, self.pos, line, col),
-                        });
+                        TokenKind::Pipe
                     }
+                }
+                '^' => {
+                    self.advance_char();
+                    TokenKind::Caret
                 }
                 '"' => self.lex_string(start, line, col)?,
                 c if c.is_ascii_digit() => self.lex_number(start, line, col)?,
@@ -682,6 +694,38 @@ mod tests {
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Const));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Continue));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Break));
+    }
+
+    #[test]
+    fn lexes_bitwise_and_enum_path_tokens() {
+        let src = "a & b | c ^ d << 2 >> 1 Mode::Idle [Int; 4]";
+        let tokens = Lexer::new(src).tokenize().expect("should lex cleanly");
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Amp,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Pipe,
+                TokenKind::Ident("c".to_string()),
+                TokenKind::Caret,
+                TokenKind::Ident("d".to_string()),
+                TokenKind::Shl,
+                TokenKind::IntLit(2),
+                TokenKind::Shr,
+                TokenKind::IntLit(1),
+                TokenKind::Ident("Mode".to_string()),
+                TokenKind::ColonColon,
+                TokenKind::Ident("Idle".to_string()),
+                TokenKind::LBracket,
+                TokenKind::TypeInt,
+                TokenKind::Semicolon,
+                TokenKind::IntLit(4),
+                TokenKind::RBracket,
+                TokenKind::Eof,
+            ]
+        );
     }
 
     #[test]

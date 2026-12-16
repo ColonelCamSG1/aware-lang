@@ -29,6 +29,7 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 | `Bool` | `bool` | Boolean (`true` / `false`) |
 | `String` | `AwareString` (`const char*` + `size_t`) | Immutable UTF-8 length-prefixed string |
 | `Void` | `void` | Absence of return value (default if omitted) |
+| `[T; N]` | `AwareArray_<T>_<N>` | Fixed-size, bounds-checked stack array (zero heap allocations) |
 | `List<T>` | `AwareList_<T>` | Type-safe, bounds-checked dynamic array |
 
 User-defined `comp`, `lease comp`, `struct`, and `enum` names are valid type identifiers.
@@ -48,6 +49,9 @@ Aware forbids implicit lossy coercions and provides explicit numeric casts betwe
 - `expr as Int` lowers directly to `(int64_t)(expr)` (truncating toward zero).
 - `expr as Float` lowers directly to `(double)(expr)`.
 - Casting non-numeric types (such as `String` or `Bool`) with `as` is a **hard compile error** (use `str_to_int(...)` / `int_to_str(...)` for string conversions).
+
+### Bitwise Operators (`&`, `|`, `^`, `<<`, `>>`)
+Bitwise AND (`&`), OR (`|`), XOR (`^`), left shift (`<<`), and right shift (`>>`) operate strictly on `Int` operands and follow standard C11 operator precedence (`* / %` > `+ -` > `<< >>` > `< <= > >=` > `== !=` > `&` > `^` > `|` > `&&` > `||`). Applying a bitwise operator to non-`Int` operands is a **hard compile error**.
 
 ### Pure Math Intrinsics (`r [] w []`)
 Built-in pure math expressions have zero side effects and require no `r [...]` or `w [...]` contract permissions:
@@ -152,6 +156,53 @@ fn translate(b: HitBox, dx: Float, dy: Float) -> HitBox r [] w [] {
 - **Zero Contract Overhead (`r [] w []`):** Unlike global SoA `comp` tables, constructing, reading, passing/returning by value, or mutating local `struct` values requires **no** `r [...]` or `w [...]` contract permissions.
 - **Mutability & Nesting:** Value `struct`s support arbitrarily nested `struct` fields (`moved.pos.x`), field reads (`v.x`), and field mutation on `let mut` bindings (`v.x = 3.0;`). Mutating a field of an immutable `let` struct binding or declaring cyclic value structs is a **hard compile error**.
 - **C11 Lowering:** Every `struct` lowers directly to a topologically ordered C11 `typedef struct { ... } AwareStruct_<Name>;` emitted ahead of SoA tables and function prototypes, so nested structs compile cleanly regardless of declaration order.
+
+### 3.4 Fixed-Size Stack Arrays (`[T; N]`)
+Fixed-size stack arrays store `N` contiguous elements of type `T` on the stack with zero heap allocations, where `N` is a positive integer literal or top-level `Int` `const`:
+
+```aware
+const SLOTS: Int = 4;
+
+struct Grid {
+    cells: [Int; SLOTS],
+}
+
+fn sum_cells(arr: [Int; SLOTS]) -> Int r [] w [] {
+    let mut total = 0;
+    for i in 0..SLOTS {
+        total += arr[i];
+    }
+    return total;
+}
+```
+
+- **Construction & Mutation:** Construct fixed arrays with array literals (`[1, 2, 3, 4]`) or repeat literals (`[0; SLOTS]`), read with `arr[i]`, and mutate elements on `let mut` bindings (`arr[i] = val;`, `grid.cells[i] += 1;`). Mutating an element of an immutable `let` array or using a non-positive/non-`Int` length is a **hard compile error**.
+- **Value Semantics & Bounds Checks:** `[T; N]` lowers to a zero-overhead C11 wrapper struct (`typedef struct { T data[N]; } AwareArray_<T>_<N>;`) so fixed arrays pass and return by value, nest inside value `struct`s, require no `r`/`w` contracts, and perform bounds-checked indexing.
+
+### 3.5 Tagged `enum`s & Exhaustive `match`
+Algebraic sum types are declared with `enum` and support both unit variants and single-payload variants:
+
+```aware
+enum Mode {
+    Idle,
+    Running,
+    Damage(Int),
+}
+
+fn describe(m: Mode) -> Int r [] w [] {
+    if (m == Mode::Idle) {
+        return 0;
+    }
+    match m {
+        Mode::Idle => { return 0; },
+        Mode::Running => { return 1; },
+        Mode::Damage(amt) => { return amt; },
+    }
+}
+```
+
+- Variants may be referenced with `Name::Variant` (preferred) or `Name.Variant` in expressions and `match` arms, and compared directly with `==` and `!=`.
+- Every `match` statement must cover **all** variants exhaustively (missing or duplicate arms are **hard compile errors**).
 
 ---
 
@@ -297,7 +348,7 @@ param_list     := param ( "," param )* ","? ;
 param          := IDENT ":" type ;
 ident_list     := IDENT ( "," IDENT )* ","? ;
 
-type           := "Int" | "Float" | "Bool" | "String" | "Void" | "List" "<" type ">" | IDENT ;
+type           := "Int" | "Float" | "Bool" | "String" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | IDENT ) "]" | IDENT ;
 
 block          := "{" stmt* "}" ;
 stmt           := let_stmt
@@ -321,7 +372,7 @@ for_stmt       := "for" IDENT "in" expr ".." expr block ;
 break_stmt     := "break" ";" ;
 continue_stmt  := "continue" ";" ;
 match_stmt     := "match" expr "{" match_arm* "}" ;
-match_arm      := IDENT "." IDENT ( "(" IDENT ")" )? "=>" block ","? ;
+match_arm      := IDENT ( "::" | "." ) IDENT ( "(" IDENT ")" )? "=>" block ","? ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;

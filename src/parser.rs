@@ -103,6 +103,21 @@ pub struct FnDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ArrayLen {
+    Lit(usize),
+    Const(String),
+}
+
+impl fmt::Display for ArrayLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArrayLen::Lit(n) => write!(f, "{n}"),
+            ArrayLen::Const(name) => write!(f, "{name}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Int,
@@ -111,6 +126,7 @@ pub enum Type {
     String,
     Void,
     List(Box<Type>),
+    Array(Box<Type>, ArrayLen),
     Named(String),
 }
 
@@ -123,6 +139,7 @@ impl fmt::Display for Type {
             Type::String => write!(f, "String"),
             Type::Void => write!(f, "Void"),
             Type::List(inner) => write!(f, "List<{inner}>"),
+            Type::Array(inner, len) => write!(f, "[{inner}; {len}]"),
             Type::Named(name) => write!(f, "{name}"),
         }
     }
@@ -266,12 +283,17 @@ pub enum UnaryOp {
 pub enum BinaryOp {
     Or,
     And,
+    BitOr,
+    BitXor,
+    BitAnd,
     Eq,
     Neq,
     Lt,
     LtEq,
     Gt,
     GtEq,
+    Shl,
+    Shr,
     Add,
     Sub,
     Mul,
@@ -288,6 +310,15 @@ pub enum Expr {
     Ident(String, Span),
     ListNew {
         elem_ty: Option<Type>,
+        span: Span,
+    },
+    ArrayLit {
+        elements: Vec<Expr>,
+        span: Span,
+    },
+    ArrayRepeat {
+        value: Box<Expr>,
+        len: ArrayLen,
         span: Span,
     },
     StructLit {
@@ -341,6 +372,8 @@ impl Expr {
             | Expr::StringLit(_, s)
             | Expr::Ident(_, s)
             | Expr::ListNew { span: s, .. }
+            | Expr::ArrayLit { span: s, .. }
+            | Expr::ArrayRepeat { span: s, .. }
             | Expr::StructLit { span: s, .. }
             | Expr::Alive { span: s, .. }
             | Expr::Unary { span: s, .. }
@@ -748,10 +781,24 @@ impl Parser {
                 self.advance();
                 self.expect(&TokenKind::Lt, "expected '<' after 'List'")?;
                 let (elem_ty, _) = self.parse_type()?;
-                let end_span = self
-                    .expect(&TokenKind::Gt, "expected '>' after List element type")?
-                    .span;
+                let end_span = self.expect_generic_gt("expected '>' after List element type")?;
                 Ok((Type::List(Box::new(elem_ty)), tok.span.merge(end_span)))
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                let (elem_ty, _) = self.parse_type()?;
+                self.expect(
+                    &TokenKind::Semicolon,
+                    "expected ';' between element type and length in fixed-size array type '[T; N]'",
+                )?;
+                let len = self.parse_array_len()?;
+                let end_span = self
+                    .expect(&TokenKind::RBracket, "expected ']' to close array type '[T; N]'")?
+                    .span;
+                Ok((
+                    Type::Array(Box::new(elem_ty), len),
+                    tok.span.merge(end_span),
+                ))
             }
             TokenKind::Ident(name) => {
                 let name = name.clone();
@@ -759,8 +806,51 @@ impl Parser {
                 Ok((Type::Named(name), tok.span))
             }
             _ => Err(self.error_here(
-                "expected type ('Int', 'Float', 'Bool', 'String', 'Void', 'List<T>', or component name)",
+                "expected type ('Int', 'Float', 'Bool', 'String', 'Void', 'List<T>', '[T; N]', or type name)",
             )),
+        }
+    }
+
+    fn parse_array_len(&mut self) -> Result<ArrayLen, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::IntLit(n) => {
+                self.advance();
+                if n <= 0 {
+                    return Err(ParseError {
+                        message: format!(
+                            "fixed-size array length must be a positive integer (> 0), found {n}"
+                        ),
+                        span: tok.span,
+                    });
+                }
+                Ok(ArrayLen::Lit(n as usize))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                Ok(ArrayLen::Const(name))
+            }
+            _ => Err(self.error_here(
+                "expected positive integer literal or const identifier for array length",
+            )),
+        }
+    }
+
+    fn expect_generic_gt(&mut self, msg: &str) -> Result<Span, ParseError> {
+        match self.peek_kind() {
+            TokenKind::Gt => Ok(self.advance().span),
+            TokenKind::Shr => {
+                // Split `>>` into two `>` tokens so nested `List<List<T>>` parses cleanly.
+                let span = self.tokens[self.pos].span;
+                let first_span = Span::new(span.start, span.start + 1, span.line, span.col);
+                let second_span = Span::new(span.start + 1, span.end, span.line, span.col + 1);
+                self.tokens[self.pos] = Token {
+                    kind: TokenKind::Gt,
+                    span: second_span,
+                };
+                Ok(first_span)
+            }
+            _ => Err(self.error_here(msg)),
         }
     }
 
@@ -937,9 +1027,11 @@ impl Parser {
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
             let (enum_name, arm_start) =
-                self.expect_ident("expected enum name in match arm (e.g., Enum.Variant)")?;
-            self.expect(&TokenKind::Dot, "expected '.' between enum name and variant")?;
-            let (variant_name, _) = self.expect_ident("expected variant name after '.'")?;
+                self.expect_ident("expected enum name in match arm (e.g., Enum::Variant or Enum.Variant)")?;
+            if !self.eat(&TokenKind::ColonColon) && !self.eat(&TokenKind::Dot) {
+                return Err(self.error_here("expected '::' or '.' between enum name and variant"));
+            }
+            let (variant_name, _) = self.expect_ident("expected variant name after '::' or '.'")?;
 
             let (binding, binding_span) = if self.eat(&TokenKind::LParen) {
                 let (bname, bspan) =
@@ -1178,20 +1270,26 @@ impl Parser {
     }
 
     fn peek_binary_op(&self) -> Option<(BinaryOp, u8)> {
+        // Standard C11 binary operator precedence (lowest to highest).
         match self.peek_kind() {
             TokenKind::OrOr => Some((BinaryOp::Or, 1)),
             TokenKind::AndAnd => Some((BinaryOp::And, 2)),
-            TokenKind::EqEq => Some((BinaryOp::Eq, 3)),
-            TokenKind::BangEq => Some((BinaryOp::Neq, 3)),
-            TokenKind::Lt => Some((BinaryOp::Lt, 4)),
-            TokenKind::LtEq => Some((BinaryOp::LtEq, 4)),
-            TokenKind::Gt => Some((BinaryOp::Gt, 4)),
-            TokenKind::GtEq => Some((BinaryOp::GtEq, 4)),
-            TokenKind::Plus => Some((BinaryOp::Add, 5)),
-            TokenKind::Minus => Some((BinaryOp::Sub, 5)),
-            TokenKind::Star => Some((BinaryOp::Mul, 6)),
-            TokenKind::Slash => Some((BinaryOp::Div, 6)),
-            TokenKind::Percent => Some((BinaryOp::Mod, 6)),
+            TokenKind::Pipe => Some((BinaryOp::BitOr, 3)),
+            TokenKind::Caret => Some((BinaryOp::BitXor, 4)),
+            TokenKind::Amp => Some((BinaryOp::BitAnd, 5)),
+            TokenKind::EqEq => Some((BinaryOp::Eq, 6)),
+            TokenKind::BangEq => Some((BinaryOp::Neq, 6)),
+            TokenKind::Lt => Some((BinaryOp::Lt, 7)),
+            TokenKind::LtEq => Some((BinaryOp::LtEq, 7)),
+            TokenKind::Gt => Some((BinaryOp::Gt, 7)),
+            TokenKind::GtEq => Some((BinaryOp::GtEq, 7)),
+            TokenKind::Shl => Some((BinaryOp::Shl, 8)),
+            TokenKind::Shr => Some((BinaryOp::Shr, 8)),
+            TokenKind::Plus => Some((BinaryOp::Add, 9)),
+            TokenKind::Minus => Some((BinaryOp::Sub, 9)),
+            TokenKind::Star => Some((BinaryOp::Mul, 10)),
+            TokenKind::Slash => Some((BinaryOp::Div, 10)),
+            TokenKind::Percent => Some((BinaryOp::Mod, 10)),
             _ => None,
         }
     }
@@ -1262,6 +1360,23 @@ impl Parser {
                     expr = Expr::FieldAccess {
                         object: Box::new(expr),
                         field,
+                        span,
+                    };
+                }
+                TokenKind::ColonColon => {
+                    self.advance();
+                    let (variant, variant_span) =
+                        self.expect_ident("expected enum variant name after '::'")?;
+                    if !matches!(expr, Expr::Ident(_, _)) {
+                        return Err(ParseError {
+                            message: "expected enum type name before '::'".to_string(),
+                            span: expr.span(),
+                        });
+                    }
+                    let span = expr.span().merge(variant_span);
+                    expr = Expr::FieldAccess {
+                        object: Box::new(expr),
+                        field: variant,
                         span,
                     };
                 }
@@ -1345,7 +1460,7 @@ impl Parser {
                 let start = self.advance().span;
                 let elem_ty = if self.eat(&TokenKind::Lt) {
                     let (ty, _) = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "expected '>' after List element type")?;
+                    self.expect_generic_gt("expected '>' after List element type")?;
                     Some(ty)
                 } else {
                     None
@@ -1364,6 +1479,50 @@ impl Parser {
                     .span;
                 Ok(Expr::ListNew {
                     elem_ty,
+                    span: start.merge(end),
+                })
+            }
+            TokenKind::LBracket => {
+                let start = self.advance().span;
+                if self.check(&TokenKind::RBracket) {
+                    return Err(self.error_here(
+                        "empty array literal '[]' is not allowed; fixed-size arrays require at least one element",
+                    ));
+                }
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                let first_res = self.parse_expr();
+                self.allow_struct_lit = prev;
+                let first = first_res?;
+
+                if self.eat(&TokenKind::Semicolon) {
+                    let len = self.parse_array_len()?;
+                    let end = self
+                        .expect(&TokenKind::RBracket, "expected ']' after array repeat literal")?
+                        .span;
+                    return Ok(Expr::ArrayRepeat {
+                        value: Box::new(first),
+                        len,
+                        span: start.merge(end),
+                    });
+                }
+
+                let mut elements = vec![first];
+                while self.eat(&TokenKind::Comma) {
+                    if self.check(&TokenKind::RBracket) {
+                        break;
+                    }
+                    let prev = self.allow_struct_lit;
+                    self.allow_struct_lit = true;
+                    let elem_res = self.parse_expr();
+                    self.allow_struct_lit = prev;
+                    elements.push(elem_res?);
+                }
+                let end = self
+                    .expect(&TokenKind::RBracket, "expected ',' or ']' in array literal")?
+                    .span;
+                Ok(Expr::ArrayLit {
+                    elements,
                     span: start.merge(end),
                 })
             }
@@ -1876,5 +2035,80 @@ mod tests {
                 && err.message.contains("requires an initializer"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parses_fixed_arrays_bitwise_c_precedence_and_enum_coloncolon() {
+        let src = r#"
+            const N: Int = 3;
+
+            enum State {
+                Idle,
+                Active(Int),
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut a: [Int; N] = [1, 2, 3];
+                let z = [0; 4];
+                let nested: List<List<Int>> = List.new();
+                let bits = 1 | 2 ^ 3 & 4 << 1 + 1;
+                let s = State::Active(bits);
+                a[0] = z[0];
+                match s {
+                    State::Idle => { return a[0]; },
+                    State::Active(v) => { return v + nested.len(); },
+                }
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse arrays, bitwise ops, nested generics, and :: enums");
+        if let Item::Fn(f) = &prog.items[2] {
+            // Verify C11 precedence on `1 | 2 ^ 3 & 4 << 1 + 1`:
+            // parses as `1 | (2 ^ (3 & (4 << (1 + 1))))`.
+            if let Stmt::Let { value, .. } = &f.body.stmts[3] {
+                match value {
+                    Expr::Binary {
+                        op: BinaryOp::BitOr,
+                        right,
+                        ..
+                    } => match right.as_ref() {
+                        Expr::Binary {
+                            op: BinaryOp::BitXor,
+                            right,
+                            ..
+                        } => match right.as_ref() {
+                            Expr::Binary {
+                                op: BinaryOp::BitAnd,
+                                right,
+                                ..
+                            } => match right.as_ref() {
+                                Expr::Binary {
+                                    op: BinaryOp::Shl,
+                                    right,
+                                    ..
+                                } => assert!(matches!(
+                                    right.as_ref(),
+                                    Expr::Binary {
+                                        op: BinaryOp::Add,
+                                        ..
+                                    }
+                                )),
+                                other => panic!("expected Shl, got {other:?}"),
+                            },
+                            other => panic!("expected BitAnd, got {other:?}"),
+                        },
+                        other => panic!("expected BitXor, got {other:?}"),
+                    },
+                    other => panic!("expected BitOr at root, got {other:?}"),
+                }
+            } else {
+                panic!("expected bits let statement");
+            }
+        } else {
+            panic!("expected main fn");
+        }
+
+        // Empty array literal and zero-length array type must be rejected.
+        assert!(parse_src("fn main() -> Int r [] w [] { let a = []; return 0; }").is_err());
+        assert!(parse_src("fn main() -> Int r [] w [] { let a: [Int; 0] = [1]; return 0; }").is_err());
     }
 }

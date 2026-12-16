@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 use crate::parser::{
-    AssignOp, BinaryOp, Block, ComponentDecl, ConstDecl, ElseBranch, EnumDecl, Expr, ExternFnDecl,
-    FnDecl, Item, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    ArrayLen, AssignOp, BinaryOp, Block, ComponentDecl, ConstDecl, ElseBranch, EnumDecl, Expr,
+    ExternFnDecl, FnDecl, Item, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +266,8 @@ fn expr_calls_any(expr: &Expr, symbols: &HashSet<String>) -> bool {
         Expr::Binary { left, right, .. } => {
             expr_calls_any(left, symbols) || expr_calls_any(right, symbols)
         }
+        Expr::ArrayLit { elements, .. } => elements.iter().any(|e| expr_calls_any(e, symbols)),
+        Expr::ArrayRepeat { value, .. } => expr_calls_any(value, symbols),
         Expr::StructLit { fields, .. } => fields.iter().any(|(_, v, _)| expr_calls_any(v, symbols)),
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
@@ -595,6 +597,7 @@ struct CGenerator<'a> {
     soa_names: HashSet<String>,
     lease_names: HashSet<String>,
     const_types: HashMap<String, Type>,
+    const_int_values: HashMap<String, i64>,
     struct_names: HashSet<String>,
     enum_names: HashSet<String>,
     extern_names: HashSet<String>,
@@ -603,6 +606,7 @@ struct CGenerator<'a> {
     enum_variants: HashMap<(String, String), Option<Type>>,
     fn_return_types: HashMap<String, Type>,
     list_elem_types: Vec<Type>,
+    array_types: Vec<(Type, usize)>,
 
     /// Per-function state during body emission.
     var_scopes: Vec<HashMap<String, Type>>,
@@ -631,6 +635,7 @@ impl<'a> CGenerator<'a> {
         let mut soa_names = HashSet::new();
         let mut lease_names = HashSet::new();
         let mut const_types = HashMap::new();
+        let mut const_int_values = HashMap::new();
         let mut struct_names = HashSet::new();
         let mut enum_names = HashSet::new();
         let mut extern_names = HashSet::new();
@@ -684,6 +689,9 @@ impl<'a> CGenerator<'a> {
                     Item::Const(c) => {
                         if !const_types.contains_key(&c.name) {
                             const_types.insert(c.name.clone(), c.ty.clone());
+                            if let Some(iv) = const_int_literal_value(&c.value) {
+                                const_int_values.insert(c.name.clone(), iv);
+                            }
                             consts.push(c);
                         }
                     }
@@ -746,6 +754,9 @@ impl<'a> CGenerator<'a> {
                 Item::Const(c) => {
                     if !const_types.contains_key(&c.name) {
                         const_types.insert(c.name.clone(), c.ty.clone());
+                        if let Some(iv) = const_int_literal_value(&c.value) {
+                            const_int_values.insert(c.name.clone(), iv);
+                        }
                         consts.push(c);
                     }
                 }
@@ -767,11 +778,21 @@ impl<'a> CGenerator<'a> {
         let mut list_elem_types = Vec::new();
         let mut seen_list_suffixes = HashSet::new();
         for (_, bprog) in bridge_modules {
-            collect_list_types_in_program(bprog, &mut seen_list_suffixes, &mut list_elem_types);
+            collect_list_types_in_program(
+                bprog,
+                &const_int_values,
+                &mut seen_list_suffixes,
+                &mut list_elem_types,
+            );
         }
-        collect_list_types_in_program(program, &mut seen_list_suffixes, &mut list_elem_types);
+        collect_list_types_in_program(
+            program,
+            &const_int_values,
+            &mut seen_list_suffixes,
+            &mut list_elem_types,
+        );
 
-        Self {
+        let mut cg = Self {
             out: String::with_capacity(8192),
             indent: 0,
             target,
@@ -786,6 +807,7 @@ impl<'a> CGenerator<'a> {
             soa_names,
             lease_names,
             const_types,
+            const_int_values,
             struct_names,
             enum_names,
             extern_names,
@@ -794,13 +816,16 @@ impl<'a> CGenerator<'a> {
             enum_variants,
             fn_return_types,
             list_elem_types,
+            array_types: Vec::new(),
             var_scopes: Vec::new(),
             active_try_frames: Vec::new(),
             loop_try_depth_stack: Vec::new(),
             try_counter: 0,
             match_counter: 0,
             for_counter: 0,
-        }
+        };
+        cg.collect_all_array_types(program, bridge_modules);
+        cg
     }
 
     fn emit_translation_unit(&mut self) -> Result<(), CodegenError> {
@@ -810,9 +835,11 @@ impl<'a> CGenerator<'a> {
         self.emit_try_runtime();
         self.emit_string_runtime();
         self.emit_list_bounds_helper();
-        self.emit_list_runtime_filtered(false);
-        let emitted_lists = self.emit_user_structs_and_enums();
-        self.emit_list_runtime_remaining_user_defs(&emitted_lists);
+        let mut emitted_arrays: HashSet<String> = HashSet::new();
+        let mut emitted_lists: HashSet<String> = HashSet::new();
+        self.emit_primitive_arrays_and_lists(&mut emitted_arrays, &mut emitted_lists);
+        self.emit_user_structs_and_enums(&mut emitted_arrays, &mut emitted_lists);
+        self.emit_remaining_arrays_and_lists(&mut emitted_arrays, &mut emitted_lists);
         self.emit_soa_components();
         self.emit_lease_pools();
         self.emit_os_bridge_externs();
@@ -1224,6 +1251,22 @@ static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, int line
     return (size_t)idx;
 }
 
+static inline size_t aware_arr_idx(int64_t idx, size_t len, int line) {
+    if (idx < 0LL || (uint64_t)idx >= (uint64_t)len) {
+        static char err_buf[160];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "array index out of bounds at line %d (index=%" PRId64 ", len=%" PRIu64 ")",
+            line,
+            idx,
+            (uint64_t)len
+        );
+        aware_fail(aware_str(err_buf));
+    }
+    return (size_t)idx;
+}
+
 "#,
         );
     }
@@ -1424,22 +1467,391 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         );
     }
 
+    fn resolve_array_len(&self, len: &ArrayLen) -> usize {
+        resolve_array_len_map(len, &self.const_int_values)
+    }
+
+    fn resolve_type(&self, ty: &Type) -> Type {
+        match ty {
+            Type::List(inner) => Type::List(Box::new(self.resolve_type(inner))),
+            Type::Array(inner, len) => Type::Array(
+                Box::new(self.resolve_type(inner)),
+                ArrayLen::Lit(self.resolve_array_len(len)),
+            ),
+            other => other.clone(),
+        }
+    }
+
     fn type_references_user_def(&self, ty: &Type) -> bool {
         match ty {
             Type::Named(n) => self.struct_names.contains(n) || self.enum_names.contains(n),
-            Type::List(inner) => self.type_references_user_def(inner),
+            Type::List(inner) | Type::Array(inner, _) => self.type_references_user_def(inner),
             _ => false,
+        }
+    }
+
+    fn collect_all_array_types(
+        &mut self,
+        program: &'a Program,
+        bridge_modules: &'a [(String, Program)],
+    ) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, bprog) in bridge_modules {
+            self.collect_array_types_in_program(bprog, &mut seen);
+        }
+        self.collect_array_types_in_program(program, &mut seen);
+    }
+
+    fn register_array_type_in_ty(&mut self, ty: &Type, seen: &mut HashSet<String>) {
+        match ty {
+            Type::Array(inner, len) => {
+                self.register_array_type_in_ty(inner, seen);
+                let n = self.resolve_array_len(len);
+                let resolved_inner = self.resolve_type(inner);
+                let key = format!(
+                    "{}_{}",
+                    c_type_suffix(&resolved_inner, &self.const_int_values),
+                    n
+                );
+                if seen.insert(key) {
+                    self.array_types.push((resolved_inner, n));
+                }
+            }
+            Type::List(inner) => self.register_array_type_in_ty(inner, seen),
+            _ => {}
+        }
+    }
+
+    fn collect_array_types_in_program(&mut self, prog: &'a Program, seen: &mut HashSet<String>) {
+        for item in &prog.items {
+            match item {
+                Item::Import(_) | Item::Const(_) => {}
+                Item::Component(c) | Item::LeaseComponent(c) => {
+                    for f in &c.fields {
+                        self.register_array_type_in_ty(&f.ty, seen);
+                    }
+                }
+                Item::Struct(s) => {
+                    for f in &s.fields {
+                        self.register_array_type_in_ty(&f.ty, seen);
+                    }
+                }
+                Item::Enum(e) => {
+                    for v in &e.variants {
+                        if let Some(pty) = &v.payload {
+                            self.register_array_type_in_ty(pty, seen);
+                        }
+                    }
+                }
+                Item::ExternFn(e) => {
+                    for p in &e.params {
+                        self.register_array_type_in_ty(&p.ty, seen);
+                    }
+                    self.register_array_type_in_ty(&e.return_type, seen);
+                }
+                Item::Fn(f) => {
+                    for p in &f.params {
+                        self.register_array_type_in_ty(&p.ty, seen);
+                    }
+                    self.register_array_type_in_ty(&f.return_type, seen);
+                    self.var_scopes.clear();
+                    let mut root = HashMap::new();
+                    for p in &f.params {
+                        root.insert(p.name.clone(), self.resolve_type(&p.ty));
+                    }
+                    self.var_scopes.push(root);
+                    self.collect_array_types_in_block(&f.body, seen);
+                    self.var_scopes.clear();
+                }
+            }
+        }
+    }
+
+    fn collect_array_types_in_block(&mut self, block: &Block, seen: &mut HashSet<String>) {
+        self.var_scopes.push(HashMap::new());
+        for stmt in &block.stmts {
+            self.collect_array_types_in_stmt(stmt, seen);
+        }
+        self.var_scopes.pop();
+    }
+
+    fn collect_array_types_in_stmt(&mut self, stmt: &Stmt, seen: &mut HashSet<String>) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                if let Some(t) = ty {
+                    self.register_array_type_in_ty(t, seen);
+                }
+                self.collect_array_types_in_expr(value, seen);
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| self.resolve_type(t))
+                    .or_else(|| self.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    self.register_array_type_in_ty(&t, seen);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(name.clone(), t);
+                    }
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.collect_array_types_in_expr(target, seen);
+                self.collect_array_types_in_expr(value, seen);
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.collect_array_types_in_expr(target, seen);
+                self.collect_array_types_in_block(then_branch, seen);
+                self.collect_array_types_in_block(else_branch, seen);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.collect_array_types_in_expr(condition, seen);
+                self.collect_array_types_in_block(then_branch, seen);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.collect_array_types_in_block(b, seen),
+                        ElseBranch::If(nested) => self.collect_array_types_in_stmt(nested, seen),
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.collect_array_types_in_expr(condition, seen);
+                self.collect_array_types_in_block(body, seen);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.collect_array_types_in_expr(start, seen);
+                self.collect_array_types_in_expr(end, seen);
+                self.var_scopes.push(HashMap::new());
+                if let Some(top) = self.var_scopes.last_mut() {
+                    top.insert(var.clone(), Type::Int);
+                }
+                for s in &body.stmts {
+                    self.collect_array_types_in_stmt(s, seen);
+                }
+                self.var_scopes.pop();
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_array_types_in_expr(scrutinee, seen);
+                for arm in arms {
+                    self.var_scopes.push(HashMap::new());
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(pty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                            .cloned()
+                        {
+                            let rty = self.resolve_type(&pty);
+                            if let Some(top) = self.var_scopes.last_mut() {
+                                top.insert(binding.clone(), rty);
+                            }
+                        }
+                    }
+                    for s in &arm.body.stmts {
+                        self.collect_array_types_in_stmt(s, seen);
+                    }
+                    self.var_scopes.pop();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.collect_array_types_in_block(try_block, seen);
+                if let Some(cb) = catch_block {
+                    self.var_scopes.push(HashMap::new());
+                    if let Some(binding) = catch_binding {
+                        if let Some(top) = self.var_scopes.last_mut() {
+                            top.insert(binding.clone(), Type::String);
+                        }
+                    }
+                    for s in &cb.stmts {
+                        self.collect_array_types_in_stmt(s, seen);
+                    }
+                    self.var_scopes.pop();
+                }
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.collect_array_types_in_expr(e, seen);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.collect_array_types_in_expr(e, seen);
+                }
+            }
+            Stmt::Expr { expr, .. } => self.collect_array_types_in_expr(expr, seen),
+        }
+    }
+
+    fn collect_array_types_in_expr(&mut self, expr: &Expr, seen: &mut HashSet<String>) {
+        match expr {
+            Expr::ArrayLit { elements, .. } => {
+                for e in elements {
+                    self.collect_array_types_in_expr(e, seen);
+                }
+                if let Some(t) = self.infer_expr_type(expr) {
+                    self.register_array_type_in_ty(&t, seen);
+                }
+            }
+            Expr::ArrayRepeat { value, .. } => {
+                self.collect_array_types_in_expr(value, seen);
+                if let Some(t) = self.infer_expr_type(expr) {
+                    self.register_array_type_in_ty(&t, seen);
+                }
+            }
+            Expr::ListNew {
+                elem_ty: Some(t), ..
+            } => {
+                self.register_array_type_in_ty(t, seen);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, val, _) in fields {
+                    self.collect_array_types_in_expr(val, seen);
+                }
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::Alive { target: operand, .. }
+            | Expr::FieldAccess {
+                object: operand, ..
+            } => self.collect_array_types_in_expr(operand, seen),
+            Expr::Binary { left, right, .. } => {
+                self.collect_array_types_in_expr(left, seen);
+                self.collect_array_types_in_expr(right, seen);
+            }
+            Expr::Index { object, index, .. } => {
+                self.collect_array_types_in_expr(object, seen);
+                self.collect_array_types_in_expr(index, seen);
+            }
+            Expr::Call { callee, args, .. } => {
+                self.collect_array_types_in_expr(callee, seen);
+                for a in args {
+                    self.collect_array_types_in_expr(a, seen);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::Ident(_, _)
+            | Expr::ListNew { elem_ty: None, .. } => {}
+        }
+    }
+
+    fn emit_single_array_runtime(&mut self, elem_ty: &Type, len: usize) {
+        let suffix = c_type_suffix(elem_ty, &self.const_int_values);
+        let c_elem = self.c_type(elem_ty);
+        let _ = writeln!(self.out, "typedef struct {{");
+        let _ = writeln!(self.out, "    {c_elem} data[{len}];");
+        let _ = writeln!(self.out, "}} AwareArray_{suffix}_{len};\n");
+
+        let _ = writeln!(
+            self.out,
+            "static inline AwareArray_{suffix}_{len} aware_arr_repeat_{suffix}_{len}({c_elem} val) {{"
+        );
+        let _ = writeln!(self.out, "    AwareArray_{suffix}_{len} arr;");
+        let _ = writeln!(self.out, "    for (size_t i = 0u; i < {len}u; ++i) {{");
+        let _ = writeln!(self.out, "        arr.data[i] = val;");
+        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "    return arr;");
+        let _ = writeln!(self.out, "}}\n");
+    }
+
+    fn emit_primitive_arrays_and_lists(
+        &mut self,
+        emitted_arrays: &mut HashSet<String>,
+        emitted_lists: &mut HashSet<String>,
+    ) {
+        let arrs: Vec<(Type, usize)> = self
+            .array_types
+            .iter()
+            .filter(|(t, _)| !self.type_references_user_def(t))
+            .cloned()
+            .collect();
+        for (elem_ty, len) in arrs {
+            self.emit_container_deps(&elem_ty, emitted_arrays, emitted_lists);
+            let key = format!("{}_{}", c_type_suffix(&elem_ty, &self.const_int_values), len);
+            if emitted_arrays.insert(key) {
+                self.emit_single_array_runtime(&elem_ty, len);
+            }
+        }
+
+        let lists: Vec<Type> = self
+            .list_elem_types
+            .iter()
+            .filter(|t| !self.type_references_user_def(t))
+            .cloned()
+            .collect();
+        for elem_ty in lists {
+            self.emit_container_deps(&elem_ty, emitted_arrays, emitted_lists);
+            let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
+            if emitted_lists.insert(suffix) {
+                self.emit_single_list_runtime(&elem_ty);
+            }
+        }
+    }
+
+    fn emit_container_deps(
+        &mut self,
+        ty: &Type,
+        emitted_arrays: &mut HashSet<String>,
+        emitted_lists: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Array(inner, len) => {
+                self.emit_container_deps(inner, emitted_arrays, emitted_lists);
+                let n = self.resolve_array_len(len);
+                let key = format!("{}_{}", c_type_suffix(inner, &self.const_int_values), n);
+                if emitted_arrays.insert(key) {
+                    self.emit_single_array_runtime(inner, n);
+                }
+            }
+            Type::List(inner) => {
+                self.emit_container_deps(inner, emitted_arrays, emitted_lists);
+                let suffix = c_type_suffix(inner, &self.const_int_values);
+                if emitted_lists.insert(suffix) {
+                    self.emit_single_list_runtime(inner);
+                }
+            }
+            _ => {}
         }
     }
 
     /// Emits all user-defined stack-allocated value `struct`s and tagged-union
     /// `enum`s in topological dependency order (before SoA tables and function
-    /// prototypes) so nested structs/enums compile cleanly in C11 regardless of
-    /// declaration order. Returns the set of `List<UserDef>` suffixes already emitted.
-    fn emit_user_structs_and_enums(&mut self) -> HashSet<String> {
-        let mut emitted_lists: HashSet<String> = HashSet::new();
+    /// prototypes) so nested structs/enums/arrays compile cleanly in C11 regardless of
+    /// declaration order.
+    fn emit_user_structs_and_enums(
+        &mut self,
+        emitted_arrays: &mut HashSet<String>,
+        emitted_lists: &mut HashSet<String>,
+    ) {
         if self.user_structs.is_empty() && self.user_enums.is_empty() {
-            return emitted_lists;
+            return;
         }
         self.out
             .push_str("/* === Stage 4.3c: User-Defined Stack Value Structs & Tagged-Union Enums === */\n");
@@ -1467,7 +1879,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 &enum_map,
                 &mut emitted_types,
                 &mut visiting,
-                &mut emitted_lists,
+                emitted_arrays,
+                emitted_lists,
             );
         }
 
@@ -1480,13 +1893,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 &enum_map,
                 &mut emitted_types,
                 &mut visiting,
-                &mut emitted_lists,
+                emitted_arrays,
+                emitted_lists,
             );
         }
-
-        emitted_lists
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_type_dependencies_topo(
         &mut self,
         ty: &Type,
@@ -1494,6 +1907,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         enum_map: &HashMap<String, &'a EnumDecl>,
         emitted_types: &mut HashSet<String>,
         visiting: &mut HashSet<String>,
+        emitted_arrays: &mut HashSet<String>,
         emitted_lists: &mut HashSet<String>,
     ) {
         match ty {
@@ -1505,8 +1919,25 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         enum_map,
                         emitted_types,
                         visiting,
+                        emitted_arrays,
                         emitted_lists,
                     );
+                }
+            }
+            Type::Array(inner, len) => {
+                self.emit_type_dependencies_topo(
+                    inner,
+                    struct_map,
+                    enum_map,
+                    emitted_types,
+                    visiting,
+                    emitted_arrays,
+                    emitted_lists,
+                );
+                let n = self.resolve_array_len(len);
+                let key = format!("{}_{}", c_type_suffix(inner, &self.const_int_values), n);
+                if emitted_arrays.insert(key) {
+                    self.emit_single_array_runtime(inner, n);
                 }
             }
             Type::List(inner) => {
@@ -1516,19 +1947,19 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     enum_map,
                     emitted_types,
                     visiting,
+                    emitted_arrays,
                     emitted_lists,
                 );
-                if self.type_references_user_def(inner) {
-                    let suffix = c_list_suffix(inner);
-                    if emitted_lists.insert(suffix) {
-                        self.emit_single_list_runtime(inner);
-                    }
+                let suffix = c_type_suffix(inner, &self.const_int_values);
+                if emitted_lists.insert(suffix) {
+                    self.emit_single_list_runtime(inner);
                 }
             }
             _ => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_user_type_topo(
         &mut self,
         name: &str,
@@ -1536,6 +1967,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         enum_map: &HashMap<String, &'a EnumDecl>,
         emitted_types: &mut HashSet<String>,
         visiting: &mut HashSet<String>,
+        emitted_arrays: &mut HashSet<String>,
         emitted_lists: &mut HashSet<String>,
     ) {
         if emitted_types.contains(name) || !visiting.insert(name.to_string()) {
@@ -1550,6 +1982,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     enum_map,
                     emitted_types,
                     visiting,
+                    emitted_arrays,
                     emitted_lists,
                 );
             }
@@ -1572,6 +2005,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         enum_map,
                         emitted_types,
                         visiting,
+                        emitted_arrays,
                         emitted_lists,
                     );
                 }
@@ -1599,40 +2033,85 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             }
             let _ = writeln!(self.out, "    }} payload;");
             let _ = writeln!(self.out, "}} AwareEnum_{};\n", e.name);
+
+            // Emit type-safe equality helper for `==` / `!=` on enum values.
+            let has_payload = e.variants.iter().any(|v| v.payload.is_some());
+            let _ = writeln!(
+                self.out,
+                "static inline bool aware_enum_eq_{0}(AwareEnum_{0} a, AwareEnum_{0} b) {{",
+                e.name
+            );
+            if !has_payload {
+                let _ = writeln!(self.out, "    return a.tag == b.tag;");
+            } else {
+                let _ = writeln!(self.out, "    if (a.tag != b.tag) {{ return false; }}");
+                let _ = writeln!(self.out, "    switch (a.tag) {{");
+                for v in &e.variants {
+                    if let Some(pty) = &v.payload {
+                        let cmp = match pty {
+                            Type::String => {
+                                format!("aware_str_eq(a.payload.v_{0}, b.payload.v_{0})", v.name)
+                            }
+                            Type::Int | Type::Float | Type::Bool => {
+                                format!("a.payload.v_{0} == b.payload.v_{0}", v.name)
+                            }
+                            Type::Named(n) if self.enum_names.contains(n) => {
+                                format!("aware_enum_eq_{n}(a.payload.v_{0}, b.payload.v_{0})", v.name)
+                            }
+                            _ => format!(
+                                "memcmp(&a.payload.v_{0}, &b.payload.v_{0}, sizeof(a.payload.v_{0})) == 0",
+                                v.name
+                            ),
+                        };
+                        let _ = writeln!(
+                            self.out,
+                            "        case AWARE_TAG_{}_{}: return {cmp};",
+                            e.name, v.name
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "        case AWARE_TAG_{}_{}: return true;",
+                            e.name, v.name
+                        );
+                    }
+                }
+                let _ = writeln!(self.out, "        default: return true;");
+                let _ = writeln!(self.out, "    }}");
+            }
+            let _ = writeln!(self.out, "}}\n");
         }
 
         visiting.remove(name);
         emitted_types.insert(name.to_string());
     }
 
-    fn emit_list_runtime_filtered(&mut self, user_defs_only: bool) {
-        let elem_types: Vec<Type> = self
-            .list_elem_types
-            .iter()
-            .filter(|t| self.type_references_user_def(t) == user_defs_only)
-            .cloned()
-            .collect();
-        for elem_ty in elem_types {
-            self.emit_single_list_runtime(&elem_ty);
+    fn emit_remaining_arrays_and_lists(
+        &mut self,
+        emitted_arrays: &mut HashSet<String>,
+        emitted_lists: &mut HashSet<String>,
+    ) {
+        let arrs: Vec<(Type, usize)> = self.array_types.clone();
+        for (elem_ty, len) in arrs {
+            self.emit_container_deps(&elem_ty, emitted_arrays, emitted_lists);
+            let key = format!("{}_{}", c_type_suffix(&elem_ty, &self.const_int_values), len);
+            if emitted_arrays.insert(key) {
+                self.emit_single_array_runtime(&elem_ty, len);
+            }
         }
-    }
 
-    fn emit_list_runtime_remaining_user_defs(&mut self, already_emitted: &HashSet<String>) {
-        let elem_types: Vec<Type> = self
-            .list_elem_types
-            .iter()
-            .filter(|t| {
-                self.type_references_user_def(t) && !already_emitted.contains(&c_list_suffix(t))
-            })
-            .cloned()
-            .collect();
-        for elem_ty in elem_types {
-            self.emit_single_list_runtime(&elem_ty);
+        let lists: Vec<Type> = self.list_elem_types.clone();
+        for elem_ty in lists {
+            self.emit_container_deps(&elem_ty, emitted_arrays, emitted_lists);
+            let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
+            if emitted_lists.insert(suffix) {
+                self.emit_single_list_runtime(&elem_ty);
+            }
         }
     }
 
     fn emit_single_list_runtime(&mut self, elem_ty: &Type) {
-        let suffix = c_list_suffix(elem_ty);
+        let suffix = c_type_suffix(elem_ty, &self.const_int_values);
         let c_elem = self.c_type(elem_ty);
         let display_ty = elem_ty.to_string();
 
@@ -2025,7 +2504,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 name, ty, value, ..
             } => {
                 let resolved_ty = ty
-                    .clone()
+                    .as_ref()
+                    .map(|t| self.resolve_type(t))
                     .or_else(|| self.infer_expr_type(value))
                     .ok_or_else(|| CodegenError {
                         message: format!("could not infer C type for local variable '{name}'"),
@@ -2033,7 +2513,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 let c_ty = self.c_type(&resolved_ty);
                 let val_code = if let Expr::ListNew { .. } = value {
                     if let Type::List(inner) = &resolved_ty {
-                        format!("aware_list_{}_new()", c_list_suffix(inner))
+                        format!(
+                            "aware_list_{}_new()",
+                            c_type_suffix(inner, &self.const_int_values)
+                        )
                     } else {
                         return Err(CodegenError {
                             message: format!(
@@ -2535,11 +3018,41 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 }
             }
             Expr::ListNew { elem_ty, .. } => match elem_ty {
-                Some(inner) => Ok(format!("aware_list_{}_new()", c_list_suffix(inner))),
+                Some(inner) => Ok(format!(
+                    "aware_list_{}_new()",
+                    c_type_suffix(inner, &self.const_int_values)
+                )),
                 None => Err(CodegenError {
                     message: "untyped 'List.new()' requires a 'List<T>' type annotation or 'List<T>.new()'".to_string(),
                 }),
             },
+            Expr::ArrayLit { elements, .. } => {
+                let elem_ty = elements
+                    .first()
+                    .and_then(|e| self.infer_expr_type(e))
+                    .ok_or_else(|| CodegenError {
+                        message: "could not infer element type for array literal".to_string(),
+                    })?;
+                let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
+                let len = elements.len();
+                let mut parts = Vec::with_capacity(len);
+                for elem in elements {
+                    parts.push(self.emit_expr(elem)?);
+                }
+                Ok(format!(
+                    "((AwareArray_{suffix}_{len}){{ .data = {{ {} }} }})",
+                    parts.join(", ")
+                ))
+            }
+            Expr::ArrayRepeat { value, len, .. } => {
+                let elem_ty = self.infer_expr_type(value).ok_or_else(|| CodegenError {
+                    message: "could not infer element type for array repeat literal".to_string(),
+                })?;
+                let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
+                let n = self.resolve_array_len(len);
+                let val_code = self.emit_expr(value)?;
+                Ok(format!("aware_arr_repeat_{suffix}_{n}({val_code})"))
+            }
             Expr::StructLit { name, fields, .. } => {
                 let mut inits = Vec::with_capacity(fields.len());
                 for (fname, fexpr, _) in fields {
@@ -2581,8 +3094,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             } => {
                 let l = self.emit_expr(left)?;
                 let r = self.emit_expr(right)?;
-                let is_str = matches!(self.infer_expr_type(left), Some(Type::String))
-                    || matches!(self.infer_expr_type(right), Some(Type::String));
+                let lt = self.infer_expr_type(left);
+                let rt = self.infer_expr_type(right);
+                let is_str = matches!(lt, Some(Type::String)) || matches!(rt, Some(Type::String));
 
                 if is_str {
                     match op {
@@ -2593,15 +3107,32 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     }
                 }
 
+                if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                    if let Some(Type::Named(ename)) = lt.as_ref().or(rt.as_ref()) {
+                        if self.enum_names.contains(ename) {
+                            return match op {
+                                BinaryOp::Eq => Ok(format!("aware_enum_eq_{ename}({l}, {r})")),
+                                BinaryOp::Neq => Ok(format!("(!aware_enum_eq_{ename}({l}, {r}))")),
+                                _ => unreachable!(),
+                            };
+                        }
+                    }
+                }
+
                 let sym = match op {
                     BinaryOp::Or => "||",
                     BinaryOp::And => "&&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^",
+                    BinaryOp::BitAnd => "&",
                     BinaryOp::Eq => "==",
                     BinaryOp::Neq => "!=",
                     BinaryOp::Lt => "<",
                     BinaryOp::LtEq => "<=",
                     BinaryOp::Gt => ">",
                     BinaryOp::GtEq => ">=",
+                    BinaryOp::Shl => "<<",
+                    BinaryOp::Shr => ">>",
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Mul => "*",
@@ -2653,7 +3184,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
                     // Dynamic List<T> method lowering
                     if let Some(Type::List(elem_ty)) = self.infer_expr_type(object) {
-                        let suffix = c_list_suffix(&elem_ty);
+                        let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
                         let recv = self.emit_expr(object)?;
                         return match field.as_str() {
                             "push" => {
@@ -2788,7 +3319,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 field,
                 span,
             } => match object.as_ref() {
-                // `Position[idx].x` -> `aware_soa_Position.f_x[...]`
+                // `Position[idx].x` -> `aware_soa_Position.f_x[...]` or `pts[idx].x` -> `(pts.data[...]).f_x`
                 Expr::Index {
                     object: arr, index, ..
                 } => {
@@ -2803,6 +3334,12 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                 format!("(size_t)({idx_code})")
                             };
                             return Ok(format!("aware_soa_{comp}.f_{field}[{idx_expr}]"));
+                        }
+                    }
+                    if let Some(Type::Named(sname)) = self.infer_expr_type(object) {
+                        if self.struct_names.contains(&sname) {
+                            let obj_code = self.emit_expr(object)?;
+                            return Ok(format!("({obj_code}).f_{field}"));
                         }
                     }
                     Err(CodegenError {
@@ -2854,10 +3391,22 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     })
                 }
             },
-            Expr::Index { object, index, .. } => {
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => {
                 let obj = self.emit_expr(object)?;
                 let idx = self.emit_expr(index)?;
-                Ok(format!("{obj}[(size_t)({idx})]"))
+                if let Some(Type::Array(_, len)) = self.infer_expr_type(object) {
+                    let n = self.resolve_array_len(&len);
+                    Ok(format!(
+                        "({obj}).data[aware_arr_idx({idx}, {n}u, {})]",
+                        span.line
+                    ))
+                } else {
+                    Ok(format!("{obj}[(size_t)({idx})]"))
+                }
             }
         }
     }
@@ -2937,7 +3486,15 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Type::Bool => "bool".to_string(),
             Type::String => "AwareString".to_string(),
             Type::Void => "void".to_string(),
-            Type::List(inner) => format!("AwareList_{}", c_list_suffix(inner)),
+            Type::List(inner) => format!(
+                "AwareList_{}",
+                c_type_suffix(inner, &self.const_int_values)
+            ),
+            Type::Array(inner, len) => format!(
+                "AwareArray_{}_{}",
+                c_type_suffix(inner, &self.const_int_values),
+                self.resolve_array_len(len)
+            ),
             Type::Named(name) => {
                 if self.lease_names.contains(name) {
                     format!("AwareLeaseHandle_{name}")
@@ -2959,7 +3516,15 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Type::Bool => "false".to_string(),
             Type::String => "aware_str(\"\")".to_string(),
             Type::Void => "0".to_string(),
-            Type::List(inner) => format!("aware_list_{}_new()", c_list_suffix(inner)),
+            Type::List(inner) => format!(
+                "aware_list_{}_new()",
+                c_type_suffix(inner, &self.const_int_values)
+            ),
+            Type::Array(inner, len) => format!(
+                "((AwareArray_{}_{}){{ .data = {{ 0 }} }})",
+                c_type_suffix(inner, &self.const_int_values),
+                self.resolve_array_len(len)
+            ),
             Type::Named(name) => {
                 if self.lease_names.contains(name) {
                     format!("(AwareLeaseHandle_{name}){{ .slot = 0u, .gen = 0u }}")
@@ -3005,10 +3570,19 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Expr::FloatLit(_, _) => Some(Type::Float),
             Expr::BoolLit(_, _) | Expr::Alive { .. } => Some(Type::Bool),
             Expr::StringLit(_, _) => Some(Type::String),
-            Expr::Ident(name, _) => self.lookup_var_type(name).cloned(),
+            Expr::Ident(name, _) => self.lookup_var_type(name).map(|t| self.resolve_type(t)),
             Expr::ListNew { elem_ty, .. } => {
-                elem_ty.as_ref().map(|t| Type::List(Box::new(t.clone())))
+                elem_ty
+                    .as_ref()
+                    .map(|t| Type::List(Box::new(self.resolve_type(t))))
             }
+            Expr::ArrayLit { elements, .. } => elements.first().and_then(|e| {
+                self.infer_expr_type(e)
+                    .map(|t| Type::Array(Box::new(t), ArrayLen::Lit(elements.len())))
+            }),
+            Expr::ArrayRepeat { value, len, .. } => self.infer_expr_type(value).map(|t| {
+                Type::Array(Box::new(t), ArrayLen::Lit(self.resolve_array_len(len)))
+            }),
             Expr::StructLit { name, .. } => Some(Type::Named(name.clone())),
             Expr::Unary { op, operand, .. } => match op {
                 UnaryOp::Not => Some(Type::Bool),
@@ -3026,6 +3600,11 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 | BinaryOp::LtEq
                 | BinaryOp::Gt
                 | BinaryOp::GtEq => Some(Type::Bool),
+                BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::BitAnd
+                | BinaryOp::Shl
+                | BinaryOp::Shr => Some(Type::Int),
                 BinaryOp::Add
                 | BinaryOp::Sub
                 | BinaryOp::Mul
@@ -3051,7 +3630,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
-                    _ => self.fn_return_types.get(name).cloned(),
+                    _ => self.fn_return_types.get(name).map(|t| self.resolve_type(t)),
                 },
                 Expr::FieldAccess { object, field, .. } => {
                     if let Expr::Ident(name, _) = object.as_ref() {
@@ -3067,7 +3646,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     }
                     match self.infer_expr_type(object) {
                         Some(Type::List(elem_ty)) => match field.as_str() {
-                            "get" => Some(*elem_ty),
+                            "get" => Some(self.resolve_type(&elem_ty)),
                             "len" => Some(Type::Int),
                             "push" | "set" | "clear" => Some(Type::Void),
                             _ => None,
@@ -3092,41 +3671,44 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         return self
                             .comp_field_types
                             .get(&(name.clone(), field.clone()))
-                            .cloned();
+                            .map(|t| self.resolve_type(t));
                     }
                     if let Some(Type::Named(ty_name)) = self.lookup_var_type(name) {
                         if let Some(ty) = self
                             .comp_field_types
                             .get(&(ty_name.clone(), field.clone()))
                         {
-                            return Some(ty.clone());
+                            return Some(self.resolve_type(ty));
                         }
                         if let Some(ty) = self
                             .struct_field_types
                             .get(&(ty_name.clone(), field.clone()))
                         {
-                            return Some(ty.clone());
+                            return Some(self.resolve_type(ty));
                         }
                     }
                     return None;
                 }
                 if let Expr::Index { object: arr, .. } = object.as_ref() {
                     if let Expr::Ident(comp, _) = arr.as_ref() {
-                        return self
-                            .comp_field_types
-                            .get(&(comp.clone(), field.clone()))
-                            .cloned();
+                        if let Some(ty) = self.comp_field_types.get(&(comp.clone(), field.clone()))
+                        {
+                            return Some(self.resolve_type(ty));
+                        }
                     }
                 }
                 if let Some(Type::Named(sname)) = self.infer_expr_type(object) {
                     return self
                         .struct_field_types
                         .get(&(sname, field.clone()))
-                        .cloned();
+                        .map(|t| self.resolve_type(t));
                 }
                 None
             }
-            Expr::Index { .. } => None,
+            Expr::Index { object, .. } => match self.infer_expr_type(object) {
+                Some(Type::Array(elem_ty, _)) => Some(self.resolve_type(&elem_ty)),
+                _ => None,
+            },
         }
     }
 }
@@ -3173,7 +3755,33 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
     }
 }
 
-fn c_list_suffix(ty: &Type) -> String {
+fn const_int_literal_value(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::IntLit(v, _) => Some(*v),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::IntLit(v, _) => v.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resolve_array_len_map(len: &ArrayLen, const_int_values: &HashMap<String, i64>) -> usize {
+    match len {
+        ArrayLen::Lit(n) => (*n).max(1),
+        ArrayLen::Const(name) => const_int_values
+            .get(name)
+            .copied()
+            .filter(|&v| v > 0)
+            .unwrap_or(1) as usize,
+    }
+}
+
+fn c_type_suffix(ty: &Type, const_int_values: &HashMap<String, i64>) -> String {
     match ty {
         Type::Int => "Int".to_string(),
         Type::Float => "Float".to_string(),
@@ -3181,23 +3789,39 @@ fn c_list_suffix(ty: &Type) -> String {
         Type::String => "String".to_string(),
         Type::Void => "Void".to_string(),
         Type::Named(name) => name.clone(),
-        Type::List(inner) => format!("List_{}", c_list_suffix(inner)),
+        Type::List(inner) => format!("List_{}", c_type_suffix(inner, const_int_values)),
+        Type::Array(inner, len) => format!(
+            "Arr_{}_{}",
+            c_type_suffix(inner, const_int_values),
+            resolve_array_len_map(len, const_int_values)
+        ),
     }
 }
 
-fn register_list_type(ty: &Type, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
-    if let Type::List(inner) = ty {
-        // Register nested inner list types first so C typedefs appear in dependency order.
-        register_list_type(inner, seen, out);
-        let suffix = c_list_suffix(inner);
-        if seen.insert(suffix) {
-            out.push((**inner).clone());
+fn register_list_type(
+    ty: &Type,
+    const_int_values: &HashMap<String, i64>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Type>,
+) {
+    match ty {
+        Type::List(inner) => {
+            register_list_type(inner, const_int_values, seen, out);
+            let suffix = c_type_suffix(inner, const_int_values);
+            if seen.insert(suffix) {
+                out.push((**inner).clone());
+            }
         }
+        Type::Array(inner, _) => {
+            register_list_type(inner, const_int_values, seen, out);
+        }
+        _ => {}
     }
 }
 
 fn collect_list_types_in_program(
     program: &Program,
+    const_int_values: &HashMap<String, i64>,
     seen: &mut HashSet<String>,
     out: &mut Vec<Type>,
 ) {
@@ -3206,55 +3830,65 @@ fn collect_list_types_in_program(
             Item::Import(_) | Item::Const(_) => {}
             Item::Component(c) | Item::LeaseComponent(c) => {
                 for f in &c.fields {
-                    register_list_type(&f.ty, seen, out);
+                    register_list_type(&f.ty, const_int_values, seen, out);
                 }
             }
             Item::Struct(s) => {
                 for f in &s.fields {
-                    register_list_type(&f.ty, seen, out);
+                    register_list_type(&f.ty, const_int_values, seen, out);
                 }
             }
             Item::Enum(e) => {
                 for v in &e.variants {
                     if let Some(pty) = &v.payload {
-                        register_list_type(pty, seen, out);
+                        register_list_type(pty, const_int_values, seen, out);
                     }
                 }
             }
             Item::ExternFn(e) => {
                 for p in &e.params {
-                    register_list_type(&p.ty, seen, out);
+                    register_list_type(&p.ty, const_int_values, seen, out);
                 }
-                register_list_type(&e.return_type, seen, out);
+                register_list_type(&e.return_type, const_int_values, seen, out);
             }
             Item::Fn(f) => {
                 for p in &f.params {
-                    register_list_type(&p.ty, seen, out);
+                    register_list_type(&p.ty, const_int_values, seen, out);
                 }
-                register_list_type(&f.return_type, seen, out);
-                collect_list_types_in_block(&f.body, seen, out);
+                register_list_type(&f.return_type, const_int_values, seen, out);
+                collect_list_types_in_block(&f.body, const_int_values, seen, out);
             }
         }
     }
 }
 
-fn collect_list_types_in_block(block: &Block, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+fn collect_list_types_in_block(
+    block: &Block,
+    const_int_values: &HashMap<String, i64>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Type>,
+) {
     for stmt in &block.stmts {
-        collect_list_types_in_stmt(stmt, seen, out);
+        collect_list_types_in_stmt(stmt, const_int_values, seen, out);
     }
 }
 
-fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+fn collect_list_types_in_stmt(
+    stmt: &Stmt,
+    const_int_values: &HashMap<String, i64>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Type>,
+) {
     match stmt {
         Stmt::Let { ty, value, .. } => {
             if let Some(t) = ty {
-                register_list_type(t, seen, out);
+                register_list_type(t, const_int_values, seen, out);
             }
-            collect_list_types_in_expr(value, seen, out);
+            collect_list_types_in_expr(value, const_int_values, seen, out);
         }
         Stmt::Assign { target, value, .. } => {
-            collect_list_types_in_expr(target, seen, out);
-            collect_list_types_in_expr(value, seen, out);
+            collect_list_types_in_expr(target, const_int_values, seen, out);
+            collect_list_types_in_expr(value, const_int_values, seen, out);
         }
         Stmt::IfAlive {
             target,
@@ -3262,9 +3896,9 @@ fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut
             else_branch,
             ..
         } => {
-            collect_list_types_in_expr(target, seen, out);
-            collect_list_types_in_block(then_branch, seen, out);
-            collect_list_types_in_block(else_branch, seen, out);
+            collect_list_types_in_expr(target, const_int_values, seen, out);
+            collect_list_types_in_block(then_branch, const_int_values, seen, out);
+            collect_list_types_in_block(else_branch, const_int_values, seen, out);
         }
         Stmt::If {
             condition,
@@ -3272,34 +3906,38 @@ fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut
             else_branch,
             ..
         } => {
-            collect_list_types_in_expr(condition, seen, out);
-            collect_list_types_in_block(then_branch, seen, out);
+            collect_list_types_in_expr(condition, const_int_values, seen, out);
+            collect_list_types_in_block(then_branch, const_int_values, seen, out);
             if let Some(eb) = else_branch {
                 match eb {
-                    ElseBranch::Block(b) => collect_list_types_in_block(b, seen, out),
-                    ElseBranch::If(nested) => collect_list_types_in_stmt(nested, seen, out),
+                    ElseBranch::Block(b) => {
+                        collect_list_types_in_block(b, const_int_values, seen, out)
+                    }
+                    ElseBranch::If(nested) => {
+                        collect_list_types_in_stmt(nested, const_int_values, seen, out)
+                    }
                 }
             }
         }
         Stmt::While {
             condition, body, ..
         } => {
-            collect_list_types_in_expr(condition, seen, out);
-            collect_list_types_in_block(body, seen, out);
+            collect_list_types_in_expr(condition, const_int_values, seen, out);
+            collect_list_types_in_block(body, const_int_values, seen, out);
         }
         Stmt::ForRange {
             start, end, body, ..
         } => {
-            collect_list_types_in_expr(start, seen, out);
-            collect_list_types_in_expr(end, seen, out);
-            collect_list_types_in_block(body, seen, out);
+            collect_list_types_in_expr(start, const_int_values, seen, out);
+            collect_list_types_in_expr(end, const_int_values, seen, out);
+            collect_list_types_in_block(body, const_int_values, seen, out);
         }
         Stmt::Match {
             scrutinee, arms, ..
         } => {
-            collect_list_types_in_expr(scrutinee, seen, out);
+            collect_list_types_in_expr(scrutinee, const_int_values, seen, out);
             for arm in arms {
-                collect_list_types_in_block(&arm.body, seen, out);
+                collect_list_types_in_block(&arm.body, const_int_values, seen, out);
             }
         }
         Stmt::TryCatch {
@@ -3307,56 +3945,71 @@ fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut
             catch_block,
             ..
         } => {
-            collect_list_types_in_block(try_block, seen, out);
+            collect_list_types_in_block(try_block, const_int_values, seen, out);
             if let Some(cb) = catch_block {
-                collect_list_types_in_block(cb, seen, out);
+                collect_list_types_in_block(cb, const_int_values, seen, out);
             }
         }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
-                collect_list_types_in_expr(e, seen, out);
+                collect_list_types_in_expr(e, const_int_values, seen, out);
             }
         }
         Stmt::Break { .. } | Stmt::Continue { .. } => {}
         Stmt::Fail { message, .. } => {
             if let Some(e) = message {
-                collect_list_types_in_expr(e, seen, out);
+                collect_list_types_in_expr(e, const_int_values, seen, out);
             }
         }
-        Stmt::Expr { expr, .. } => collect_list_types_in_expr(expr, seen, out),
+        Stmt::Expr { expr, .. } => collect_list_types_in_expr(expr, const_int_values, seen, out),
     }
 }
 
-fn collect_list_types_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<Type>) {
+fn collect_list_types_in_expr(
+    expr: &Expr,
+    const_int_values: &HashMap<String, i64>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Type>,
+) {
     match expr {
         Expr::ListNew {
             elem_ty: Some(t), ..
         } => {
-            register_list_type(&Type::List(Box::new(t.clone())), seen, out);
+            register_list_type(&Type::List(Box::new(t.clone())), const_int_values, seen, out);
+        }
+        Expr::ArrayLit { elements, .. } => {
+            for e in elements {
+                collect_list_types_in_expr(e, const_int_values, seen, out);
+            }
+        }
+        Expr::ArrayRepeat { value, .. } => {
+            collect_list_types_in_expr(value, const_int_values, seen, out);
         }
         Expr::Unary { operand, .. }
         | Expr::Cast { expr: operand, .. }
         | Expr::Alive { target: operand, .. } => {
-            collect_list_types_in_expr(operand, seen, out);
+            collect_list_types_in_expr(operand, const_int_values, seen, out);
         }
         Expr::Binary { left, right, .. } => {
-            collect_list_types_in_expr(left, seen, out);
-            collect_list_types_in_expr(right, seen, out);
+            collect_list_types_in_expr(left, const_int_values, seen, out);
+            collect_list_types_in_expr(right, const_int_values, seen, out);
         }
         Expr::Call { callee, args, .. } => {
-            collect_list_types_in_expr(callee, seen, out);
+            collect_list_types_in_expr(callee, const_int_values, seen, out);
             for arg in args {
-                collect_list_types_in_expr(arg, seen, out);
+                collect_list_types_in_expr(arg, const_int_values, seen, out);
             }
         }
-        Expr::FieldAccess { object, .. } => collect_list_types_in_expr(object, seen, out),
+        Expr::FieldAccess { object, .. } => {
+            collect_list_types_in_expr(object, const_int_values, seen, out)
+        }
         Expr::Index { object, index, .. } => {
-            collect_list_types_in_expr(object, seen, out);
-            collect_list_types_in_expr(index, seen, out);
+            collect_list_types_in_expr(object, const_int_values, seen, out);
+            collect_list_types_in_expr(index, const_int_values, seen, out);
         }
         Expr::StructLit { fields, .. } => {
             for (_, val, _) in fields {
-                collect_list_types_in_expr(val, seen, out);
+                collect_list_types_in_expr(val, const_int_values, seen, out);
             }
         }
         Expr::IntLit(_, _)
@@ -4641,6 +5294,114 @@ mod tests {
         assert!(
             stdout.contains("[aware] struct_total: 44"),
             "expected struct_total: 44, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_fixed_stack_arrays_bitwise_ops_and_enum_coloncolon() {
+        let (lock, bridge_mods) = bridge_fixture();
+        let src = r#"
+            const N: Int = 4;
+
+            enum Op {
+                Add,
+                Xor,
+                Scale(Int),
+            }
+
+            struct Frame {
+                pts: [Vec2; 2],
+                flags: [Int; N],
+            }
+
+            struct Vec2 {
+                x: Float,
+                y: Float,
+            }
+
+            fn bump_all(vals: [Int; N]) -> [Int; N] r [] w [] {
+                let mut out = vals;
+                for i in 0..N {
+                    out[i] += 1;
+                }
+                return out;
+            }
+
+            fn apply_op(op: Op, a: Int, b: Int) -> Int r [] w [] {
+                if (op == Op::Add) {
+                    return a + b;
+                }
+                match op {
+                    Op::Add => { return a + b; },
+                    Op::Xor => { return a ^ b; },
+                    Op::Scale(k) => { return (a + b) * k; },
+                }
+            }
+
+            fn main() -> Int r [] w [OsConsole] {
+                let mut zeros = [0; N];
+                zeros[0] = 1;
+                let mut frame = Frame {
+                    pts: [Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 3.0, y: 4.0 }],
+                    flags: [zeros[0], 2, 4, 8],
+                };
+                frame.pts[0].x += 4.0;
+                frame.flags = bump_all(frame.flags);
+                frame.flags[3] = frame.flags[3] + 1;
+
+                // flags = [2, 3, 5, 10] -> sum = 20
+                let mut fsum = 0;
+                for i in 0..N {
+                    fsum += frame.flags[i];
+                }
+
+                // Bitwise precedence checks:
+                // 1 << 2 + 1 == 1 << 3 == 8
+                // 1 | 2 & 3 == 1 | 2 == 3
+                // (48 >> 2) ^ 5 == 12 ^ 5 == 9
+                let b1 = 1 << 2 + 1;
+                let b2 = 1 | 2 & 3;
+                let b3 = (48 >> 2) ^ 5;
+                let bit_total = b1 + b2 + b3; // 8 + 3 + 9 = 20
+
+                // Enum :: construction, equality, and match:
+                let r1 = apply_op(Op::Add, 3, 4);        // 7
+                let r2 = apply_op(Op::Xor, 10, 6);       // 12
+                let r3 = apply_op(Op::Scale(2), 2, 3);   // 10
+                let op_sum = r1 + r2 + r3;               // 29
+
+                // pts sum: (5 + 2) + (3 + 4) = 14
+                let pts_sum = (frame.pts[0].x + frame.pts[0].y + frame.pts[1].x + frame.pts[1].y) as Int;
+
+                // Total = 20 + 20 + 29 + 14 = 83
+                os_log("arr_bit_enum", fsum + bit_total + op_sum + pts_sum);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/arr_bit_enum_e2e.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("AwareArray_Int_4"));
+        assert!(c_code.contains("AwareArray_Vec2_2"));
+        assert!(c_code.contains("aware_enum_eq_Op"));
+
+        let bin_path = env::temp_dir().join(format!("awarec_arr_bit_enum_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] arr_bit_enum: 83"),
+            "expected arr_bit_enum: 83, got:\n{stdout}"
         );
     }
 }
