@@ -91,13 +91,24 @@ project/
 
 ### 4.1 `/os_bridge/` Zone
 - **Manifest-Locked (`bridge.lock`):** Every file and exported symbol in `/os_bridge/` must match the entries, `r=[...] w=[...]` permissions, and SHA-256 hashes locked in `bridge.lock` (regenerated via `awarec lock`). Unlisted or modified bridge symbols fail compilation immediately.
-- **Raw C/OS `extern`s Allowed:** Only files inside `/os_bridge/` may declare `extern fn` bindings to OS or C runtime helpers:
+- **Contract-Aware C-FFI `extern fn` Bindings:** Only files inside `/os_bridge/` may declare `extern fn` bindings to OS or C runtime/library functions. `extern fn` declarations support explicit Aware `r [...] w [...]` contracts so C-FFI bindings participate directly in contract enforcement:
   ```aware
   extern fn aware_rt_log(tag: String, code: Int) -> Int;
+  extern fn sdl_poll_quit() -> Int r [Input] w [];
   ```
 - **Inward-Only Call & Import Direction:** Core files outside `/os_bridge/` may import and call approved functions exported from `/os_bridge/`. Files inside `/os_bridge/` **must never** import or call anything outside `/os_bridge/`.
+- **Native Linker Flags & Dependency Checks:** `awarec` supports passing extra linker/compiler flags (`-l<lib>`, `-L<dir>`, `-I<dir>`, `--link-arg <flag>`, `--c-src <file.c>`). When linking SDL3 builds, `awarec` runs a pre-flight check for `gcc` and `<SDL3/SDL.h>` / `libSDL3` and reports an actionable install hint if missing.
 
-### 4.2 Core / `/game/` Zone
+### 4.2 Official SDL3 OS Bridge (`os_bridge/sdl3.aware`)
+Backed by the zero-boilerplate C11 wrapper (`os_bridge/sdl3_bridge.h`, `os_bridge/sdl3_bridge.c`) and linked with `-lSDL3`, the official SDL3 bridge exposes three explicit hardware contracts:
+
+| Contract | Bridge Functions | Description |
+| :--- | :--- | :--- |
+| **`w [Display]`** | `display_open(title, width, height) -> Int`, `display_clear(red, green, blue)`, `display_draw_rect(x, y, width, height, red, green, blue)`, `display_present()`, `display_close()` | Window + hardware-accelerated 2D renderer lifecycle, clearing, filled rectangles, and VSync presentation. |
+| **`r [Input]`** | `input_poll() -> Int`, `input_key_down(scancode) -> Int`, `input_mouse_x() -> Int`, `input_mouse_y() -> Int`, `input_mouse_down(button) -> Int` | Event polling (`1` on quit/close), SDL3 scancode keyboard queries, and mouse coordinates/buttons (`1`=left, `2`=middle, `3`=right). |
+| **`w [Audio]`** | `audio_beep(freq, duration_ms) -> Int`, `audio_play_wav(path) -> Int` | SDL3 audio stream tone synthesis and WAV playback. |
+
+### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.
 - **Mandatory `r [...] w [...]` Contracts:** Every function outside `/os_bridge/` must explicitly declare both `r [...]` (components/resources read) and `w [...]` (components/resources written). The keywords are strictly `r` and `w`:
   ```aware
@@ -155,7 +166,8 @@ try skip (Health) {
 ### Audit & Authoring Rules
 1. **Strict Component Scoping:** Every component listed in `try <policy> (CompA, CompB, ...)` **must** be actively used inside the `try` block AND **must** be permitted by the enclosing function's `r [...]` / `w [...]` signature. Accessing any unlisted component or mutating outer variables/lists/structs inside `try` is a **hard compile error**.
 2. **AI Authoring Rule — Omit `catch` by Default:** **ALWAYS omit `catch` blocks** and rely on the built-in policy (`rollback`, `clamp`, `skip`, or `halt`) unless custom recovery logic that cannot be expressed by a built-in policy is strictly required.
-3. **Non-Empty Custom `catch`:** Whenever an optional `catch { ... }` block *is* provided, it must be non-empty and must mutate/recover at least one listed component or propagate failure via `fail`/`return`.
+3. **AI Authoring Rule — Avoid `try rollback` Inside Loops:** **NEVER generate `try rollback (...)` inside `for` or `while` loops.** Snapshotting component tables on every iteration causes heavy memory copy overhead for large tables. Use `try clamp (...)` or `try skip (...)` inside loops instead (or hoist `try rollback` outside the loop). `awarec` emits a non-blocking compiler performance warning to `stderr` whenever `try rollback` appears inside a loop.
+4. **Non-Empty Custom `catch`:** Whenever an optional `catch { ... }` block *is* provided, it must be non-empty and must mutate/recover at least one listed component or propagate failure via `fail`/`return`.
 
 ---
 
@@ -171,6 +183,10 @@ Aware is engineered so that human and AI-generated code cannot silently accumula
 | **4. Unapproved OS Bridge Calls** | Any `extern` declared outside `/os_bridge/`, any call to an `/os_bridge/` symbol not verified in `bridge.lock` or lacking required `r`/`w` permissions, or any outward import/call from `/os_bridge/`. |
 | **5. Component-Scoped `try` Policy Purity** | Any statement inside `try <policy> (CompA, ...)` touching an unlisted component or mutating outer state; any listed component never used inside the `try` block or not allowed by the enclosing function's `r`/`w` signature; or any empty/no-op custom `catch` block. |
 | **6. Missing `alive()` `else` Branches** | Any `if alive(x) { ... }` missing its mandatory `else { ... }` branch, or any access to a `lease comp` handle outside a live `if alive(x)` guard. |
+
+### Non-Blocking Compiler Warnings
+Stage 3 also runs a non-blocking warning pass (printing `warning: <file>:<line>:<col>: ...` to `stderr` without halting compilation):
+- **Loop Rollback Performance Warning:** Triggered whenever `try rollback (...)` is nested inside a `for` or `while` loop, recommending `skip` or `clamp` for large component tables.
 
 ---
 
@@ -190,7 +206,7 @@ field          := IDENT ":" type ;
 variant_list   := variant ( "," variant )* ","? ;
 variant        := IDENT ( "(" type ")" )? ;
 
-extern_fn_decl := "extern" "fn" IDENT "(" param_list? ")" ( "->" type )? ";"? ;
+extern_fn_decl := "extern" STRING? "fn" IDENT "(" param_list? ")" fn_sig_tail ";"? ;
 fn_decl        := "fn" IDENT "(" param_list? ")" fn_sig_tail block ;
 fn_sig_tail    := ( "->" type )? contract* ( "->" type )? ;
 contract       := ( "r" | "w" ) "[" ident_list? "]" ;

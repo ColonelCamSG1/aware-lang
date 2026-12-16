@@ -74,6 +74,10 @@ pub struct ExternFnDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Type,
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+    pub has_reads_clause: bool,
+    pub has_writes_clause: bool,
     pub span: Span,
 }
 
@@ -524,13 +528,42 @@ impl Parser {
             .expect(&TokenKind::RParen, "expected ')' after parameter list")?
             .span;
 
-        let return_type = if self.eat(&TokenKind::Arrow) {
-            let (ty, ty_span) = self.parse_type()?;
-            end_span = ty_span;
-            ty
-        } else {
-            Type::Void
-        };
+        let mut return_type: Option<Type> = None;
+        let mut reads: Vec<String> = Vec::new();
+        let mut writes: Vec<String> = Vec::new();
+        let mut has_reads_clause = false;
+        let mut has_writes_clause = false;
+
+        loop {
+            match self.peek_kind() {
+                TokenKind::Arrow => {
+                    if return_type.is_some() {
+                        return Err(self.error_here("duplicate return type annotation"));
+                    }
+                    self.advance();
+                    let (ty, ty_span) = self.parse_type()?;
+                    end_span = ty_span;
+                    return_type = Some(ty);
+                }
+                TokenKind::R => {
+                    if has_reads_clause {
+                        return Err(self.error_here("duplicate 'r' contract clause"));
+                    }
+                    has_reads_clause = true;
+                    reads = self.parse_contract_list(TokenKind::R)?;
+                    end_span = self.tokens[self.pos.saturating_sub(1)].span;
+                }
+                TokenKind::W => {
+                    if has_writes_clause {
+                        return Err(self.error_here("duplicate 'w' contract clause"));
+                    }
+                    has_writes_clause = true;
+                    writes = self.parse_contract_list(TokenKind::W)?;
+                    end_span = self.tokens[self.pos.saturating_sub(1)].span;
+                }
+                _ => break,
+            }
+        }
 
         if let Some(semi) = self.eat_token(&TokenKind::Semicolon) {
             end_span = semi.span;
@@ -540,7 +573,11 @@ impl Parser {
             abi,
             name,
             params,
-            return_type,
+            return_type: return_type.unwrap_or(Type::Void),
+            reads,
+            writes,
+            has_reads_clause,
+            has_writes_clause,
             span: start_span.merge(end_span),
         })
     }
@@ -1601,5 +1638,37 @@ mod tests {
             &prog.items[1],
             Item::Import(imp) if imp.path == "os_bridge/proc.aware"
         ));
+    }
+
+    #[test]
+    fn parses_extern_fn_with_explicit_rw_contracts() {
+        let src = r#"
+            extern fn sdl_poll_quit() -> Int r [Input] w [];
+            extern fn display_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
+            extern fn raw_helper(x: Int) -> Int;
+        "#;
+        let prog = parse_src(src).expect("should parse contract-annotated extern fns");
+        assert_eq!(prog.items.len(), 3);
+        if let Item::ExternFn(ext) = &prog.items[0] {
+            assert_eq!(ext.name, "sdl_poll_quit");
+            assert_eq!(ext.return_type, Type::Int);
+            assert!(ext.has_reads_clause && ext.has_writes_clause);
+            assert_eq!(ext.reads, vec!["Input"]);
+            assert!(ext.writes.is_empty());
+        } else {
+            panic!("expected ExternFn");
+        }
+        if let Item::ExternFn(ext) = &prog.items[1] {
+            assert_eq!(ext.name, "display_open");
+            assert!(ext.reads.is_empty());
+            assert_eq!(ext.writes, vec!["Display"]);
+        } else {
+            panic!("expected ExternFn");
+        }
+        if let Item::ExternFn(ext) = &prog.items[2] {
+            assert!(!ext.has_reads_clause && !ext.has_writes_clause);
+        } else {
+            panic!("expected ExternFn");
+        }
     }
 }

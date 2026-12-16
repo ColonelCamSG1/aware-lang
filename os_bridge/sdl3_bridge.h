@@ -1,0 +1,44 @@
+/* Aware Official SDL3 OS Bridge Header (Zone 1)
+ * Thin, zero-boilerplate C11 wrapper around <SDL3/SDL.h> for Display, Input, and Audio.
+ */
+#ifndef AWARE_SDL3_BRIDGE_H
+#define AWARE_SDL3_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef AWARE_STRING_DEFINED
+#define AWARE_STRING_DEFINED
+typedef struct {
+    const char *ptr;
+    size_t len;
+} AwareString;
+#endif
+
+/* Display (w [Display]) */
+int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height);
+void aware_sdl_display_clear(int64_t red, int64_t green, int64_t blue);
+void aware_sdl_display_draw_rect(
+    int64_t x,
+    int64_t y,
+    int64_t width,
+    int64_t height,
+    int64_t red,
+    int64_t green,
+    int64_t blue
+);
+void aware_sdl_display_present(void);
+void aware_sdl_display_close(void);
+
+/* Input (r [Input]) */
+int64_t aware_sdl_input_poll(void);
+int64_t aware_sdl_input_key_down(int64_t scancode);
+int64_t aware_sdl_input_mouse_x(void);
+int64_t aware_sdl_input_mouse_y(void);
+int64_t aware_sdl_input_mouse_down(int64_t button);
+
+/* Audio (w [Audio]) */
+int64_t aware_sdl_audio_beep(int64_t freq, int64_t duration_ms);
+int64_t aware_sdl_audio_play_wav(AwareString path);
+
+#endif /* AWARE_SDL3_BRIDGE_H */

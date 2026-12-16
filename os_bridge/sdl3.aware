@@ -1,0 +1,97 @@
+// Zone 1: Official SDL3 OS bridge bindings for Display, Input, and Audio.
+// Backed by os_bridge/sdl3_bridge.c and linked against -lSDL3.
+// Every function enforces explicit Aware r/w contracts pinned in bridge.lock.
+
+// --- Raw C-FFI bindings (implemented in os_bridge/sdl3_bridge.c) ---
+extern fn aware_sdl_display_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
+extern fn aware_sdl_display_clear(red: Int, green: Int, blue: Int) -> Void r [] w [Display];
+extern fn aware_sdl_display_draw_rect(
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int,
+    red: Int,
+    green: Int,
+    blue: Int
+) -> Void r [] w [Display];
+extern fn aware_sdl_display_present() -> Void r [] w [Display];
+extern fn aware_sdl_display_close() -> Void r [] w [Display];
+
+extern fn aware_sdl_input_poll() -> Int r [Input] w [];
+extern fn aware_sdl_input_key_down(scancode: Int) -> Int r [Input] w [];
+extern fn aware_sdl_input_mouse_x() -> Int r [Input] w [];
+extern fn aware_sdl_input_mouse_y() -> Int r [Input] w [];
+extern fn aware_sdl_input_mouse_down(button: Int) -> Int r [Input] w [];
+
+extern fn aware_sdl_audio_beep(freq: Int, duration_ms: Int) -> Int r [] w [Audio];
+extern fn aware_sdl_audio_play_wav(path: String) -> Int r [] w [Audio];
+
+// --- Window & 2D Display (w [Display]) ---
+
+fn display_open(title: String, width: Int, height: Int) -> Int r [] w [Display] {
+    let ok: Int = aware_sdl_display_open(title, width, height);
+    return ok;
+}
+
+fn display_clear(red: Int, green: Int, blue: Int) -> Void r [] w [Display] {
+    aware_sdl_display_clear(red, green, blue);
+}
+
+fn display_draw_rect(
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int,
+    red: Int,
+    green: Int,
+    blue: Int
+) -> Void r [] w [Display] {
+    aware_sdl_display_draw_rect(x, y, width, height, red, green, blue);
+}
+
+fn display_present() -> Void r [] w [Display] {
+    aware_sdl_display_present();
+}
+
+fn display_close() -> Void r [] w [Display] {
+    aware_sdl_display_close();
+}
+
+// --- Keyboard & Mouse Input (r [Input]) ---
+
+fn input_poll() -> Int r [Input] w [] {
+    let quit: Int = aware_sdl_input_poll();
+    return quit;
+}
+
+fn input_key_down(scancode: Int) -> Int r [Input] w [] {
+    let down: Int = aware_sdl_input_key_down(scancode);
+    return down;
+}
+
+fn input_mouse_x() -> Int r [Input] w [] {
+    let mx: Int = aware_sdl_input_mouse_x();
+    return mx;
+}
+
+fn input_mouse_y() -> Int r [Input] w [] {
+    let my: Int = aware_sdl_input_mouse_y();
+    return my;
+}
+
+fn input_mouse_down(button: Int) -> Int r [Input] w [] {
+    let down: Int = aware_sdl_input_mouse_down(button);
+    return down;
+}
+
+// --- Audio (w [Audio]) ---
+
+fn audio_beep(freq: Int, duration_ms: Int) -> Int r [] w [Audio] {
+    let ok: Int = aware_sdl_audio_beep(freq, duration_ms);
+    return ok;
+}
+
+fn audio_play_wav(path: String) -> Int r [] w [Audio] {
+    let ok: Int = aware_sdl_audio_play_wav(path);
+    return ok;
+}

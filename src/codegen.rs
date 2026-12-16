@@ -82,15 +82,201 @@ pub fn generate_c(
     Ok(cg.out)
 }
 
+/// Additional native build inputs and linker options for Stage 4 C11 linking.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    pub extra_c_sources: Vec<PathBuf>,
+    pub extra_include_dirs: Vec<PathBuf>,
+    pub extra_link_flags: Vec<String>,
+    pub requires_sdl3: bool,
+}
+
+/// Checks whether a program requires the SDL3 bridge and `-lSDL3`.
+pub fn program_uses_sdl3(
+    program: &Program,
+    imported_files: &[String],
+    bridge_modules: &[(String, Program)],
+    extra_link_flags: &[String],
+) -> bool {
+    if extra_link_flags
+        .iter()
+        .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"))
+    {
+        return true;
+    }
+    if imported_files.iter().any(|p| p == "os_bridge/sdl3.aware") {
+        return true;
+    }
+
+    let mut sdl_symbols: HashSet<String> = HashSet::new();
+    for (bpath, bprog) in bridge_modules {
+        if bpath == "os_bridge/sdl3.aware" {
+            for item in &bprog.items {
+                match item {
+                    Item::Fn(f) => {
+                        sdl_symbols.insert(f.name.clone());
+                    }
+                    Item::ExternFn(e) => {
+                        sdl_symbols.insert(e.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if sdl_symbols.is_empty() {
+        return false;
+    }
+
+    let mut used = false;
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            if block_calls_any(&f.body, &sdl_symbols) {
+                used = true;
+                break;
+            }
+        }
+    }
+    used
+}
+
+fn block_calls_any(block: &Block, symbols: &HashSet<String>) -> bool {
+    block.stmts.iter().any(|s| stmt_calls_any(s, symbols))
+}
+
+fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
+    match stmt {
+        Stmt::Let { value, .. } => expr_calls_any(value, symbols),
+        Stmt::Assign { target, value, .. } => {
+            expr_calls_any(target, symbols) || expr_calls_any(value, symbols)
+        }
+        Stmt::IfAlive {
+            target,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_calls_any(target, symbols)
+                || block_calls_any(then_branch, symbols)
+                || block_calls_any(else_branch, symbols)
+        }
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_calls_any(condition, symbols)
+                || block_calls_any(then_branch, symbols)
+                || else_branch.as_ref().is_some_and(|eb| match eb {
+                    ElseBranch::Block(b) => block_calls_any(b, symbols),
+                    ElseBranch::If(nested) => stmt_calls_any(nested, symbols),
+                })
+        }
+        Stmt::While {
+            condition, body, ..
+        } => expr_calls_any(condition, symbols) || block_calls_any(body, symbols),
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_calls_any(scrutinee, symbols)
+                || arms.iter().any(|a| block_calls_any(&a.body, symbols))
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            block_calls_any(try_block, symbols)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|cb| block_calls_any(cb, symbols))
+        }
+        Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
+        Stmt::Fail { message, .. } => message.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
+        Stmt::Expr { expr, .. } => expr_calls_any(expr, symbols),
+    }
+}
+
+fn expr_calls_any(expr: &Expr, symbols: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if symbols.contains(name) {
+                    return true;
+                }
+            } else if expr_calls_any(callee, symbols) {
+                return true;
+            }
+            args.iter().any(|a| expr_calls_any(a, symbols))
+        }
+        Expr::FieldAccess { object, .. }
+        | Expr::Unary {
+            operand: object, ..
+        }
+        | Expr::Alive { target: object, .. } => expr_calls_any(object, symbols),
+        Expr::Index { object, index, .. } => {
+            expr_calls_any(object, symbols) || expr_calls_any(index, symbols)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_calls_any(left, symbols) || expr_calls_any(right, symbols)
+        }
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v, _)| expr_calls_any(v, symbols)),
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StringLit(_, _)
+        | Expr::Ident(_, _)
+        | Expr::ListNew { .. } => false,
+    }
+}
+
 /// Writes generated C11 to `emit_c_path` (if provided) or a temporary `.c` file
 /// and compiles it into a native executable for `target` via `gcc`/`clang`/`cc`
 /// (Linux) or `x86_64-w64-mingw32-gcc` (Windows).
+#[cfg(test)]
 pub fn compile_c_to_binary(
     c_source: &str,
     output_binary: &Path,
     emit_c_path: Option<&Path>,
     target: TargetPlatform,
 ) -> Result<String, CodegenError> {
+    compile_c_to_binary_with_options(
+        c_source,
+        output_binary,
+        emit_c_path,
+        target,
+        &BuildOptions::default(),
+    )
+}
+
+/// Same as `compile_c_to_binary`, with support for extra C bridge source files,
+/// include paths, linker flags (such as `-lSDL3`), and pre-flight dependency checks.
+pub fn compile_c_to_binary_with_options(
+    c_source: &str,
+    output_binary: &Path,
+    emit_c_path: Option<&Path>,
+    target: TargetPlatform,
+    options: &BuildOptions,
+) -> Result<String, CodegenError> {
+    let cc = find_c_compiler(target)?;
+
+    let needs_sdl3 = options.requires_sdl3
+        || options
+            .extra_link_flags
+            .iter()
+            .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"));
+    let sdl3_pkg_flags = if needs_sdl3 {
+        check_sdl3_available(
+            &cc,
+            target,
+            &options.extra_include_dirs,
+            &options.extra_link_flags,
+        )?
+    } else {
+        Vec::new()
+    };
+
     let (c_path, should_cleanup) = match emit_c_path {
         Some(path) => (path.to_path_buf(), false),
         None => {
@@ -130,21 +316,53 @@ pub fn compile_c_to_binary(
         }
     }
 
-    let cc = find_c_compiler(target)?;
-
-    let output = Command::new(&cc)
-        .arg("-std=c11")
+    let mut cmd = Command::new(&cc);
+    cmd.arg("-std=c11")
         .arg("-O2")
         .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-o")
-        .arg(output_binary)
-        .arg(&c_path)
-        .arg("-lm")
-        .output()
-        .map_err(|err| CodegenError {
-            message: format!("failed to invoke C compiler '{cc}': {err}"),
-        })?;
+        .arg("-Wextra");
+
+    for inc in &options.extra_include_dirs {
+        cmd.arg("-I").arg(inc);
+    }
+
+    // Separate compile flags (-I, -D, etc.) before sources and link flags after sources.
+    let mut pre_flags: Vec<String> = Vec::new();
+    let mut post_flags: Vec<String> = Vec::new();
+    for flag in sdl3_pkg_flags.iter().chain(options.extra_link_flags.iter()) {
+        if flag.starts_with("-I") || flag.starts_with("-D") || flag == "-nostdinc" {
+            if !pre_flags.contains(flag) {
+                pre_flags.push(flag.clone());
+            }
+        } else if !post_flags.contains(flag) {
+            post_flags.push(flag.clone());
+        }
+    }
+    if needs_sdl3
+        && !post_flags
+            .iter()
+            .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"))
+    {
+        post_flags.push("-lSDL3".to_string());
+    }
+
+    for f in &pre_flags {
+        cmd.arg(f);
+    }
+
+    cmd.arg("-o").arg(output_binary).arg(&c_path);
+    for src in &options.extra_c_sources {
+        cmd.arg(src);
+    }
+
+    for f in &post_flags {
+        cmd.arg(f);
+    }
+    cmd.arg("-lm");
+
+    let output = cmd.output().map_err(|err| CodegenError {
+        message: format!("failed to invoke C compiler '{cc}': {err}"),
+    })?;
 
     if should_cleanup {
         let _ = fs::remove_file(&c_path);
@@ -164,6 +382,84 @@ pub fn compile_c_to_binary(
     Ok(cc)
 }
 
+/// Pre-flight check confirming SDL3 headers (`<SDL3/SDL.h>`) and linkable `libSDL3`
+/// exist before invoking `gcc` on the user's program. Returns discovered pkg-config
+/// flags (if any) or a clear, actionable installation error.
+pub fn check_sdl3_available(
+    cc: &str,
+    target: TargetPlatform,
+    include_dirs: &[PathBuf],
+    extra_flags: &[String],
+) -> Result<Vec<String>, CodegenError> {
+    let mut pkg_flags: Vec<String> = Vec::new();
+    if target == TargetPlatform::LinuxX86_64 && !extra_flags.iter().any(|f| f == "-nostdinc") {
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--cflags", "--libs", "sdl3"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                pkg_flags.extend(text.split_whitespace().map(ToString::to_string));
+            }
+        }
+    }
+
+    let pid = process::id();
+    let probe_c = env::temp_dir().join(format!("awarec_sdl3_probe_{pid}.c"));
+    let probe_out = env::temp_dir().join(format!("awarec_sdl3_probe_{pid}.out"));
+    let probe_src = "#include <SDL3/SDL.h>\nint main(void) { (void)SDL_GetVersion(); return 0; }\n";
+    fs::write(&probe_c, probe_src).map_err(|err| CodegenError {
+        message: format!("failed to write SDL3 dependency probe: {err}"),
+    })?;
+
+    let mut cmd = Command::new(cc);
+    cmd.arg("-std=c11");
+    for inc in include_dirs {
+        cmd.arg("-I").arg(inc);
+    }
+    let mut link_tail: Vec<String> = Vec::new();
+    for flag in pkg_flags.iter().chain(extra_flags.iter()) {
+        if flag.starts_with("-I") || flag.starts_with("-D") || flag == "-nostdinc" {
+            cmd.arg(flag);
+        } else {
+            link_tail.push(flag.clone());
+        }
+    }
+    cmd.arg(&probe_c).arg("-o").arg(&probe_out);
+    for f in &link_tail {
+        cmd.arg(f);
+    }
+    if !link_tail
+        .iter()
+        .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"))
+    {
+        cmd.arg("-lSDL3");
+    }
+
+    let probe_res = cmd.output();
+    let _ = fs::remove_file(&probe_c);
+    let _ = fs::remove_file(&probe_out);
+
+    match probe_res {
+        Ok(out) if out.status.success() => Ok(pkg_flags),
+        _ => Err(missing_sdl3_error(target)),
+    }
+}
+
+fn missing_sdl3_error(target: TargetPlatform) -> CodegenError {
+    let msg = match target {
+        TargetPlatform::LinuxX86_64 => {
+            "Missing SDL3 development library: install `SDL3-devel` on Fedora (`sudo dnf install SDL3-devel`) or `libsdl3-dev` on Debian/Ubuntu (`sudo apt install libsdl3-dev`)"
+        }
+        TargetPlatform::WindowsX86_64 => {
+            "Missing SDL3 development library for Windows cross-compilation: install MinGW SDL3 development headers/libs and pass `-I<include_dir> -L<lib_dir> -lSDL3`"
+        }
+    };
+    CodegenError {
+        message: msg.to_string(),
+    }
+}
+
 fn find_c_compiler(target: TargetPlatform) -> Result<String, CodegenError> {
     let candidates: &[&str] = match target {
         TargetPlatform::LinuxX86_64 => &["gcc", "clang", "cc"],
@@ -180,9 +476,17 @@ fn find_c_compiler(target: TargetPlatform) -> Result<String, CodegenError> {
         }
     }
 
+    let hint = match target {
+        TargetPlatform::LinuxX86_64 => {
+            "install `gcc` on Fedora (`sudo dnf install gcc`) or Debian/Ubuntu (`sudo apt install build-essential`)"
+        }
+        TargetPlatform::WindowsX86_64 => {
+            "install `mingw64-gcc` on Fedora or `gcc-mingw-w64-x86-64` on Debian/Ubuntu"
+        }
+    };
     Err(CodegenError {
         message: format!(
-            "no C compiler found on PATH for {} (tried: {})",
+            "Missing C compiler for {} (tried: {}): {hint}",
             target.label(),
             candidates.join(", ")
         ),
@@ -460,10 +764,13 @@ impl<'a> CGenerator<'a> {
 #define AWARE_LEASE_CAPACITY 256u
 #define AWARE_WHEEL_BUCKETS 64u
 
+#ifndef AWARE_STRING_DEFINED
+#define AWARE_STRING_DEFINED
 typedef struct {
     const char *ptr;
     size_t len;
 } AwareString;
+#endif
 
 static inline AwareString aware_str(const char *s) {
     AwareString res;
@@ -1627,10 +1934,34 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 catch_block,
                 ..
             } => {
+                let comps_display = components.join(", ");
+
+                // Fast zero-overhead path: pure `try clamp (...)` without `catch` or `fail`
+                // needs no `setjmp` frame (eliminating loop overhead and `-Wclobbered`).
+                if *policy == TryPolicy::Clamp
+                    && catch_block.is_none()
+                    && !block_has_fail_stmt(try_block)
+                {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{{ /* try clamp ({comps_display}) */");
+                    self.indent += 1;
+                    self.active_try_frames.push(ActiveTryFrame {
+                        frame_var: String::new(),
+                        policy: *policy,
+                        components: components.iter().cloned().collect(),
+                        snap_vars: Vec::new(),
+                    });
+                    self.emit_block(try_block)?;
+                    self.active_try_frames.pop();
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    return Ok(());
+                }
+
                 let frame_id = self.try_counter;
                 self.try_counter += 1;
                 let frame_var = format!("aware_try_frame_{frame_id}");
-                let comps_display = components.join(", ");
 
                 self.write_indent();
                 let _ = writeln!(self.out, "{{ /* try {policy} ({comps_display}) */");
@@ -1754,8 +2085,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.out.push_str("}\n");
             }
             Stmt::Return { value, .. } => {
-                // Evaluate return value BEFORE unwinding active try frames & freeing rollback snapshots.
-                if let Some(outer_frame) = self.active_try_frames.first().cloned() {
+                // Evaluate return value BEFORE unwinding active setjmp try frames & freeing rollback snapshots.
+                let outer_setjmp_frame = self
+                    .active_try_frames
+                    .iter()
+                    .find(|f| !f.frame_var.is_empty())
+                    .cloned();
+                if let Some(outer_frame) = outer_setjmp_frame {
                     let active_snaps: Vec<String> = self
                         .active_try_frames
                         .iter()
@@ -2348,6 +2684,43 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             }
             Expr::Index { .. } => None,
         }
+    }
+}
+
+fn block_has_fail_stmt(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_fail_stmt)
+}
+
+fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Fail { .. } => true,
+        Stmt::IfAlive {
+            then_branch,
+            else_branch,
+            ..
+        } => block_has_fail_stmt(then_branch) || block_has_fail_stmt(else_branch),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_has_fail_stmt(then_branch)
+                || else_branch.as_ref().is_some_and(|eb| match eb {
+                    ElseBranch::Block(b) => block_has_fail_stmt(b),
+                    ElseBranch::If(nested) => stmt_has_fail_stmt(nested),
+                })
+        }
+        Stmt::While { body, .. } => block_has_fail_stmt(body),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| block_has_fail_stmt(&a.body)),
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            block_has_fail_stmt(try_block)
+                || catch_block.as_ref().is_some_and(block_has_fail_stmt)
+        }
+        Stmt::Let { .. } | Stmt::Assign { .. } | Stmt::Return { .. } | Stmt::Expr { .. } => false,
     }
 }
 
@@ -3487,6 +3860,61 @@ mod tests {
         assert!(
             stderr.contains("aware halt (Health): critical health failure"),
             "expected halt diagnostic on stderr, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn emits_generic_extern_c_ffi_declarations_and_calls() {
+        let bridge_src = r#"
+            extern fn sdl_poll_quit() -> Int r [Input] w [];
+        "#;
+        let hash = sha256_hex(bridge_src.as_bytes());
+        let lock_text = format!(
+            "file os_bridge/sdl_custom.aware sha256={hash}\n\
+             export sdl_poll_quit from os_bridge/sdl_custom.aware r=[Input] w=[]\n"
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        let mods = vec![("os_bridge/sdl_custom.aware".to_string(), parse(bridge_src))];
+
+        let src = r#"
+            fn main() -> Int r [Input] w [] {
+                let q: Int = sdl_poll_quit();
+                return q;
+            }
+        "#;
+        let prog = parse(src);
+        audit_in_memory("game/ffi.aware", &prog, Some(&lock), &mods)
+            .expect("Stage 3 audit should pass");
+        let c_code = generate_c(&prog, &mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        assert!(
+            c_code.contains("extern int64_t sdl_poll_quit(void);"),
+            "expected extern C declaration, got:\n{c_code}"
+        );
+        assert!(
+            c_code.contains("int64_t aware_v_q = sdl_poll_quit();"),
+            "expected direct extern call, got:\n{c_code}"
+        );
+    }
+
+    #[test]
+    fn dependency_check_reports_actionable_error_when_sdl3_missing() {
+        let cc = find_c_compiler(TargetPlatform::LinuxX86_64).expect("gcc should be available");
+        // Simulate missing system SDL3 headers with -nostdinc so the probe fails cleanly.
+        let err = check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[],
+            &["-nostdinc".to_string()],
+        )
+        .expect_err("expected missing SDL3 dependency error");
+        assert!(
+            err.message.contains("Missing SDL3 development library")
+                && err.message.contains("SDL3-devel")
+                && err.message.contains("libsdl3-dev"),
+            "unexpected missing SDL3 message: {}",
+            err.message
         );
     }
 }

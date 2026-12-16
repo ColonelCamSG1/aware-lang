@@ -1,0 +1,117 @@
+// Official SDL3 Bridge Demo for Aware
+// Opens a 640x480 window, moves a colored rectangle with Arrow keys or WASD,
+// triggers a beep on Space/Left-Click, and exits cleanly on Escape or window close.
+// Run interactively: `./sdl_test`
+// Run headless smoke check: `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./sdl_test --smoke`
+
+import "os_bridge/io.aware";
+import "os_bridge/proc.aware";
+import "os_bridge/sdl3.aware";
+
+comp PlayerRect {
+    x: Int,
+    y: Int,
+    size: Int,
+    speed: Int,
+}
+
+fn update_player() -> Void r [PlayerRect, Input] w [PlayerRect, Audio] {
+    // SDL3 Scancodes: Right=79, Left=80, Down=81, Up=82, W=26, A=4, S=22, D=7, Space=44
+    let step: Int = PlayerRect[0].speed;
+    let mut dx: Int = 0;
+    let mut dy: Int = 0;
+
+    if (input_key_down(80) == 1 || input_key_down(4) == 1) {
+        dx -= step;
+    }
+    if (input_key_down(79) == 1 || input_key_down(7) == 1) {
+        dx += step;
+    }
+    if (input_key_down(82) == 1 || input_key_down(26) == 1) {
+        dy -= step;
+    }
+    if (input_key_down(81) == 1 || input_key_down(22) == 1) {
+        dy += step;
+    }
+
+    // Clamp PlayerRect coordinates to >= 0 cleanly via built-in clamp policy
+    try clamp (PlayerRect) {
+        PlayerRect[0].x += dx;
+        PlayerRect[0].y += dy;
+    }
+
+    // Clamp to window right/bottom bounds (640x480)
+    let max_x: Int = 640 - PlayerRect[0].size;
+    let max_y: Int = 480 - PlayerRect[0].size;
+    if (PlayerRect[0].x > max_x) {
+        PlayerRect[0].x = max_x;
+    }
+    if (PlayerRect[0].y > max_y) {
+        PlayerRect[0].y = max_y;
+    }
+
+    // Optional beep on Space or left mouse click
+    if (input_key_down(44) == 1 || input_mouse_down(1) == 1) {
+        let mx: Int = input_mouse_x();
+        let my: Int = input_mouse_y();
+        let tone: Int = 440 + (mx + my) / 8;
+        audio_beep(tone, 60);
+    }
+}
+
+fn render_frame() -> Void r [PlayerRect] w [Display] {
+    display_clear(24, 28, 40);
+    display_draw_rect(
+        PlayerRect[0].x,
+        PlayerRect[0].y,
+        PlayerRect[0].size,
+        PlayerRect[0].size,
+        80,
+        210,
+        140
+    );
+    display_present();
+}
+
+fn main() -> Int r [PlayerRect, Input, OsProc] w [PlayerRect, Display, Audio, OsConsole] {
+    let mut smoke_mode: Bool = false;
+    if (cli_argc() > 1) {
+        if (cli_argv(1) == "--smoke") {
+            smoke_mode = true;
+        }
+    }
+
+    let opened: Int = display_open("Aware SDL3 Demo", 640, 480);
+    if (opened == 0) {
+        os_log("sdl3_open_failed", 1);
+        return 1;
+    }
+
+    PlayerRect[0].x = 290;
+    PlayerRect[0].y = 210;
+    PlayerRect[0].size = 60;
+    PlayerRect[0].speed = 6;
+
+    let mut running: Bool = true;
+    let mut frames: Int = 0;
+
+    while (running) {
+        let quit_req: Int = input_poll();
+        // SDL_SCANCODE_ESCAPE == 41
+        if (quit_req == 1 || input_key_down(41) == 1) {
+            running = false;
+        }
+
+        update_player();
+        render_frame();
+        frames += 1;
+
+        if (smoke_mode && frames >= 5) {
+            running = false;
+        }
+    }
+
+    display_close();
+    os_log("sdl3_frames_rendered", frames);
+    return 0;
+}

@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use audit::{audit_project_file, generate_bridge_lock};
-use codegen::{compile_c_to_binary, default_output_path, generate_c, TargetPlatform};
+use codegen::{
+    compile_c_to_binary_with_options, default_output_path, generate_c, program_uses_sdl3,
+    BuildOptions, TargetPlatform,
+};
 use lexer::Lexer;
 use parser::{Item, Parser};
 
@@ -210,6 +213,9 @@ fn compile_command(args: &[String]) {
     let mut target = TargetPlatform::LinuxX86_64;
     let mut output_path: Option<PathBuf> = None;
     let mut file_path: Option<String> = None;
+    let mut extra_link_flags: Vec<String> = Vec::new();
+    let mut extra_include_dirs: Vec<PathBuf> = Vec::new();
+    let mut extra_c_sources: Vec<PathBuf> = Vec::new();
 
     let mut idx = 0;
     while idx < args.len() {
@@ -218,6 +224,24 @@ fn compile_command(args: &[String]) {
             "--tokens" => show_tokens = true,
             "--ast" => show_ast = true,
             "--emit-c" => emit_c = true,
+            "--link-arg" | "--link" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("awarec: '{arg}' requires a linker flag argument");
+                    print_usage();
+                    process::exit(1);
+                }
+                extra_link_flags.push(args[idx].clone());
+            }
+            "--c-src" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("awarec: '--c-src' requires a C source file path");
+                    print_usage();
+                    process::exit(1);
+                }
+                extra_c_sources.push(PathBuf::from(&args[idx]));
+            }
             "--target" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -251,6 +275,21 @@ fn compile_command(args: &[String]) {
                     process::exit(1);
                 }
                 output_path = Some(PathBuf::from(&args[idx]));
+            }
+            "-I" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("awarec: '-I' requires an include directory");
+                    print_usage();
+                    process::exit(1);
+                }
+                extra_include_dirs.push(PathBuf::from(&args[idx]));
+            }
+            _ if arg.starts_with("-I") && arg.len() > 2 => {
+                extra_include_dirs.push(PathBuf::from(&arg[2..]));
+            }
+            _ if (arg.starts_with("-l") || arg.starts_with("-L")) && arg.len() > 2 => {
+                extra_link_flags.push(arg.clone());
             }
             _ if arg.starts_with("--") || arg.starts_with('-') => {
                 eprintln!("awarec: unknown option '{arg}'");
@@ -323,6 +362,11 @@ fn compile_command(args: &[String]) {
         }
     };
 
+    // Emit any non-blocking compiler warnings to stderr without halting compilation.
+    for warn in &audited.warnings {
+        eprintln!("{warn}");
+    }
+
     if show_ast {
         println!("=== Stage 2: AST ===\n{program:#?}");
     }
@@ -381,14 +425,45 @@ fn compile_command(args: &[String]) {
         }
     };
 
-    let compiler_used =
-        match compile_c_to_binary(&c_source, &out_bin, c_out_path.as_deref(), target) {
-            Ok(cc) => cc,
-            Err(err) => {
-                eprintln!("awarec: {err}");
-                process::exit(1);
+    let requires_sdl3 = program_uses_sdl3(
+        &audited.merged_program,
+        &audited.imported_files,
+        &audited.bridge_modules,
+        &extra_link_flags,
+    );
+    if requires_sdl3 {
+        if let Some(root) = &audited.project_root {
+            let sdl_c = root.join("os_bridge").join("sdl3_bridge.c");
+            if sdl_c.is_file() && !extra_c_sources.contains(&sdl_c) {
+                extra_c_sources.push(sdl_c);
             }
-        };
+            let bridge_inc = root.join("os_bridge");
+            if bridge_inc.is_dir() && !extra_include_dirs.contains(&bridge_inc) {
+                extra_include_dirs.push(bridge_inc);
+            }
+        }
+    }
+
+    let build_opts = BuildOptions {
+        extra_c_sources,
+        extra_include_dirs,
+        extra_link_flags,
+        requires_sdl3,
+    };
+
+    let compiler_used = match compile_c_to_binary_with_options(
+        &c_source,
+        &out_bin,
+        c_out_path.as_deref(),
+        target,
+        &build_opts,
+    ) {
+        Ok(cc) => cc,
+        Err(err) => {
+            eprintln!("awarec: {err}");
+            process::exit(1);
+        }
+    };
 
     println!(
         "awarec: compiled '{path}' -> '{}' ({})",
@@ -422,7 +497,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  awarec init <dir>");
     eprintln!("  awarec lock [dir]");
-    eprintln!("  awarec <file.aware> [--target linux|windows] [-o <output>] [--emit-c] [--tokens] [--ast]");
+    eprintln!("  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]");
 }
 
 #[cfg(test)]

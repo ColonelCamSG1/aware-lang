@@ -5,8 +5,8 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 
 use crate::lexer::{Lexer, Span};
 use crate::parser::{
-    AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, FnDecl, Item, Parser, Program, Stmt,
-    StructDecl, TryPolicy, Type, UnaryOp,
+    AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl, Item, Parser,
+    Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 /// The AI-Audit hard compile error rules enforced in Stage 3.
@@ -68,6 +68,28 @@ impl fmt::Display for AuditError {
 }
 
 impl std::error::Error for AuditError {}
+
+/// A non-blocking compiler warning produced by Stage 3 analysis (prints to stderr
+/// without halting compilation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditWarning {
+    pub file: String,
+    pub span: Option<Span>,
+    pub message: String,
+}
+
+impl fmt::Display for AuditWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.span {
+            Some(span) => write!(
+                f,
+                "warning: {}:{}:{}: {}",
+                self.file, span.line, span.col, self.message
+            ),
+            None => write!(f, "warning: {}: {}", self.file, self.message),
+        }
+    }
+}
 
 /// A locked `/os_bridge/` source file recorded in `bridge.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,9 +318,13 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
             sha256: digest,
         });
 
+        let mut fn_names_in_file: HashSet<String> = HashSet::new();
         for item in &program.items {
             if let Item::Fn(f) = item {
-                let (reads, writes) = if let Some(prev) = existing_exports.get(&f.name) {
+                fn_names_in_file.insert(f.name.clone());
+                let (reads, writes) = if f.has_reads_clause || f.has_writes_clause {
+                    (f.reads.clone(), f.writes.clone())
+                } else if let Some(prev) = existing_exports.get(&f.name) {
                     (prev.reads.clone(), prev.writes.clone())
                 } else {
                     default_bridge_permissions(&f.name, f)
@@ -309,6 +335,24 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
                     reads,
                     writes,
                 });
+            }
+        }
+        // Also export contract-annotated `extern fn` declarations that act as direct C-FFI entrypoints.
+        for item in &program.items {
+            if let Item::ExternFn(ext) = item {
+                if ext.has_reads_clause
+                    && ext.has_writes_clause
+                    && !fn_names_in_file.contains(&ext.name)
+                    && !ext.name.starts_with("aware_rt_")
+                    && !ext.name.starts_with("aware_sdl_")
+                {
+                    export_entries.push(BridgeExport {
+                        name: ext.name.clone(),
+                        source_file: rel_path.clone(),
+                        reads: ext.reads.clone(),
+                        writes: ext.writes.clone(),
+                    });
+                }
             }
         }
     }
@@ -345,19 +389,21 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
 }
 
 fn default_bridge_permissions(name: &str, f: &FnDecl) -> (Vec<String>, Vec<String>) {
+    if f.has_reads_clause || f.has_writes_clause {
+        return (f.reads.clone(), f.writes.clone());
+    }
     match name {
         "os_log" => (vec![], vec!["OsConsole".to_string()]),
         "fs_read" | "fs_exists" => (vec!["OsFs".to_string()], vec![]),
         "fs_write" => (vec![], vec!["OsFs".to_string()]),
         "proc_exec" => (vec![], vec!["OsProc".to_string()]),
         "cli_argc" | "cli_argv" => (vec!["OsProc".to_string()], vec![]),
-        _ => {
-            if f.has_reads_clause || f.has_writes_clause {
-                (f.reads.clone(), f.writes.clone())
-            } else {
-                (vec!["OsBridge".to_string()], vec!["OsBridge".to_string()])
-            }
-        }
+        "display_open" | "display_clear" | "display_draw_rect" | "display_present"
+        | "display_close" => (vec![], vec!["Display".to_string()]),
+        "input_poll" | "input_key_down" | "input_mouse_x" | "input_mouse_y"
+        | "input_mouse_down" => (vec!["Input".to_string()], vec![]),
+        "audio_beep" | "audio_play_wav" => (vec![], vec!["Audio".to_string()]),
+        _ => (vec!["OsBridge".to_string()], vec!["OsBridge".to_string()]),
     }
 }
 
@@ -367,6 +413,8 @@ pub struct AuditedProject {
     pub merged_program: Program,
     pub bridge_modules: Vec<(String, Program)>,
     pub imported_files: Vec<String>,
+    pub warnings: Vec<AuditWarning>,
+    pub project_root: Option<PathBuf>,
 }
 
 /// Entry point used by `awarec` CLI: locates `bridge.lock` in the project root,
@@ -553,7 +601,7 @@ pub fn audit_project_file(
     let merged_program = Program {
         items: loader.merged_items,
     };
-    audit_in_memory(
+    let warnings = audit_in_memory_with_warnings(
         &rel_source,
         &merged_program,
         bridge_lock.as_ref(),
@@ -564,6 +612,8 @@ pub fn audit_project_file(
         merged_program,
         bridge_modules,
         imported_files: loader.imported_files,
+        warnings,
+        project_root,
     })
 }
 
@@ -730,21 +780,32 @@ fn display_rel_path(abs_path: &Path, project_root: Option<&Path>) -> String {
     normalize_rel_path(&abs_path.to_string_lossy())
 }
 
-/// Runs the full 6-rule Stage 3 audit in memory (used both by CLI and unit tests).
+/// Runs the full 6-rule Stage 3 audit in memory and returns non-blocking warnings on success.
+pub fn audit_in_memory_with_warnings(
+    source_path: &str,
+    program: &Program,
+    bridge_lock: Option<&BridgeLock>,
+    bridge_modules: &[(String, Program)],
+) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
+    let norm_path = normalize_rel_path(source_path);
+    let mut auditor = Auditor::new(norm_path, program, bridge_lock, bridge_modules);
+    auditor.run();
+    if auditor.errors.is_empty() {
+        Ok(auditor.warnings)
+    } else {
+        Err(auditor.errors)
+    }
+}
+
+/// Runs the full 6-rule Stage 3 audit in memory (convenience helper for unit tests).
+#[cfg(test)]
 pub fn audit_in_memory(
     source_path: &str,
     program: &Program,
     bridge_lock: Option<&BridgeLock>,
     bridge_modules: &[(String, Program)],
 ) -> Result<(), Vec<AuditError>> {
-    let norm_path = normalize_rel_path(source_path);
-    let mut auditor = Auditor::new(norm_path, program, bridge_lock, bridge_modules);
-    auditor.run();
-    if auditor.errors.is_empty() {
-        Ok(())
-    } else {
-        Err(auditor.errors)
-    }
+    audit_in_memory_with_warnings(source_path, program, bridge_lock, bridge_modules).map(|_| ())
 }
 
 fn resolve_abs_path(path: &Path) -> PathBuf {
@@ -814,6 +875,8 @@ struct Auditor<'a> {
     enum_variants: HashMap<(String, String), Option<Type>>,
     fn_decls: HashMap<String, &'a FnDecl>,
     extern_decls: HashSet<String>,
+    extern_fn_decls: HashMap<String, &'a ExternFnDecl>,
+    extra_fn_return_types: HashMap<String, Type>,
     bridge_fn_names: HashSet<String>,
     bridge_exports: HashMap<String, BridgeExport>,
 
@@ -838,6 +901,7 @@ struct Auditor<'a> {
     global_struct_field_writes: Vec<(String, String, Span)>,
 
     errors: Vec<AuditError>,
+    warnings: Vec<AuditWarning>,
 }
 
 impl<'a> Auditor<'a> {
@@ -860,6 +924,8 @@ impl<'a> Auditor<'a> {
         let mut enum_variants = HashMap::new();
         let mut fn_decls = HashMap::new();
         let mut extern_decls = HashSet::new();
+        let mut extern_fn_decls = HashMap::new();
+        let mut extra_fn_return_types = HashMap::new();
         let mut bridge_fn_names = HashSet::new();
 
         for item in &program.items {
@@ -891,6 +957,8 @@ impl<'a> Auditor<'a> {
                 }
                 Item::ExternFn(e) => {
                     extern_decls.insert(e.name.clone());
+                    extern_fn_decls.insert(e.name.clone(), e);
+                    extra_fn_return_types.insert(e.name.clone(), e.return_type.clone());
                 }
                 Item::Import(_) => {}
                 Item::Fn(f) => {
@@ -931,8 +999,12 @@ impl<'a> Auditor<'a> {
                     }
                     Item::Fn(f) => {
                         bridge_fn_names.insert(f.name.clone());
+                        extra_fn_return_types.insert(f.name.clone(), f.return_type.clone());
                     }
-                    Item::ExternFn(_) | Item::Import(_) => {}
+                    Item::ExternFn(e) => {
+                        extra_fn_return_types.insert(e.name.clone(), e.return_type.clone());
+                    }
+                    Item::Import(_) => {}
                 }
             }
         }
@@ -956,6 +1028,8 @@ impl<'a> Auditor<'a> {
             enum_variants,
             fn_decls,
             extern_decls,
+            extern_fn_decls,
+            extra_fn_return_types,
             bridge_fn_names,
             bridge_exports,
             direct_reads: HashMap::new(),
@@ -969,6 +1043,7 @@ impl<'a> Auditor<'a> {
             global_struct_field_reads: HashSet::new(),
             global_struct_field_writes: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -996,16 +1071,33 @@ impl<'a> Auditor<'a> {
 
         // Rule 2: Unread Variables & Dead-End Writes
         self.check_rule2_unread_and_dead_writes();
+
+        // Non-blocking compiler warnings (e.g., try rollback inside loops)
+        self.check_performance_warnings();
     }
 
     fn make_type_env(&self, f: &FnDecl) -> TypeEnv {
         TypeEnv::from_fn(
             f,
             &self.fn_decls,
+            &self.extra_fn_return_types,
             &self.comp_field_types,
             &self.struct_field_types,
             &self.enum_variants,
         )
+    }
+
+    fn push_warning(
+        &mut self,
+        file: impl Into<String>,
+        span: Option<Span>,
+        message: impl Into<String>,
+    ) {
+        self.warnings.push(AuditWarning {
+            file: file.into(),
+            span,
+            message: message.into(),
+        });
     }
 
     fn push_error(&mut self, rule: AuditRule, file: impl Into<String>, span: Option<Span>, message: impl Into<String>) {
@@ -1323,6 +1415,16 @@ impl<'a> Auditor<'a> {
                 .insert(name.clone(), exp.writes.iter().cloned().collect());
         }
 
+        // Seed with contract-annotated extern fn declarations.
+        for (name, ext) in &self.extern_fn_decls {
+            if ext.has_reads_clause || ext.has_writes_clause {
+                self.effective_reads
+                    .insert(name.clone(), ext.reads.iter().cloned().collect());
+                self.effective_writes
+                    .insert(name.clone(), ext.writes.iter().cloned().collect());
+            }
+        }
+
         // Seed with declared + direct accesses for all functions in this program.
         for (name, f) in &self.fn_decls {
             let mut r: BTreeSet<String> = f.reads.iter().cloned().collect();
@@ -1458,9 +1560,16 @@ impl<'a> Auditor<'a> {
             for (bpath, bprog) in self.bridge_modules {
                 let mut fns = HashSet::new();
                 for item in &bprog.items {
-                    if let Item::Fn(f) = item {
-                        fns.insert(f.name.clone());
-                        all_bridge_fns.insert(f.name.clone());
+                    match item {
+                        Item::Fn(f) => {
+                            fns.insert(f.name.clone());
+                            all_bridge_fns.insert(f.name.clone());
+                        }
+                        Item::ExternFn(e) => {
+                            fns.insert(e.name.clone());
+                            all_bridge_fns.insert(e.name.clone());
+                        }
+                        _ => {}
                     }
                 }
                 module_fns.insert(bpath.clone(), fns);
@@ -1475,7 +1584,7 @@ impl<'a> Auditor<'a> {
                             "bridge.lock",
                             None,
                             format!(
-                                "bridge.lock exports '{}' from '{}', but no such 'fn' exists in that file",
+                                "bridge.lock exports '{}' from '{}', but no such 'fn' or 'extern fn' exists in that file",
                                 exp.name, exp.source_file
                             ),
                         );
@@ -3772,6 +3881,7 @@ impl<'a> Auditor<'a> {
                 &self.struct_field_types,
                 &self.enum_variants,
                 &self.fn_decls,
+                &self.extra_fn_return_types,
                 &self.effective_reads,
             );
             tracker.analyze_function();
@@ -3830,6 +3940,95 @@ impl<'a> Auditor<'a> {
             }
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Non-Blocking Performance Warnings
+    // ------------------------------------------------------------------------
+
+    fn check_performance_warnings(&mut self) {
+        let fns: Vec<&'a FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        for f in fns {
+            self.check_perf_warnings_in_block(&f.body, 0);
+        }
+    }
+
+    fn check_perf_warnings_in_block(&mut self, block: &Block, loop_depth: usize) {
+        for stmt in &block.stmts {
+            self.check_perf_warnings_in_stmt(stmt, loop_depth);
+        }
+    }
+
+    fn check_perf_warnings_in_stmt(&mut self, stmt: &Stmt, loop_depth: usize) {
+        match stmt {
+            Stmt::While { body, .. } => {
+                self.check_perf_warnings_in_block(body, loop_depth + 1);
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_perf_warnings_in_block(then_branch, loop_depth);
+                self.check_perf_warnings_in_block(else_branch, loop_depth);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_perf_warnings_in_block(then_branch, loop_depth);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.check_perf_warnings_in_block(b, loop_depth),
+                        ElseBranch::If(nested) => {
+                            self.check_perf_warnings_in_stmt(nested, loop_depth);
+                        }
+                    }
+                }
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    self.check_perf_warnings_in_block(&arm.body, loop_depth);
+                }
+            }
+            Stmt::TryCatch {
+                policy,
+                components,
+                try_block,
+                catch_block,
+                span,
+                ..
+            } => {
+                if *policy == TryPolicy::Rollback && loop_depth > 0 {
+                    let comps_display = components.join(", ");
+                    self.push_warning(
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!(
+                            "'try rollback ({comps_display})' inside a loop snapshots component table(s) on every iteration; consider 'skip' or 'clamp' for large component tables"
+                        ),
+                    );
+                }
+                self.check_perf_warnings_in_block(try_block, loop_depth);
+                if let Some(cb) = catch_block {
+                    self.check_perf_warnings_in_block(cb, loop_depth);
+                }
+            }
+            Stmt::Let { .. }
+            | Stmt::Assign { .. }
+            | Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Expr { .. } => {}
+        }
+    }
 }
 
 fn root_ident_name(expr: &Expr) -> Option<&str> {
@@ -3857,6 +4056,7 @@ impl TypeEnv {
     fn from_fn(
         f: &FnDecl,
         fn_decls: &HashMap<String, &FnDecl>,
+        extra_fn_return_types: &HashMap<String, Type>,
         comp_field_types: &HashMap<(String, String), Type>,
         struct_field_types: &HashMap<(String, String), Type>,
         enum_variants: &HashMap<(String, String), Option<Type>>,
@@ -3865,10 +4065,10 @@ impl TypeEnv {
         for p in &f.params {
             root.insert(p.name.clone(), p.ty.clone());
         }
-        let fn_return_types = fn_decls
-            .iter()
-            .map(|(k, v)| (k.clone(), v.return_type.clone()))
-            .collect();
+        let mut fn_return_types: HashMap<String, Type> = extra_fn_return_types.clone();
+        for (k, v) in fn_decls {
+            fn_return_types.insert(k.clone(), v.return_type.clone());
+        }
         Self {
             scopes: vec![root],
             fn_return_types,
@@ -4180,6 +4380,7 @@ impl<'a> LivenessTracker<'a> {
         struct_field_types: &'a HashMap<(String, String), Type>,
         enum_variants: &'a HashMap<(String, String), Option<Type>>,
         fn_decls: &'a HashMap<String, &'a FnDecl>,
+        extra_fn_return_types: &HashMap<String, Type>,
         effective_reads: &'a HashMap<String, BTreeSet<String>>,
     ) -> Self {
         let mut tracker = Self {
@@ -4191,6 +4392,7 @@ impl<'a> LivenessTracker<'a> {
             type_env: TypeEnv::from_fn(
                 func,
                 fn_decls,
+                extra_fn_return_types,
                 comp_field_types,
                 struct_field_types,
                 enum_variants,
@@ -6451,5 +6653,106 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emits_non_blocking_warning_for_try_rollback_inside_loop() {
+        let src = r#"
+            comp Health {
+                hp: Int,
+            }
+
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 100;
+                let mut i: Int = 0;
+                while (i < 4) {
+                    try rollback (Health) {
+                        Health[0].hp -= 10;
+                        if (Health[0].hp < 0) {
+                            fail "underflow";
+                        }
+                    }
+                    i += 1;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let warnings = audit_in_memory_with_warnings("game/perf.aware", &parse(src), None, &[])
+            .expect("try rollback inside loop should warn without halting compilation");
+        assert_eq!(warnings.len(), 1, "expected 1 loop rollback warning, got: {warnings:?}");
+        let rendered = warnings[0].to_string();
+        assert!(
+            rendered.starts_with("warning: game/perf.aware:")
+                && rendered.contains("try rollback (Health)")
+                && rendered.contains("skip")
+                && rendered.contains("clamp"),
+            "unexpected warning format: {rendered}"
+        );
+
+        // Using try clamp inside a loop produces zero warnings.
+        let clean_src = r#"
+            comp Health {
+                hp: Int,
+            }
+
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 100;
+                let mut i: Int = 0;
+                while (i < 4) {
+                    try clamp (Health) {
+                        Health[0].hp -= 10;
+                    }
+                    i += 1;
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let clean_warnings =
+            audit_in_memory_with_warnings("game/perf_clean.aware", &parse(clean_src), None, &[])
+                .expect("try clamp inside loop should pass");
+        assert!(
+            clean_warnings.is_empty(),
+            "expected no warnings for try clamp in loop, got: {clean_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn contract_annotated_extern_fn_in_bridge_enforces_rw_contracts() {
+        let bridge_src = r#"
+            extern fn sdl_poll_quit() -> Int r [Input] w [];
+        "#;
+        let hash = sha256_hex(bridge_src.as_bytes());
+        let lock_text = format!(
+            "file os_bridge/sdl_custom.aware sha256={hash}\n\
+             export sdl_poll_quit from os_bridge/sdl_custom.aware r=[Input] w=[]\n"
+        );
+        let lock = BridgeLock::parse(&lock_text).unwrap();
+        let mods = vec![("os_bridge/sdl_custom.aware".to_string(), parse(bridge_src))];
+
+        let ok_src = r#"
+            fn main() -> Int r [Input] w [] {
+                let q: Int = sdl_poll_quit();
+                return q;
+            }
+        "#;
+        audit_in_memory("game/sdl_ok.aware", &parse(ok_src), Some(&lock), &mods)
+            .expect("caller declaring r [Input] should pass");
+
+        let bad_src = r#"
+            fn main() -> Int r [] w [] {
+                let q: Int = sdl_poll_quit();
+                return q;
+            }
+        "#;
+        let errs = audit_in_memory("game/sdl_bad.aware", &parse(bad_src), Some(&lock), &mods)
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::OsBridge
+                    && e.message.contains("sdl_poll_quit")
+                    && e.message.contains("r [Input]")
+            }),
+            "expected Rule 4 missing r [Input] contract error, got: {errs:?}"
+        );
     }
 }
