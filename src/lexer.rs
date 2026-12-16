@@ -34,18 +34,22 @@ impl Span {
 pub enum TokenKind {
     // Keywords
     Import,
-    Component,
+    Comp,
     Lease,
     Struct,
     Enum,
     Match,
     Fn,
     Extern,
-    Reads,
-    Writes,
+    R,
+    W,
     Alive,
     Try,
     Catch,
+    Rollback,
+    Clamp,
+    Skip,
+    Halt,
     If,
     Else,
     While,
@@ -499,18 +503,22 @@ impl<'a> Lexer<'a> {
         let lexeme = &self.source[start..self.pos];
         match lexeme {
             "import" => TokenKind::Import,
-            "component" => TokenKind::Component,
+            "comp" => TokenKind::Comp,
             "lease" => TokenKind::Lease,
             "struct" => TokenKind::Struct,
             "enum" => TokenKind::Enum,
             "match" => TokenKind::Match,
             "fn" => TokenKind::Fn,
             "extern" => TokenKind::Extern,
-            "reads" => TokenKind::Reads,
-            "writes" => TokenKind::Writes,
+            "r" => TokenKind::R,
+            "w" => TokenKind::W,
             "alive" => TokenKind::Alive,
             "try" => TokenKind::Try,
             "catch" => TokenKind::Catch,
+            "rollback" => TokenKind::Rollback,
+            "clamp" => TokenKind::Clamp,
+            "skip" => TokenKind::Skip,
+            "halt" => TokenKind::Halt,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
@@ -545,14 +553,14 @@ mod tests {
 
     #[test]
     fn lexes_aware_keywords_and_types() {
-        let src = "import component lease struct enum match => fn extern reads writes alive try catch Int Float Bool String Void List";
+        let src = "import comp lease struct enum match => fn extern r w alive try rollback clamp skip halt catch Int Float Bool String Void List";
         let tokens = Lexer::new(src).tokenize().expect("should lex cleanly");
         let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
         assert_eq!(
             kinds,
             vec![
                 TokenKind::Import,
-                TokenKind::Component,
+                TokenKind::Comp,
                 TokenKind::Lease,
                 TokenKind::Struct,
                 TokenKind::Enum,
@@ -560,10 +568,14 @@ mod tests {
                 TokenKind::FatArrow,
                 TokenKind::Fn,
                 TokenKind::Extern,
-                TokenKind::Reads,
-                TokenKind::Writes,
+                TokenKind::R,
+                TokenKind::W,
                 TokenKind::Alive,
                 TokenKind::Try,
+                TokenKind::Rollback,
+                TokenKind::Clamp,
+                TokenKind::Skip,
+                TokenKind::Halt,
                 TokenKind::Catch,
                 TokenKind::TypeInt,
                 TokenKind::TypeFloat,

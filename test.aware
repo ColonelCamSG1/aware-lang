@@ -1,27 +1,27 @@
-// End-to-end Aware v0.3 program exercising:
+// End-to-end Aware program exercising:
 // - Multi-file imports (`game_math.aware` + locked `os_bridge/proc.aware`)
-// - Packed SoA components (Position, Health) iterated with while loops
+// - Packed SoA `comp` (Position, Health) iterated with while loops
 // - User-defined struct (CommandLog), enum (Command), and exhaustive match
 // - Typed dynamic List<Int> & List<CommandLog> (.new, .push, .set, .get, .len, .clear)
 // - String operations (+, ==, !=, .len, .slice, .contains, .starts_with, .char_at, int_to_str, str_to_int)
-// - Timing-wheel lease component (Projectile) with live & expired if alive(...) guards
-// - Component-scoped try (Health) { ... } catch { ... } with underflow, missing-file & parse recovery
+// - Timing-wheel `lease comp` (Projectile) with live & expired if alive(...) guards
+// - Policy-driven multi-component `try <policy> (CompA, CompB, ...)` blocks (`clamp`, `rollback`, `skip`)
 // - Locked /os_bridge/ calls (os_log, fs_write, fs_exists, fs_read, cli_argc, cli_argv, proc_exec)
 
 import "game_math.aware";
 import "os_bridge/proc.aware";
 
-component Position {
+comp Position {
     x: Float,
     y: Float,
 }
 
-component Health {
+comp Health {
     hp: Int,
     shielded: Bool,
 }
 
-lease component Projectile {
+lease comp Projectile {
     vx: Float,
     vy: Float,
     damage: Int,
@@ -38,7 +38,7 @@ enum Command {
     Invalid,
 }
 
-fn init_entities(count: Int) -> Void reads [] writes [Position, Health] {
+fn init_entities(count: Int) -> Void r [] w [Position, Health] {
     let mut i: Int = 0;
     while (i < count) {
         Position[i].x = 0.0;
@@ -49,7 +49,7 @@ fn init_entities(count: Int) -> Void reads [] writes [Position, Health] {
     }
 }
 
-fn step_projectile(proj: Projectile, count: Int, dt: Float) -> Bool reads [Position, Projectile] writes [Position, Projectile, OsConsole] {
+fn step_projectile(proj: Projectile, count: Int, dt: Float) -> Bool r [Position, Projectile] w [Position, Projectile, OsConsole] {
     let mut hit: Bool = false;
 
     if alive(proj) {
@@ -69,22 +69,17 @@ fn step_projectile(proj: Projectile, count: Int, dt: Float) -> Bool reads [Posit
     return hit;
 }
 
-fn apply_damage(entity_id: Int, amount: Int) -> Int reads [Health] writes [Health] {
-    try (Health) {
+fn apply_damage(entity_id: Int, amount: Int) -> Int r [Health] w [Health] {
+    try clamp (Health) {
         if (!Health[entity_id].shielded) {
             Health[entity_id].hp = Health[entity_id].hp - amount;
         }
-        if (Health[entity_id].hp < 0) {
-            fail "health underflow";
-        }
-    } catch {
-        Health[entity_id].hp = 0;
     }
 
     return Health[entity_id].hp;
 }
 
-fn parse_health_command(raw: String) -> Command reads [Health] writes [Health] {
+fn parse_health_command(raw: String) -> Command r [Health] w [Health] {
     let mut parsed: Command = Command.Invalid;
     if (raw == "reset") {
         return Command.Reset;
@@ -93,11 +88,10 @@ fn parse_health_command(raw: String) -> Command reads [Health] writes [Health] {
         let arg: String = raw.slice(7, raw.len());
         let first: String = arg.char_at(0);
         if (first != "-") {
-            try (Health) {
+            Health[0].hp = -1;
+            try skip (Health) {
                 let hp_val: Int = str_to_int(arg);
                 Health[0].hp = hp_val;
-            } catch {
-                Health[0].hp = -1;
             }
             if (Health[0].hp >= 0) {
                 parsed = Command.SetHp(Health[0].hp);
@@ -107,8 +101,8 @@ fn parse_health_command(raw: String) -> Command reads [Health] writes [Health] {
     return parsed;
 }
 
-fn execute_command(entity_id: Int, cmd: Command) -> Int reads [Health] writes [Health] {
-    try (Health) {
+fn execute_command(entity_id: Int, cmd: Command) -> Int r [Health] w [Health] {
+    try skip (Health) {
         match cmd {
             Command.SetHp(val) => {
                 Health[entity_id].hp = val;
@@ -126,7 +120,7 @@ fn execute_command(entity_id: Int, cmd: Command) -> Int reads [Health] writes [H
     return Health[entity_id].hp;
 }
 
-fn main() -> Int reads [Position, Health, Projectile, OsFs, OsProc] writes [Position, Health, Projectile, OsConsole, OsFs, OsProc] {
+fn main() -> Int r [Position, Health, Projectile, OsFs, OsProc] w [Position, Health, Projectile, OsConsole, OsFs, OsProc] {
     // Inspect CLI arguments and execute a portable subprocess via /os_bridge/proc.aware
     let argc: Int = cli_argc();
     os_log("cli_argc", argc);
@@ -231,16 +225,25 @@ fn main() -> Int reads [Position, Health, Projectile, OsFs, OsProc] writes [Posi
         m += 1;
     }
 
-    // Verify missing-file recovery inside a component-scoped try (Health) block
-    try (Health) {
+    // Verify multi-component transactional rollback without a catch block
+    Health[0].hp = 100;
+    try rollback (Health, Position) {
+        Health[0].hp = 1;
+        Position[0].x = 9999.0;
+        fail "rollback transaction test";
+    }
+    if (Position[0].x < 1000.0) {
+        os_log("health_after_rollback", Health[0].hp);
+    }
+
+    // Verify missing-file skip without a catch block
+    try skip (Health) {
         let missing_save: String = fs_read("missing_aware_save.dat");
         if (missing_save != "") {
             Health[0].hp = 999;
         }
-    } catch {
-        Health[0].hp = 100;
     }
-    os_log("health_after_missing_file_catch", Health[0].hp);
+    os_log("health_after_missing_file_skip", Health[0].hp);
 
     // Advance timing wheel by 2 ticks -> bullet expires in its wheel bucket
     Projectile.tick();

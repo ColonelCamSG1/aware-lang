@@ -137,6 +137,26 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+/// Built-in fault recovery policies for `try <policy> (CompA, CompB, ...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryPolicy {
+    Rollback,
+    Clamp,
+    Skip,
+    Halt,
+}
+
+impl fmt::Display for TryPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryPolicy::Rollback => write!(f, "rollback"),
+            TryPolicy::Clamp => write!(f, "clamp"),
+            TryPolicy::Skip => write!(f, "skip"),
+            TryPolicy::Halt => write!(f, "halt"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
@@ -176,12 +196,13 @@ pub enum Stmt {
         arms: Vec<MatchArm>,
         span: Span,
     },
-    /// Component-scoped `try (Component) { ... } catch { ... }` block.
+    /// Policy-driven multi-component `try <policy> (CompA, ...) { ... } [catch { ... }]` block.
     TryCatch {
-        component: String,
+        policy: TryPolicy,
+        components: Vec<String>,
         try_block: Block,
         catch_binding: Option<String>,
-        catch_block: Block,
+        catch_block: Option<Block>,
         span: Span,
     },
     Return {
@@ -350,14 +371,14 @@ impl Parser {
     fn parse_item(&mut self) -> Result<Item, ParseError> {
         match self.peek_kind() {
             TokenKind::Import => Ok(Item::Import(self.parse_import_decl()?)),
-            TokenKind::Component => Ok(Item::Component(self.parse_component_decl(false)?)),
+            TokenKind::Comp => Ok(Item::Component(self.parse_component_decl(false)?)),
             TokenKind::Lease => Ok(Item::LeaseComponent(self.parse_component_decl(true)?)),
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct_decl()?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum_decl()?)),
             TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn()?)),
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn()?)),
             _ => Err(self.error_here(
-                "expected top-level item ('import', 'component', 'lease component', 'struct', 'enum', 'extern fn', or 'fn')",
+                "expected top-level item ('import', 'comp', 'lease comp', 'struct', 'enum', 'extern fn', or 'fn')",
             )),
         }
     }
@@ -452,14 +473,10 @@ impl Parser {
     fn parse_component_decl(&mut self, is_lease: bool) -> Result<ComponentDecl, ParseError> {
         let start_span = if is_lease {
             let lease_tok = self.expect(&TokenKind::Lease, "expected 'lease'")?;
-            self.expect(
-                &TokenKind::Component,
-                "expected 'component' after 'lease'",
-            )?;
+            self.expect(&TokenKind::Comp, "expected 'comp' after 'lease'")?;
             lease_tok.span
         } else {
-            self.expect(&TokenKind::Component, "expected 'component'")?
-                .span
+            self.expect(&TokenKind::Comp, "expected 'comp'")?.span
         };
 
         let (name, _) = self.expect_ident("expected component name")?;
@@ -551,19 +568,19 @@ impl Parser {
                     let (ty, _) = self.parse_type()?;
                     return_type = Some(ty);
                 }
-                TokenKind::Reads => {
+                TokenKind::R => {
                     if has_reads_clause {
-                        return Err(self.error_here("duplicate 'reads' contract clause"));
+                        return Err(self.error_here("duplicate 'r' contract clause"));
                     }
                     has_reads_clause = true;
-                    reads = self.parse_contract_list(TokenKind::Reads)?;
+                    reads = self.parse_contract_list(TokenKind::R)?;
                 }
-                TokenKind::Writes => {
+                TokenKind::W => {
                     if has_writes_clause {
-                        return Err(self.error_here("duplicate 'writes' contract clause"));
+                        return Err(self.error_here("duplicate 'w' contract clause"));
                     }
                     has_writes_clause = true;
-                    writes = self.parse_contract_list(TokenKind::Writes)?;
+                    writes = self.parse_contract_list(TokenKind::W)?;
                 }
                 _ => break,
             }
@@ -586,7 +603,7 @@ impl Parser {
     }
 
     fn parse_contract_list(&mut self, keyword: TokenKind) -> Result<Vec<String>, ParseError> {
-        self.expect(&keyword, "expected 'reads' or 'writes'")?;
+        self.expect(&keyword, "expected 'r' or 'w'")?;
         self.expect(&TokenKind::LBracket, "expected '[' to open contract list")?;
         let mut components = Vec::new();
         while !self.check(&TokenKind::RBracket) && !self.is_at_end() {
@@ -838,30 +855,70 @@ impl Parser {
 
     fn parse_try_catch_stmt(&mut self) -> Result<Stmt, ParseError> {
         let start_span = self.expect(&TokenKind::Try, "expected 'try'")?.span;
-        self.expect(
-            &TokenKind::LParen,
-            "expected '(' with scoped component name after 'try'",
-        )?;
-        let (component, _) =
-            self.expect_ident("expected component name inside 'try (Component)'")?;
-        self.expect(&TokenKind::RParen, "expected ')' after component name")?;
 
-        let try_block = self.parse_block()?;
-        self.expect(&TokenKind::Catch, "expected 'catch' after 'try' block")?;
-
-        let catch_binding = if self.eat(&TokenKind::LParen) {
-            let (err_name, _) = self.expect_ident("expected error binding identifier")?;
-            self.expect(&TokenKind::RParen, "expected ')' after catch binding")?;
-            Some(err_name)
-        } else {
-            None
+        let policy = match self.peek_kind() {
+            TokenKind::Rollback => {
+                self.advance();
+                TryPolicy::Rollback
+            }
+            TokenKind::Clamp => {
+                self.advance();
+                TryPolicy::Clamp
+            }
+            TokenKind::Skip => {
+                self.advance();
+                TryPolicy::Skip
+            }
+            TokenKind::Halt => {
+                self.advance();
+                TryPolicy::Halt
+            }
+            _ => {
+                return Err(self.error_here(
+                    "expected try policy ('rollback', 'clamp', 'skip', or 'halt') after 'try'",
+                ));
+            }
         };
 
-        let catch_block = self.parse_block()?;
-        let end_span = catch_block.span;
+        self.expect(
+            &TokenKind::LParen,
+            "expected '(' with scoped component list after try policy",
+        )?;
+        let mut components = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+            let (comp_name, _) =
+                self.expect_ident("expected component name inside 'try <policy> (...)'")?;
+            components.push(comp_name);
+            if !self.eat(&TokenKind::Comma) && !self.check(&TokenKind::RParen) {
+                return Err(self.error_here("expected ',' or ')' in try component list"));
+            }
+        }
+        if components.is_empty() {
+            return Err(self.error_here("expected at least one component name inside 'try <policy> (...)'"));
+        }
+        self.expect(&TokenKind::RParen, "expected ')' after component list")?;
+
+        let try_block = self.parse_block()?;
+        let mut end_span = try_block.span;
+
+        let (catch_binding, catch_block) = if self.eat(&TokenKind::Catch) {
+            let binding = if self.eat(&TokenKind::LParen) {
+                let (err_name, _) = self.expect_ident("expected error binding identifier")?;
+                self.expect(&TokenKind::RParen, "expected ')' after catch binding")?;
+                Some(err_name)
+            } else {
+                None
+            };
+            let cb = self.parse_block()?;
+            end_span = cb.span;
+            (binding, Some(cb))
+        } else {
+            (None, None)
+        };
 
         Ok(Stmt::TryCatch {
-            component,
+            policy,
+            components,
             try_block,
             catch_binding,
             catch_block,
@@ -1277,29 +1334,27 @@ mod tests {
         let src = r#"
             extern fn write_log(msg: String) -> Int;
 
-            component Position {
+            comp Position {
                 x: Float,
                 y: Float,
             }
 
-            lease component Projectile {
+            lease comp Projectile {
                 damage: Int,
                 active: Bool,
             }
 
-            fn tick(proj: Projectile, dt: Float) -> Void reads [Position] writes [Position] {
+            fn tick(proj: Projectile, dt: Float) -> Void r [Position] w [Position] {
                 if alive(proj) {
                     Position[0].x += dt;
                 } else {
                     write_log("expired");
                 }
 
-                try (Position) {
+                try rollback (Position, Projectile) {
                     if Position[0].x < 0.0 {
                         fail "out of bounds";
                     }
-                } catch {
-                    Position[0].x = 0.0;
                 }
             }
         "#;
@@ -1315,7 +1370,15 @@ mod tests {
             assert_eq!(f.writes, vec!["Position"]);
             assert_eq!(f.body.stmts.len(), 2);
             assert!(matches!(f.body.stmts[0], Stmt::IfAlive { .. }));
-            assert!(matches!(f.body.stmts[1], Stmt::TryCatch { .. }));
+            assert!(matches!(
+                &f.body.stmts[1],
+                Stmt::TryCatch {
+                    policy: TryPolicy::Rollback,
+                    components,
+                    catch_block: None,
+                    ..
+                } if components == &vec!["Position".to_string(), "Projectile".to_string()]
+            ));
         } else {
             panic!("expected Item::Fn");
         }
@@ -1324,7 +1387,7 @@ mod tests {
     #[test]
     fn parses_parenthesized_if_else_while_and_operator_precedence() {
         let src = r#"
-            fn check(a: Int, b: Int, c: Int) -> Bool reads [] writes [] {
+            fn check(a: Int, b: Int, c: Int) -> Bool r [] w [] {
                 let mut i: Int = 0;
                 let mut ok: Bool = false;
                 while (i < a && b >= 0) {
@@ -1378,7 +1441,7 @@ mod tests {
     #[test]
     fn rejects_if_alive_without_else_branch() {
         let src = r#"
-            fn bad(proj: Projectile) reads [] writes [] {
+            fn bad(proj: Projectile) r [] w [] {
                 if alive(proj) {
                     let x: Int = 1;
                 }
@@ -1388,7 +1451,7 @@ mod tests {
         assert!(err.message.contains("mandatory else branch"));
 
         let src_paren = r#"
-            fn bad_paren(proj: Projectile) reads [] writes [] {
+            fn bad_paren(proj: Projectile) r [] w [] {
                 if (alive(proj)) {
                     let x: Int = 1;
                 }
@@ -1401,7 +1464,7 @@ mod tests {
     #[test]
     fn parses_list_types_constructors_and_methods() {
         let src = r#"
-            fn demo(input: List<Int>) -> Int reads [] writes [] {
+            fn demo(input: List<Int>) -> Int r [] w [] {
                 let scores: List<Int> = List.new();
                 let tags = List<String>.new();
                 scores.push(10);
@@ -1440,24 +1503,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_try_without_component_scope() {
-        let src = r#"
-            fn bad() reads [] writes [] {
-                try {
+    fn rejects_try_without_policy_and_legacy_keywords() {
+        let missing_policy = r#"
+            fn bad() r [] w [] {
+                try (Health) {
                     let x: Int = 1;
-                } catch {
-                    fail "err";
                 }
             }
         "#;
-        let err = parse_src(src).unwrap_err();
-        assert!(err.message.contains("scoped component name"));
+        let err = parse_src(missing_policy).unwrap_err();
+        assert!(err.message.contains("expected try policy"));
+
+        let legacy_comp = "component Pos { x: Float }";
+        assert!(parse_src(legacy_comp).is_err());
+
+        let legacy_reads = "fn f() reads [] writes [] { return; }";
+        assert!(parse_src(legacy_reads).is_err());
     }
 
     #[test]
     fn parses_string_methods_concat_and_conversions() {
         let src = r#"
-            fn parse_cmd(cmd: String, n: Int) -> Int reads [] writes [] {
+            fn parse_cmd(cmd: String, n: Int) -> Int r [] w [] {
                 let tagged: String = "hp=" + int_to_str(n);
                 if (cmd.starts_with("hp=") && cmd.contains("=")) {
                     let sub: String = cmd.slice(3, cmd.len());
@@ -1487,7 +1554,7 @@ mod tests {
                 Invalid,
             }
 
-            fn handle(cmd: Command) -> CommandLog reads [] writes [] {
+            fn handle(cmd: Command) -> CommandLog r [] w [] {
                 let mut hp: Int = 0;
                 match cmd {
                     Command.SetHp(v) => {
@@ -1520,7 +1587,7 @@ mod tests {
             import "game_math.aware";
             import "os_bridge/proc.aware";
 
-            fn main() -> Int reads [] writes [] {
+            fn main() -> Int r [] w [] {
                 return 0;
             }
         "#;

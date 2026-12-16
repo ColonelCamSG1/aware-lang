@@ -7,7 +7,7 @@ use std::process::{self, Command};
 
 use crate::parser::{
     AssignOp, BinaryOp, Block, ComponentDecl, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl,
-    Item, Program, Stmt, StructDecl, Type, UnaryOp,
+    Item, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +193,14 @@ fn find_c_compiler(target: TargetPlatform) -> Result<String, CodegenError> {
 // C11 Code Generator
 // ============================================================================
 
+#[derive(Clone)]
+struct ActiveTryFrame {
+    frame_var: String,
+    policy: TryPolicy,
+    components: HashSet<String>,
+    snap_vars: Vec<String>,
+}
+
 struct CGenerator<'a> {
     out: String,
     indent: usize,
@@ -219,7 +227,7 @@ struct CGenerator<'a> {
 
     /// Per-function state during body emission.
     var_scopes: Vec<HashMap<String, Type>>,
-    active_try_frames: Vec<String>,
+    active_try_frames: Vec<ActiveTryFrame>,
     try_counter: usize,
     match_counter: usize,
 }
@@ -595,7 +603,7 @@ static char **aware_g_argv = NULL;
             let _ = writeln!(self.out, "    }}");
             let _ = writeln!(
                 self.out,
-                "    uint32_t slot = aware_lease_{name}.free_stack[--aware_lease_{name}.free_top];"
+                "    volatile uint32_t slot = aware_lease_{name}.free_stack[--aware_lease_{name}.free_top];"
             );
             let _ = writeln!(self.out, "    aware_lease_{name}.occupied[slot] = true;");
             for field in &lease.fields {
@@ -691,7 +699,7 @@ static char **aware_g_argv = NULL;
 
     fn emit_try_runtime(&mut self) {
         self.out.push_str(
-            r#"/* === Stage 4.3: Component-Scoped Try/Catch Runtime (setjmp/longjmp) === */
+            r#"/* === Stage 4.3: Component-Scoped Try Policy Runtime (rollback/clamp/skip/halt) === */
 typedef struct AwareTryFrame {
     jmp_buf env;
     AwareString error_msg;
@@ -707,6 +715,41 @@ static _Noreturn void aware_fail(AwareString msg) {
     }
     fprintf(stderr, "aware fatal fail: %.*s\n", (int)msg.len, msg.ptr);
     exit(1);
+}
+
+static inline int64_t aware_clamp_i64(int64_t v) {
+    return (v < 0LL) ? 0LL : v;
+}
+
+static inline double aware_clamp_f64(double v) {
+    return (isnan(v) || isinf(v) || v < 0.0) ? 0.0 : v;
+}
+
+static inline size_t aware_clamp_soa_idx(int64_t idx) {
+    if (idx < 0LL) {
+        return 0u;
+    }
+    if ((uint64_t)idx >= (uint64_t)AWARE_SOA_CAPACITY) {
+        return (size_t)(AWARE_SOA_CAPACITY - 1u);
+    }
+    return (size_t)idx;
+}
+
+static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, int line) {
+    if (idx < 0LL || (uint64_t)idx >= (uint64_t)AWARE_SOA_CAPACITY) {
+        static char err_buf[160];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "%s index out of bounds at line %d (index=%" PRId64 ", cap=%u)",
+            comp,
+            line,
+            idx,
+            AWARE_SOA_CAPACITY
+        );
+        aware_fail(aware_str(err_buf));
+    }
+    return (size_t)idx;
 }
 
 "#,
@@ -1397,15 +1440,61 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             } => {
                 let lhs = self.emit_expr(target)?;
                 let rhs = self.emit_expr(value)?;
-                let op_str = match op {
-                    AssignOp::Assign => "=",
-                    AssignOp::AddAssign => "+=",
-                    AssignOp::SubAssign => "-=",
-                    AssignOp::MulAssign => "*=",
-                    AssignOp::DivAssign => "/=",
-                };
-                self.write_indent();
-                let _ = writeln!(self.out, "{lhs} {op_str} {rhs};");
+                let clamp_ty = self
+                    .target_component_name(target)
+                    .filter(|c| self.in_clamp_for(c))
+                    .and_then(|_| self.infer_expr_type(target))
+                    .filter(|t| matches!(t, Type::Int | Type::Float));
+
+                if let Some(ty) = clamp_ty {
+                    let clamp_fn = if ty == Type::Float {
+                        "aware_clamp_f64"
+                    } else {
+                        "aware_clamp_i64"
+                    };
+                    let c_ty = self.c_type(&ty);
+                    match op {
+                        AssignOp::Assign => {
+                            self.write_indent();
+                            let _ = writeln!(self.out, "{lhs} = {clamp_fn}({rhs});");
+                        }
+                        AssignOp::AddAssign
+                        | AssignOp::SubAssign
+                        | AssignOp::MulAssign
+                        | AssignOp::DivAssign => {
+                            let bin_sym = match op {
+                                AssignOp::AddAssign => "+",
+                                AssignOp::SubAssign => "-",
+                                AssignOp::MulAssign => "*",
+                                AssignOp::DivAssign => "/",
+                                AssignOp::Assign => unreachable!(),
+                            };
+                            self.write_indent();
+                            let _ = writeln!(self.out, "{{");
+                            self.indent += 1;
+                            self.write_indent();
+                            let _ = writeln!(self.out, "{c_ty} *aware_clamp_p = &({lhs});");
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "*aware_clamp_p = {clamp_fn}((*aware_clamp_p) {bin_sym} ({rhs}));"
+                            );
+                            self.indent -= 1;
+                            self.write_indent();
+                            self.out.push_str("}\n");
+                        }
+                    }
+                } else {
+                    let op_str = match op {
+                        AssignOp::Assign => "=",
+                        AssignOp::AddAssign => "+=",
+                        AssignOp::SubAssign => "-=",
+                        AssignOp::MulAssign => "*=",
+                        AssignOp::DivAssign => "/=",
+                    };
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{lhs} {op_str} {rhs};");
+                }
             }
             Stmt::IfAlive {
                 target,
@@ -1531,7 +1620,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.out.push_str("}\n");
             }
             Stmt::TryCatch {
-                component,
+                policy,
+                components,
                 try_block,
                 catch_binding,
                 catch_block,
@@ -1540,10 +1630,46 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 let frame_id = self.try_counter;
                 self.try_counter += 1;
                 let frame_var = format!("aware_try_frame_{frame_id}");
+                let comps_display = components.join(", ");
 
                 self.write_indent();
-                let _ = writeln!(self.out, "{{ /* try ({component}) */");
+                let _ = writeln!(self.out, "{{ /* try {policy} ({comps_display}) */");
                 self.indent += 1;
+
+                // For `rollback`, snapshot every listed component's global SoA/Lease storage.
+                let mut snaps: Vec<(String, String)> = Vec::new();
+                if *policy == TryPolicy::Rollback {
+                    for (idx, comp) in components.iter().enumerate() {
+                        let snap_var = format!("aware_snap_{frame_id}_{idx}");
+                        if self.soa_names.contains(comp) {
+                            let global_var = format!("aware_soa_{comp}");
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "AwareSoA_{comp} *{snap_var} = (AwareSoA_{comp} *)malloc(sizeof({global_var}));"
+                            );
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "if ({snap_var} != NULL) {{ memcpy({snap_var}, &{global_var}, sizeof({global_var})); }}"
+                            );
+                            snaps.push((snap_var, global_var));
+                        } else if self.lease_names.contains(comp) {
+                            let global_var = format!("aware_lease_{comp}");
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "AwareLeasePool_{comp} *{snap_var} = (AwareLeasePool_{comp} *)malloc(sizeof({global_var}));"
+                            );
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "if ({snap_var} != NULL) {{ memcpy({snap_var}, &{global_var}, sizeof({global_var})); }}"
+                            );
+                            snaps.push((snap_var, global_var));
+                        }
+                    }
+                }
 
                 self.write_indent();
                 let _ = writeln!(self.out, "AwareTryFrame {frame_var};");
@@ -1557,11 +1683,20 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 let _ = writeln!(self.out, "if (setjmp({frame_var}.env) == 0) {{");
 
                 self.indent += 1;
-                self.active_try_frames.push(frame_var.clone());
+                self.active_try_frames.push(ActiveTryFrame {
+                    frame_var: frame_var.clone(),
+                    policy: *policy,
+                    components: components.iter().cloned().collect(),
+                    snap_vars: snaps.iter().map(|(s, _)| s.clone()).collect(),
+                });
                 self.emit_block(try_block)?;
                 self.active_try_frames.pop();
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_try_top = {frame_var}.prev;");
+                for (snap_var, _) in &snaps {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "free({snap_var});");
+                }
                 self.indent -= 1;
 
                 self.write_indent();
@@ -1570,21 +1705,45 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_try_top = {frame_var}.prev;");
 
-                self.var_scopes.push(HashMap::new());
-                if let Some(binding) = catch_binding {
+                if *policy == TryPolicy::Rollback {
+                    for (snap_var, global_var) in &snaps {
+                        self.write_indent();
+                        let _ = writeln!(
+                            self.out,
+                            "if ({snap_var} != NULL) {{ memcpy(&{global_var}, {snap_var}, sizeof({global_var})); free({snap_var}); }}"
+                        );
+                    }
+                }
+
+                if let Some(cb) = catch_block {
+                    self.var_scopes.push(HashMap::new());
+                    if let Some(binding) = catch_binding {
+                        self.write_indent();
+                        let _ = writeln!(
+                            self.out,
+                            "AwareString aware_v_{binding} = {frame_var}.error_msg;"
+                        );
+                        if let Some(top) = self.var_scopes.last_mut() {
+                            top.insert(binding.clone(), Type::String);
+                        }
+                    }
+                    for s in &cb.stmts {
+                        self.emit_stmt(s)?;
+                    }
+                    self.var_scopes.pop();
+                }
+
+                if *policy == TryPolicy::Halt {
                     self.write_indent();
                     let _ = writeln!(
                         self.out,
-                        "AwareString aware_v_{binding} = {frame_var}.error_msg;"
+                        "fprintf(stderr, \"aware halt ({comps_display}): %.*s\\n\", (int){frame_var}.error_msg.len, {frame_var}.error_msg.ptr);"
                     );
-                    if let Some(top) = self.var_scopes.last_mut() {
-                        top.insert(binding.clone(), Type::String);
-                    }
+                    self.write_indent();
+                    self.out.push_str("fflush(stderr);\n");
+                    self.write_indent();
+                    self.out.push_str("exit(1);\n");
                 }
-                for s in &catch_block.stmts {
-                    self.emit_stmt(s)?;
-                }
-                self.var_scopes.pop();
 
                 self.indent -= 1;
                 self.write_indent();
@@ -1595,9 +1754,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.out.push_str("}\n");
             }
             Stmt::Return { value, .. } => {
-                // Evaluate return value BEFORE unwinding active try frames if returning inside try,
-                // or simply unwind active try frames right before returning.
+                // Evaluate return value BEFORE unwinding active try frames & freeing rollback snapshots.
                 if let Some(outer_frame) = self.active_try_frames.first().cloned() {
+                    let active_snaps: Vec<String> = self
+                        .active_try_frames
+                        .iter()
+                        .rev()
+                        .flat_map(|f| f.snap_vars.iter().cloned())
+                        .collect();
                     if let Some(expr) = value {
                         let ret_code = self.emit_expr(expr)?;
                         let ret_ty = self.infer_expr_type(expr).unwrap_or(Type::Int);
@@ -1608,7 +1772,15 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         self.write_indent();
                         let _ = writeln!(self.out, "{c_ty} aware_ret_tmp = {ret_code};");
                         self.write_indent();
-                        let _ = writeln!(self.out, "aware_try_top = {outer_frame}.prev;");
+                        let _ = writeln!(
+                            self.out,
+                            "aware_try_top = {}.prev;",
+                            outer_frame.frame_var
+                        );
+                        for snap_var in active_snaps {
+                            self.write_indent();
+                            let _ = writeln!(self.out, "free({snap_var});");
+                        }
                         self.write_indent();
                         self.out.push_str("return aware_ret_tmp;\n");
                         self.indent -= 1;
@@ -1616,7 +1788,15 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         self.out.push_str("}\n");
                     } else {
                         self.write_indent();
-                        let _ = writeln!(self.out, "aware_try_top = {outer_frame}.prev;");
+                        let _ = writeln!(
+                            self.out,
+                            "aware_try_top = {}.prev;",
+                            outer_frame.frame_var
+                        );
+                        for snap_var in active_snaps {
+                            self.write_indent();
+                            let _ = writeln!(self.out, "free({snap_var});");
+                        }
                         self.write_indent();
                         self.out.push_str("return;\n");
                     }
@@ -1851,17 +2031,26 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     Ok(format!("{callee_code}({joined})"))
                 }
             }
-            Expr::FieldAccess { object, field, .. } => match object.as_ref() {
-                // `Position[idx].x` -> `aware_soa_Position.f_x[(size_t)(idx)]`
+            Expr::FieldAccess {
+                object,
+                field,
+                span,
+            } => match object.as_ref() {
+                // `Position[idx].x` -> `aware_soa_Position.f_x[...]`
                 Expr::Index {
                     object: arr, index, ..
                 } => {
                     if let Expr::Ident(comp, _) = arr.as_ref() {
                         if self.soa_names.contains(comp) {
                             let idx_code = self.emit_expr(index)?;
-                            return Ok(format!(
-                                "aware_soa_{comp}.f_{field}[(size_t)({idx_code})]"
-                            ));
+                            let idx_expr = if self.in_clamp_for(comp) {
+                                format!("aware_clamp_soa_idx({idx_code})")
+                            } else if self.in_checked_soa_for(comp) {
+                                format!("aware_check_soa_idx(\"{comp}\", {idx_code}, {})", span.line)
+                            } else {
+                                format!("(size_t)({idx_code})")
+                            };
+                            return Ok(format!("aware_soa_{comp}.f_{field}[{idx_expr}]"));
                         }
                     }
                     Err(CodegenError {
@@ -1924,6 +2113,46 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
     // ------------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------------
+
+    fn in_clamp_for(&self, comp: &str) -> bool {
+        self.active_try_frames
+            .last()
+            .is_some_and(|f| f.policy == TryPolicy::Clamp && f.components.contains(comp))
+    }
+
+    fn in_checked_soa_for(&self, comp: &str) -> bool {
+        self.active_try_frames
+            .last()
+            .is_some_and(|f| f.policy != TryPolicy::Clamp && f.components.contains(comp))
+    }
+
+    fn target_component_name(&self, expr: &Expr) -> Option<String> {
+        let Expr::FieldAccess { object, .. } = expr else {
+            return None;
+        };
+        match object.as_ref() {
+            Expr::Index { object: arr, .. } => {
+                if let Expr::Ident(comp, _) = arr.as_ref() {
+                    if self.soa_names.contains(comp) {
+                        return Some(comp.clone());
+                    }
+                }
+                None
+            }
+            Expr::Ident(name, _) => {
+                if self.soa_names.contains(name) {
+                    return Some(name.clone());
+                }
+                if let Some(Type::Named(ty_name)) = self.lookup_var_type(name) {
+                    if self.lease_names.contains(ty_name) || self.soa_names.contains(ty_name) {
+                        return Some(ty_name.clone());
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 
     fn write_indent(&mut self) {
         for _ in 0..self.indent {
@@ -2250,7 +2479,9 @@ fn collect_list_types_in_stmt(stmt: &Stmt, seen: &mut HashSet<String>, out: &mut
             ..
         } => {
             collect_list_types_in_block(try_block, seen, out);
-            collect_list_types_in_block(catch_block, seen, out);
+            if let Some(cb) = catch_block {
+                collect_list_types_in_block(cb, seen, out);
+            }
         }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
@@ -2363,7 +2594,7 @@ mod tests {
         "#;
         let hash = sha256_hex(bridge_src.as_bytes());
         let lock_text = format!(
-            "file os_bridge/io.aware sha256={hash}\nexport os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n"
+            "file os_bridge/io.aware sha256={hash}\nexport os_log from os_bridge/io.aware r=[] w=[OsConsole]\n"
         );
         let lock = BridgeLock::parse(&lock_text).unwrap();
         (lock, vec![("os_bridge/io.aware".to_string(), parse(bridge_src))])
@@ -2373,21 +2604,21 @@ mod tests {
     fn emits_packed_soa_timing_wheel_and_setjmp_frames() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Position {
+            comp Position {
                 x: Float,
                 y: Float,
             }
 
-            component Health {
+            comp Health {
                 hp: Int,
             }
 
-            lease component Projectile {
+            lease comp Projectile {
                 vx: Float,
                 damage: Int,
             }
 
-            fn main() -> Int reads [Position, Health, Projectile] writes [Position, Health, Projectile, OsConsole] {
+            fn main() -> Int r [Position, Health, Projectile] w [Position, Health, Projectile, OsConsole] {
                 Position[0].x = 1.5;
                 Position[0].y = 2.5;
                 let p: Projectile = Projectile.spawn(2);
@@ -2402,13 +2633,11 @@ mod tests {
                     os_log("expired", 0);
                 }
 
-                try (Health) {
+                try rollback (Health) {
                     Health[0].hp = Health[0].hp - 50;
                     if Health[0].hp < 0 {
                         fail "underflow";
                     }
-                } catch {
-                    Health[0].hp = 0;
                 }
 
                 let rc: Int = os_log("hp", Health[0].hp);
@@ -2449,15 +2678,15 @@ mod tests {
     fn compiles_and_executes_native_binary_with_live_and_expired_lease() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Health {
+            comp Health {
                 hp: Int,
             }
 
-            lease component Projectile {
+            lease comp Projectile {
                 damage: Int,
             }
 
-            fn check_bullet(b: Projectile) -> Int reads [Projectile] writes [OsConsole] {
+            fn check_bullet(b: Projectile) -> Int r [Projectile] w [OsConsole] {
                 if alive(b) {
                     os_log("bullet_live", b.damage);
                     return b.damage;
@@ -2467,7 +2696,7 @@ mod tests {
                 }
             }
 
-            fn main() -> Int reads [Health, Projectile] writes [Health, Projectile, OsConsole] {
+            fn main() -> Int r [Health, Projectile] w [Health, Projectile, OsConsole] {
                 Health[0].hp = 20;
                 let b: Projectile = Projectile.spawn(2);
                 if alive(b) {
@@ -2478,13 +2707,8 @@ mod tests {
 
                 let dmg1: Int = check_bullet(b);
 
-                try (Health) {
+                try clamp (Health) {
                     Health[0].hp = Health[0].hp - dmg1;
-                    if Health[0].hp < 0 {
-                        fail "hp underflow";
-                    }
-                } catch {
-                    Health[0].hp = 0;
                 }
                 os_log("hp_after_recovery", Health[0].hp);
 
@@ -2536,11 +2760,11 @@ mod tests {
     fn emits_portable_windows_c11_and_normalizes_exe_output() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Counter {
+            comp Counter {
                 val: Int,
             }
 
-            fn main() -> Int reads [Counter] writes [Counter, OsConsole] {
+            fn main() -> Int r [Counter] w [Counter, OsConsole] {
                 Counter[0].val = 7;
                 let rc: Int = os_log("win_counter", Counter[0].val);
                 return rc;
@@ -2588,15 +2812,15 @@ mod tests {
     fn compiles_and_executes_while_loop_and_all_comparison_logical_ops() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Position {
+            comp Position {
                 x: Float,
             }
 
-            component Health {
+            comp Health {
                 hp: Int,
             }
 
-            fn main() -> Int reads [Position, Health] writes [Position, Health, OsConsole] {
+            fn main() -> Int r [Position, Health] w [Position, Health, OsConsole] {
                 let count: Int = 4;
                 let mut i: Int = 0;
                 while (i < count) {
@@ -2661,11 +2885,11 @@ mod tests {
     fn emits_and_executes_typed_dynamic_list_with_growth_and_bounds_catch() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Health {
+            comp Health {
                 hp: Int,
             }
 
-            fn main() -> Int reads [Health] writes [Health, OsConsole] {
+            fn main() -> Int r [Health] w [Health, OsConsole] {
                 let scores: List<Int> = List.new();
                 let mut i: Int = 0;
                 while (i < 12) {
@@ -2686,7 +2910,7 @@ mod tests {
                 os_log("list_after_clear", scores.len());
 
                 Health[0].hp = 50;
-                try (Health) {
+                try skip (Health) {
                     let bad: Int = scores.get(99);
                     Health[0].hp = Health[0].hp - bad;
                 } catch {
@@ -2739,7 +2963,7 @@ mod tests {
     #[test]
     fn list_out_of_bounds_outside_try_aborts_with_line_info() {
         let src = r#"
-            fn main() -> Int reads [] writes [] {
+            fn main() -> Int r [] w [] {
                 let xs = List<Int>.new();
                 xs.push(10);
                 let bad: Int = xs.get(5);
@@ -2803,10 +3027,10 @@ mod tests {
         let lock_text = format!(
             "file os_bridge/io.aware sha256={}\n\
              file os_bridge/fs.aware sha256={}\n\
-             export os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n\
-             export fs_read from os_bridge/fs.aware reads=[OsFs] writes=[]\n\
-             export fs_write from os_bridge/fs.aware reads=[] writes=[OsFs]\n\
-             export fs_exists from os_bridge/fs.aware reads=[OsFs] writes=[]\n",
+             export os_log from os_bridge/io.aware r=[] w=[OsConsole]\n\
+             export fs_read from os_bridge/fs.aware r=[OsFs] w=[]\n\
+             export fs_write from os_bridge/fs.aware r=[] w=[OsFs]\n\
+             export fs_exists from os_bridge/fs.aware r=[OsFs] w=[]\n",
             sha256_hex(io_src.as_bytes()),
             sha256_hex(fs_src.as_bytes())
         );
@@ -2825,11 +3049,11 @@ mod tests {
 
         let src = format!(
             r#"
-            component Health {{
+            comp Health {{
                 hp: Int,
             }}
 
-            fn main() -> Int reads [Health, OsFs] writes [Health, OsConsole, OsFs] {{
+            fn main() -> Int r [Health, OsFs] w [Health, OsConsole, OsFs] {{
                 let path: String = "{tmp_path_str}";
                 let wrote: Bool = fs_write(path, "aware_saved_payload");
                 if (wrote && fs_exists(path)) {{
@@ -2839,13 +3063,12 @@ mod tests {
                     }}
                 }}
 
-                try (Health) {{
+                Health[0].hp = 77;
+                try skip (Health) {{
                     let ghost: String = fs_read("{missing_path}");
                     if (ghost != "") {{
                         Health[0].hp = 999;
                     }}
-                }} catch {{
-                    Health[0].hp = 77;
                 }}
                 os_log("fs_missing_recovered_hp", Health[0].hp);
                 return 0;
@@ -2886,33 +3109,31 @@ mod tests {
     fn compiles_and_executes_string_ops_conversions_and_try_recovery() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Health {
+            comp Health {
                 hp: Int,
             }
 
-            fn main() -> Int reads [Health] writes [Health, OsConsole] {
+            fn main() -> Int r [Health] w [Health, OsConsole] {
                 let prefix: String = "set_hp:";
                 let cmd: String = prefix + int_to_str(250);
                 if (cmd.starts_with("set_hp:") && cmd.contains("250") && cmd.char_at(7) == "2") {
                     let num_str: String = cmd.slice(7, cmd.len());
-                    try (Health) {
+                    try rollback (Health) {
                         Health[0].hp = str_to_int(num_str);
-                    } catch {
-                        Health[0].hp = 100;
                     }
                 }
                 os_log("parsed_hp", Health[0].hp);
 
-                // Invalid integer inside try (Health) -> catch recovers to 55
-                try (Health) {
+                // Invalid integer inside try skip (Health) with custom catch -> recovers to 55
+                try skip (Health) {
                     Health[0].hp = str_to_int("not_a_num");
                 } catch {
                     Health[0].hp = 55;
                 }
                 os_log("bad_int_recovered_hp", Health[0].hp);
 
-                // Out-of-bounds slice inside try (Health) -> catch recovers to 33
-                try (Health) {
+                // Out-of-bounds slice inside try skip (Health) -> recovers to 33
+                try skip (Health) {
                     let bad_slice: String = cmd.slice(0, 999);
                     if (bad_slice != "") {
                         Health[0].hp = 1;
@@ -2969,7 +3190,7 @@ mod tests {
     fn compiles_and_executes_struct_enum_match_and_list_of_structs() {
         let (lock, bridge_mods) = bridge_fixture();
         let src = r#"
-            component Health {
+            comp Health {
                 hp: Int,
             }
 
@@ -2984,7 +3205,7 @@ mod tests {
                 Invalid,
             }
 
-            fn parse_command(raw: String) -> Command reads [] writes [] {
+            fn parse_command(raw: String) -> Command r [] w [] {
                 if (raw == "reset") {
                     return Command.Reset;
                 }
@@ -2998,8 +3219,8 @@ mod tests {
                 return Command.Invalid;
             }
 
-            fn dispatch(cmd: Command) -> Int reads [Health] writes [Health] {
-                try (Health) {
+            fn dispatch(cmd: Command) -> Int r [Health] w [Health] {
+                try skip (Health) {
                     match cmd {
                         Command.SetHp(v) => {
                             Health[0].hp = v;
@@ -3017,7 +3238,7 @@ mod tests {
                 return Health[0].hp;
             }
 
-            fn main() -> Int reads [Health] writes [Health, OsConsole] {
+            fn main() -> Int r [Health] w [Health, OsConsole] {
                 let logs: List<CommandLog> = List.new();
                 let r1: String = "set_hp:140";
                 let r2: String = "reset";
@@ -3103,10 +3324,10 @@ mod tests {
         let lock_text = format!(
             "file os_bridge/io.aware sha256={}\n\
              file os_bridge/proc.aware sha256={}\n\
-             export os_log from os_bridge/io.aware reads=[] writes=[OsConsole]\n\
-             export proc_exec from os_bridge/proc.aware reads=[] writes=[OsProc]\n\
-             export cli_argc from os_bridge/proc.aware reads=[OsProc] writes=[]\n\
-             export cli_argv from os_bridge/proc.aware reads=[OsProc] writes=[]\n",
+             export os_log from os_bridge/io.aware r=[] w=[OsConsole]\n\
+             export proc_exec from os_bridge/proc.aware r=[] w=[OsProc]\n\
+             export cli_argc from os_bridge/proc.aware r=[OsProc] w=[]\n\
+             export cli_argv from os_bridge/proc.aware r=[OsProc] w=[]\n",
             sha256_hex(io_src.as_bytes()),
             sha256_hex(proc_src.as_bytes())
         );
@@ -3117,7 +3338,7 @@ mod tests {
         ];
 
         let src = r#"
-            fn main() -> Int reads [OsProc] writes [OsConsole, OsProc] {
+            fn main() -> Int r [OsProc] w [OsConsole, OsProc] {
                 let argc: Int = cli_argc();
                 os_log("argc", argc);
                 if (argc > 1) {
@@ -3155,5 +3376,117 @@ mod tests {
         assert!(stdout.contains("[aware] arg1_match: 1"), "got:\n{stdout}");
         assert!(stdout.contains("aware_subproc_ok"), "got:\n{stdout}");
         assert!(stdout.contains("[aware] exec_rc: 0"), "got:\n{stdout}");
+    }
+
+    #[test]
+    fn executes_all_four_try_policies_rollback_clamp_skip_and_halt() {
+        let (lock, bridge_mods) = bridge_fixture();
+        // 1. Test rollback (multi-component), clamp (numeric + OOB index), and skip (OOB abort)
+        let src = r#"
+            comp Health {
+                hp: Int,
+            }
+
+            comp Position {
+                x: Float,
+            }
+
+            fn main() -> Int r [Health, Position] w [Health, Position, OsConsole] {
+                Health[0].hp = 100;
+                Position[0].x = 12.0;
+
+                // rollback: mutates both Health and Position, then fails -> both restored!
+                try rollback (Health, Position) {
+                    Health[0].hp = 15;
+                    Position[0].x = 999.0;
+                    fail "abort transaction";
+                }
+                os_log("rollback_hp", Health[0].hp);
+                if (Position[0].x == 12.0) {
+                    os_log("rollback_pos_ok", 1);
+                }
+
+                // clamp: underflows Int and Float -> clamped to 0 without failing!
+                try clamp (Health, Position) {
+                    Health[0].hp -= 250;
+                    Position[0].x = Position[0].x - 50.0;
+                }
+                os_log("clamp_hp", Health[0].hp);
+                if (Position[0].x == 0.0) {
+                    os_log("clamp_pos_ok", 1);
+                }
+
+                // skip: OOB index aborts remaining lines cleanly and continues
+                Health[0].hp = 42;
+                try skip (Health) {
+                    let bad: Int = Health[9999].hp;
+                    Health[0].hp = bad;
+                }
+                os_log("skip_hp", Health[0].hp);
+                return 0;
+            }
+        "#;
+
+        let prog = parse(src);
+        audit_in_memory("game/policies.aware", &prog, Some(&lock), &bridge_mods)
+            .expect("Stage 3 audit should pass");
+        let c_code = generate_c(&prog, &bridge_mods, TargetPlatform::LinuxX86_64)
+            .expect("Stage 4 codegen should succeed");
+
+        let bin_path = env::temp_dir().join(format!("awarec_pol_e2e_{}", process::id()));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] rollback_hp: 100"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] rollback_pos_ok: 1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] clamp_hp: 0"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] clamp_pos_ok: 1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] skip_hp: 42"), "got:\n{stdout}");
+
+        // 2. Test halt: prints clear runtime error to stderr and exits non-zero
+        let halt_src = r#"
+            comp Health {
+                hp: Int,
+            }
+
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 10;
+                try halt (Health) {
+                    Health[0].hp -= 50;
+                    if (Health[0].hp < 0) {
+                        fail "critical health failure";
+                    }
+                }
+                return Health[0].hp;
+            }
+        "#;
+        let halt_prog = parse(halt_src);
+        audit_in_memory("game/halt.aware", &halt_prog, None, &[])
+            .expect("halt test should pass Stage 3");
+        let halt_c = generate_c(&halt_prog, &[], TargetPlatform::LinuxX86_64)
+            .expect("halt codegen should succeed");
+        let halt_bin = env::temp_dir().join(format!("awarec_halt_e2e_{}", process::id()));
+        compile_c_to_binary(&halt_c, &halt_bin, None, TargetPlatform::LinuxX86_64)
+            .expect("halt C compilation should succeed");
+        let halt_out = Command::new(&halt_bin)
+            .output()
+            .expect("halt binary should execute");
+        let _ = fs::remove_file(&halt_bin);
+
+        assert!(
+            !halt_out.status.success(),
+            "expected non-zero exit from try halt"
+        );
+        let stderr = String::from_utf8_lossy(&halt_out.stderr);
+        assert!(
+            stderr.contains("aware halt (Health): critical health failure"),
+            "expected halt diagnostic on stderr, got:\n{stderr}"
+        );
     }
 }
