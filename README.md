@@ -5,7 +5,8 @@
     ██║  ██║╚███╔███╔╝██║  ██║██║  ██║███████╗ 
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
-    A data-oriented, AI-auditable language for deterministic games
+    A data-oriented, AI-auditable language, Coded by AI
+    I am just a novice coder with and idea
                        [ v0.20.0 Alpha ]
 
 ---
