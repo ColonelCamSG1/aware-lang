@@ -1,0 +1,191 @@
+// Zone 1: Backend-agnostic hardware Z-buffered 3D graphics OS bridge.
+// Currently backed by OpenGL 4.6 Core (GLSL 4.60) in os_bridge/gfx3d_gl_bridge.c,
+// designed so a Vulkan 1.4 backend can replace it behind the exact same Aware API.
+// Importing "os_bridge/gfx3d.aware" automatically compiles os_bridge/gfx3d_gl_bridge.c
+// and links -lGL (or -lopengl32 on Windows) plus -lSDL3.
+
+// --- Raw C-FFI bindings (implemented in os_bridge/gfx3d_gl_bridge.c) ---
+extern fn aware_gfx3d_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
+extern fn aware_gfx3d_close() -> Void r [] w [Display];
+extern fn aware_gfx3d_begin_frame(r: Float, g: Float, b: Float) -> Void r [] w [Display];
+extern fn aware_gfx3d_end_frame() -> Void r [] w [Display];
+extern fn aware_gfx3d_set_camera(
+    eye_x: Float,
+    eye_y: Float,
+    eye_z: Float,
+    target_x: Float,
+    target_y: Float,
+    target_z: Float,
+    fov_deg: Float,
+    near_z: Float,
+    far_z: Float
+) -> Void r [] w [Display];
+extern fn aware_gfx3d_set_light(
+    dir_x: Float,
+    dir_y: Float,
+    dir_z: Float,
+    r: Float,
+    g: Float,
+    b: Float
+) -> Void r [] w [Display];
+extern fn aware_gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display];
+extern fn aware_gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display];
+extern fn aware_gfx3d_draw_mesh(handle: Int, in model_mat: [Float]) -> Void r [] w [Display];
+extern fn aware_gfx3d_draw_mesh_trs(
+    handle: Int,
+    tx: Float,
+    ty: Float,
+    tz: Float,
+    rx: Float,
+    ry: Float,
+    rz: Float,
+    sx: Float,
+    sy: Float,
+    sz: Float
+) -> Void r [] w [Display];
+extern fn aware_gfx3d_backend_name() -> String r [Display] w [];
+extern fn aware_gfx3d_version_string() -> String r [Display] w [];
+
+extern fn aware_gfx3d_poll_event() -> Int r [Input] w [];
+extern fn aware_gfx3d_key_down(scancode: Int) -> Int r [Input] w [];
+extern fn aware_gfx3d_mouse_x() -> Int r [Input] w [];
+extern fn aware_gfx3d_mouse_y() -> Int r [Input] w [];
+extern fn aware_gfx3d_mouse_down(button: Int) -> Int r [Input] w [];
+extern fn aware_gfx3d_time_ticks_ms() -> Int r [Time] w [];
+extern fn aware_gfx3d_time_delta() -> Float r [Time] w [];
+
+// --- Lifecycle & Frame Control (w [Display]) ---
+
+fn gfx3d_open(title: String, width: Int, height: Int) -> Int r [] w [Display] {
+    let ok: Int = aware_gfx3d_open(title, width, height);
+    return ok;
+}
+
+fn gfx3d_close() -> Void r [] w [Display] {
+    aware_gfx3d_close();
+}
+
+fn gfx3d_begin_frame(r: Float, g: Float, b: Float) -> Void r [] w [Display] {
+    aware_gfx3d_begin_frame(r, g, b);
+}
+
+fn gfx3d_end_frame() -> Void r [] w [Display] {
+    aware_gfx3d_end_frame();
+}
+
+// --- Camera & Lighting (w [Display]) ---
+
+fn gfx3d_set_camera(
+    eye_x: Float,
+    eye_y: Float,
+    eye_z: Float,
+    target_x: Float,
+    target_y: Float,
+    target_z: Float,
+    fov_deg: Float,
+    near_z: Float,
+    far_z: Float
+) -> Void r [] w [Display] {
+    aware_gfx3d_set_camera(
+        eye_x,
+        eye_y,
+        eye_z,
+        target_x,
+        target_y,
+        target_z,
+        fov_deg,
+        near_z,
+        far_z
+    );
+}
+
+fn gfx3d_set_light(
+    dir_x: Float,
+    dir_y: Float,
+    dir_z: Float,
+    r: Float,
+    g: Float,
+    b: Float
+) -> Void r [] w [Display] {
+    aware_gfx3d_set_light(dir_x, dir_y, dir_z, r, g, b);
+}
+
+// --- Mesh Upload & Drawing (w [Display]) ---
+// Vertex layout: 9 interleaved Floats per vertex (px, py, pz, nx, ny, nz, r, g, b).
+
+fn gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display] {
+    let handle: Int = aware_gfx3d_mesh_create(verts, indices);
+    return handle;
+}
+
+fn gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display] {
+    aware_gfx3d_mesh_destroy(handle);
+}
+
+fn gfx3d_draw_mesh(handle: Int, in model_mat: [Float]) -> Void r [] w [Display] {
+    aware_gfx3d_draw_mesh(handle, model_mat);
+}
+
+fn gfx3d_draw_mesh_trs(
+    handle: Int,
+    tx: Float,
+    ty: Float,
+    tz: Float,
+    rx: Float,
+    ry: Float,
+    rz: Float,
+    sx: Float,
+    sy: Float,
+    sz: Float
+) -> Void r [] w [Display] {
+    aware_gfx3d_draw_mesh_trs(handle, tx, ty, tz, rx, ry, rz, sx, sy, sz);
+}
+
+// --- Backend Introspection (r [Display]) ---
+
+fn gfx3d_backend_name() -> String r [Display] w [] {
+    let name: String = aware_gfx3d_backend_name();
+    return name;
+}
+
+fn gfx3d_version_string() -> String r [Display] w [] {
+    let ver: String = aware_gfx3d_version_string();
+    return ver;
+}
+
+// --- Window Events, Input & Timing (r [Input] / r [Time]) ---
+
+fn gfx3d_poll_event() -> Int r [Input] w [] {
+    let quit: Int = aware_gfx3d_poll_event();
+    return quit;
+}
+
+fn gfx3d_key_down(scancode: Int) -> Int r [Input] w [] {
+    let down: Int = aware_gfx3d_key_down(scancode);
+    return down;
+}
+
+fn gfx3d_mouse_x() -> Int r [Input] w [] {
+    let mx: Int = aware_gfx3d_mouse_x();
+    return mx;
+}
+
+fn gfx3d_mouse_y() -> Int r [Input] w [] {
+    let my: Int = aware_gfx3d_mouse_y();
+    return my;
+}
+
+fn gfx3d_mouse_down(button: Int) -> Int r [Input] w [] {
+    let down: Int = aware_gfx3d_mouse_down(button);
+    return down;
+}
+
+fn gfx3d_time_ticks_ms() -> Int r [Time] w [] {
+    let ms: Int = aware_gfx3d_time_ticks_ms();
+    return ms;
+}
+
+fn gfx3d_time_delta() -> Float r [Time] w [] {
+    let dt: Float = aware_gfx3d_time_delta();
+    return dt;
+}

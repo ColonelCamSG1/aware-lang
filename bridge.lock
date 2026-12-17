@@ -5,6 +5,7 @@
 #   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]
 
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
+file os_bridge/gfx3d.aware sha256=9b72faa0cf5da7e0b3cd522d947831467d82981dc3f5cd5916a1e727db1f73bc
 file os_bridge/io.aware sha256=d8d0bb0c4d9ed78901263c1b194f3bf9e92cd4f210f99c6517c6d06a0d267d66
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
 file os_bridge/sdl3.aware sha256=0a75eb5cc9356ef9a511a2c9f3ad0ee08b9763076fae127a9b60cf7d307d9033
@@ -33,6 +34,25 @@ export display_push_triangle from os_bridge/sdl3.aware r=[] w=[Display]
 export fs_exists from os_bridge/fs.aware r=[OsFs] w=[]
 export fs_read from os_bridge/fs.aware r=[OsFs] w=[]
 export fs_write from os_bridge/fs.aware r=[] w=[OsFs]
+export gfx3d_backend_name from os_bridge/gfx3d.aware r=[Display] w=[]
+export gfx3d_begin_frame from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_close from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_draw_mesh from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_draw_mesh_trs from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_end_frame from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_key_down from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_mesh_create from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_mesh_destroy from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_mouse_down from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_mouse_x from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_mouse_y from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_open from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_poll_event from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_set_camera from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_set_light from os_bridge/gfx3d.aware r=[] w=[Display]
+export gfx3d_time_delta from os_bridge/gfx3d.aware r=[Time] w=[]
+export gfx3d_time_ticks_ms from os_bridge/gfx3d.aware r=[Time] w=[]
+export gfx3d_version_string from os_bridge/gfx3d.aware r=[Display] w=[]
 export input_key_down from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_down from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_x from os_bridge/sdl3.aware r=[Input] w=[]

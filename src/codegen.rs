@@ -114,6 +114,7 @@ pub struct BuildOptions {
     pub extra_include_dirs: Vec<PathBuf>,
     pub extra_link_flags: Vec<String>,
     pub requires_sdl3: bool,
+    pub requires_gfx3d: bool,
     pub sdl3_dll_path: Option<PathBuf>,
 }
 
@@ -199,6 +200,53 @@ pub fn program_uses_sdl3(
         }
     }
     used
+}
+
+/// Checks whether a program requires the 3D OpenGL bridge (`os_bridge/gfx3d.aware`) and `-lGL`.
+pub fn program_uses_gfx3d(
+    program: &Program,
+    imported_files: &[String],
+    bridge_modules: &[(String, Program)],
+    extra_link_flags: &[String],
+) -> bool {
+    if extra_link_flags
+        .iter()
+        .any(|f| f == "-lGL" || f.eq_ignore_ascii_case("-lopengl32"))
+    {
+        return true;
+    }
+    if imported_files.iter().any(|p| p == "os_bridge/gfx3d.aware") {
+        return true;
+    }
+
+    let mut gfx_symbols: HashSet<String> = HashSet::new();
+    for (bpath, bprog) in bridge_modules {
+        if bpath == "os_bridge/gfx3d.aware" {
+            for item in &bprog.items {
+                match item {
+                    Item::Fn(f) => {
+                        gfx_symbols.insert(f.name.clone());
+                    }
+                    Item::ExternFn(e) => {
+                        gfx_symbols.insert(e.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if gfx_symbols.is_empty() {
+        return false;
+    }
+
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            if block_calls_any(&f.body, &gfx_symbols) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn block_calls_any(block: &Block, symbols: &HashSet<String>) -> bool {
@@ -340,7 +388,13 @@ pub fn compile_c_to_binary_with_options(
 ) -> Result<String, CodegenError> {
     let cc = find_c_compiler(target)?;
 
+    let needs_gfx3d = options.requires_gfx3d
+        || options
+            .extra_link_flags
+            .iter()
+            .any(|f| f == "-lGL" || f.eq_ignore_ascii_case("-lopengl32"));
     let needs_sdl3 = options.requires_sdl3
+        || needs_gfx3d
         || options
             .extra_link_flags
             .iter()
@@ -423,6 +477,18 @@ pub fn compile_c_to_binary_with_options(
             .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"))
     {
         post_flags.push("-lSDL3".to_string());
+    }
+    if needs_gfx3d {
+        let gl_flag = match target {
+            TargetPlatform::LinuxX86_64 => "-lGL",
+            TargetPlatform::WindowsX86_64 => "-lopengl32",
+        };
+        if !post_flags
+            .iter()
+            .any(|f| f == gl_flag || f.eq_ignore_ascii_case(gl_flag))
+        {
+            post_flags.push(gl_flag.to_string());
+        }
     }
     if needs_sdl3
         && target == TargetPlatform::WindowsX86_64
@@ -2965,14 +3031,20 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         for elem_ty in slices {
             let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
             let c_elem = self.c_type(&elem_ty);
+            let _ = writeln!(self.out, "#ifndef AWARE_CONST_SLICE_{suffix}_DEFINED");
+            let _ = writeln!(self.out, "#define AWARE_CONST_SLICE_{suffix}_DEFINED");
             let _ = writeln!(self.out, "typedef struct {{");
             let _ = writeln!(self.out, "    const {c_elem} *ptr;");
             let _ = writeln!(self.out, "    int64_t len;");
-            let _ = writeln!(self.out, "}} AwareConstSlice_{suffix};\n");
+            let _ = writeln!(self.out, "}} AwareConstSlice_{suffix};");
+            let _ = writeln!(self.out, "#endif\n");
+            let _ = writeln!(self.out, "#ifndef AWARE_SLICE_{suffix}_DEFINED");
+            let _ = writeln!(self.out, "#define AWARE_SLICE_{suffix}_DEFINED");
             let _ = writeln!(self.out, "typedef struct {{");
             let _ = writeln!(self.out, "    {c_elem} *ptr;");
             let _ = writeln!(self.out, "    int64_t len;");
-            let _ = writeln!(self.out, "}} AwareSlice_{suffix};\n");
+            let _ = writeln!(self.out, "}} AwareSlice_{suffix};");
+            let _ = writeln!(self.out, "#endif\n");
         }
     }
 
@@ -9140,6 +9212,11 @@ mod tests {
             include_str!("../os_bridge/sdl3_bridge.c"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -9182,7 +9259,7 @@ mod tests {
             extra_include_dirs: vec![dir.join("os_bridge")],
             extra_link_flags: vec!["-lSDL3".to_string()],
             requires_sdl3: true,
-            sdl3_dll_path: None,
+            ..Default::default()
         };
         compile_c_to_binary_with_options(
             &c_code,
@@ -9259,6 +9336,11 @@ mod tests {
             include_str!("../os_bridge/sdl3_bridge.c"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -9305,7 +9387,7 @@ mod tests {
             extra_include_dirs: vec![dir.join("os_bridge")],
             extra_link_flags: vec!["-lSDL3".to_string(), "-Werror".to_string()],
             requires_sdl3: true,
-            sdl3_dll_path: None,
+            ..Default::default()
         };
         compile_c_to_binary_with_options(
             &c_code,
@@ -9347,6 +9429,11 @@ mod tests {
         fs::write(
             dir.join("os_bridge/sdl3.aware"),
             include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
         )
         .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
@@ -9780,6 +9867,11 @@ mod tests {
             include_str!("../os_bridge/sdl3_bridge.c"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -10119,6 +10211,11 @@ mod tests {
             include_str!("../os_bridge/sdl3_bridge.c"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -10326,6 +10423,170 @@ mod tests {
         assert!(
             stdout.contains("[aware] heavy_mismatches: 0"),
             "expected 0 heavy-loop mismatches across 100,000 elements, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn gfx3d_opengl46_bridge_compiles_pedantic_zero_warnings_and_smoke_tests() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = match find_c_compiler(TargetPlatform::LinuxX86_64) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[project_root.join("os_bridge")],
+            &["-lSDL3".to_string()],
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_gfx3d_gl46_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(
+            dir.join("os_bridge/io.aware"),
+            include_str!("../os_bridge/io.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/fs.aware"),
+            include_str!("../os_bridge/fs.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_gl_bridge.h"),
+            include_str!("../os_bridge/gfx3d_gl_bridge.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_gl_bridge.c"),
+            include_str!("../os_bridge/gfx3d_gl_bridge.c"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        let main_path = dir.join("main.aware");
+        let src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [Display, Input, Time] w [Display, OsConsole] {
+                let backend = gfx3d_backend_name();
+                os_log(backend, backend.len());
+                let ok = gfx3d_open("Aware GL 4.6 Smoke", 320, 200);
+                if (ok == 0) {
+                    os_log("gl_context_unavailable", 0);
+                    return 0;
+                }
+                let ver = gfx3d_version_string();
+                os_log(ver, ver.len());
+
+                let verts = [
+                    0.0,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.3, 0.2,
+                   -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.3,
+                    0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.4, 1.0
+                ];
+                let idx = [0, 1, 2];
+                let model = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0
+                ];
+                let mesh = gfx3d_mesh_create(verts, idx);
+                gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
+                gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
+
+                let dt = gfx3d_time_delta();
+                let quit = gfx3d_poll_event();
+                if (quit == 0 && mesh >= 0) {
+                    gfx3d_begin_frame(0.05, 0.08, 0.12);
+                    gfx3d_draw_mesh(mesh, model);
+                    gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
+                    gfx3d_end_frame();
+                    os_log("gl_frame_rendered", 1);
+                }
+                gfx3d_mesh_destroy(mesh);
+                gfx3d_close();
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(src))
+            .expect("gfx3d OpenGL 4.6 program should pass Stage 3");
+        assert!(
+            program_uses_gfx3d(
+                &audited.merged_program,
+                &audited.imported_files,
+                &audited.bridge_modules,
+                &[],
+            ),
+            "program_uses_gfx3d must detect os_bridge/gfx3d.aware automatically"
+        );
+
+        let c_code = generate_c_with_file(
+            "main.aware",
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("gfx3d C11 codegen should succeed");
+
+        let bin_path = dir.join("gfx3d_smoke");
+        // Zero manual `-lGL` or `-lSDL3` flags in extra_link_flags: auto-linked via `requires_gfx3d`.
+        let opts = BuildOptions {
+            extra_c_sources: vec![dir.join("os_bridge/gfx3d_gl_bridge.c")],
+            extra_include_dirs: vec![dir.join("os_bridge")],
+            extra_link_flags: vec!["-Werror".to_string(), "-pedantic".to_string()],
+            requires_gfx3d: true,
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("gfx3d OpenGL 4.6 bridge must compile and link cleanly with -Werror -pedantic");
+
+        let run_out = Command::new(&bin_path)
+            .env("SDL_VIDEODRIVER", "offscreen")
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
+            .output()
+            .expect("failed to run gfx3d smoke binary");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            run_out.status.success(),
+            "gfx3d smoke binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] OpenGL 4.6 Core: 15"),
+            "expected backend name 'OpenGL 4.6 Core', got:\n{stdout}"
         );
     }
 }

@@ -1,0 +1,1152 @@
+/* Aware Official 3D Graphics OS Bridge Implementation (Zone 1 — OpenGL 4.6 Core)
+ *
+ * Implements the backend-agnostic `os_bridge/gfx3d.aware` interface using:
+ *   - SDL3 windowing + OpenGL 4.6 Core context (24-bit hardware depth buffer)
+ *   - Dynamic GL 4.6 Core symbol loading via `SDL_GL_GetProcAddress` (zero GLAD/GLEW deps)
+ *   - Embedded GLSL 4.60 Core (`#version 460 core`) directional + ambient lit vertex-color shader
+ *   - Fixed-capacity handle-based VAO/VBO/EBO mesh table with zero per-frame heap allocations
+ */
+#include "gfx3d_gl_bridge.h"
+
+#include <SDL3/SDL.h>
+
+#if defined(__has_include)
+#if __has_include(<GL/glcorearb.h>)
+#include <GL/glcorearb.h>
+#define AWARE_HAVE_GLCOREARB 1
+#endif
+#endif
+
+#ifndef AWARE_HAVE_GLCOREARB
+#include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
+#endif
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef AWARE_PI
+#define AWARE_PI 3.14159265358979323846
+#endif
+
+#define AWARE_GFX3D_MAX_MESHES 512
+#define AWARE_GFX3D_VERTEX_STRIDE 9 /* px, py, pz, nx, ny, nz, r, g, b */
+
+/* --- OpenGL 4.6 Core Function Pointers (loaded via SDL_GL_GetProcAddress) --- */
+typedef const GLubyte *(APIENTRYP AwarePFNGLGetString)(GLenum name);
+typedef GLenum (APIENTRYP AwarePFNGLGetError)(void);
+typedef void (APIENTRYP AwarePFNGLViewport)(GLint x, GLint y, GLsizei width, GLsizei height);
+typedef void (APIENTRYP AwarePFNGLEnable)(GLenum cap);
+typedef void (APIENTRYP AwarePFNGLDepthFunc)(GLenum func);
+typedef void (APIENTRYP AwarePFNGLCullFace)(GLenum mode);
+typedef void (APIENTRYP AwarePFNGLFrontFace)(GLenum mode);
+typedef void (APIENTRYP AwarePFNGLClearColor)(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
+typedef void (APIENTRYP AwarePFNGLClear)(GLbitfield mask);
+typedef GLuint (APIENTRYP AwarePFNGLCreateShader)(GLenum type);
+typedef void (APIENTRYP AwarePFNGLShaderSource)(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length);
+typedef void (APIENTRYP AwarePFNGLCompileShader)(GLuint shader);
+typedef void (APIENTRYP AwarePFNGLGetShaderiv)(GLuint shader, GLenum pname, GLint *params);
+typedef void (APIENTRYP AwarePFNGLGetShaderInfoLog)(GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *infoLog);
+typedef void (APIENTRYP AwarePFNGLDeleteShader)(GLuint shader);
+typedef GLuint (APIENTRYP AwarePFNGLCreateProgram)(void);
+typedef void (APIENTRYP AwarePFNGLAttachShader)(GLuint program, GLuint shader);
+typedef void (APIENTRYP AwarePFNGLLinkProgram)(GLuint program);
+typedef void (APIENTRYP AwarePFNGLGetProgramiv)(GLuint program, GLenum pname, GLint *params);
+typedef void (APIENTRYP AwarePFNGLGetProgramInfoLog)(GLuint program, GLsizei bufSize, GLsizei *length, GLchar *infoLog);
+typedef void (APIENTRYP AwarePFNGLUseProgram)(GLuint program);
+typedef void (APIENTRYP AwarePFNGLDeleteProgram)(GLuint program);
+typedef GLint (APIENTRYP AwarePFNGLGetUniformLocation)(GLuint program, const GLchar *name);
+typedef void (APIENTRYP AwarePFNGLUniformMatrix4fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+typedef void (APIENTRYP AwarePFNGLUniform3f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+typedef void (APIENTRYP AwarePFNGLGenVertexArrays)(GLsizei n, GLuint *arrays);
+typedef void (APIENTRYP AwarePFNGLBindVertexArray)(GLuint array);
+typedef void (APIENTRYP AwarePFNGLDeleteVertexArrays)(GLsizei n, const GLuint *arrays);
+typedef void (APIENTRYP AwarePFNGLGenBuffers)(GLsizei n, GLuint *buffers);
+typedef void (APIENTRYP AwarePFNGLBindBuffer)(GLenum target, GLuint buffer);
+typedef void (APIENTRYP AwarePFNGLBufferData)(GLenum target, GLsizeiptr size, const void *data, GLenum usage);
+typedef void (APIENTRYP AwarePFNGLDeleteBuffers)(GLsizei n, const GLuint *buffers);
+typedef void (APIENTRYP AwarePFNGLEnableVertexAttribArray)(GLuint index);
+typedef void (APIENTRYP AwarePFNGLVertexAttribPointer)(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
+typedef void (APIENTRYP AwarePFNGLDrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices);
+
+typedef struct {
+    AwarePFNGLGetString GetString;
+    AwarePFNGLGetError GetError;
+    AwarePFNGLViewport Viewport;
+    AwarePFNGLEnable Enable;
+    AwarePFNGLDepthFunc DepthFunc;
+    AwarePFNGLCullFace CullFace;
+    AwarePFNGLFrontFace FrontFace;
+    AwarePFNGLClearColor ClearColor;
+    AwarePFNGLClear Clear;
+    AwarePFNGLCreateShader CreateShader;
+    AwarePFNGLShaderSource ShaderSource;
+    AwarePFNGLCompileShader CompileShader;
+    AwarePFNGLGetShaderiv GetShaderiv;
+    AwarePFNGLGetShaderInfoLog GetShaderInfoLog;
+    AwarePFNGLDeleteShader DeleteShader;
+    AwarePFNGLCreateProgram CreateProgram;
+    AwarePFNGLAttachShader AttachShader;
+    AwarePFNGLLinkProgram LinkProgram;
+    AwarePFNGLGetProgramiv GetProgramiv;
+    AwarePFNGLGetProgramInfoLog GetProgramInfoLog;
+    AwarePFNGLUseProgram UseProgram;
+    AwarePFNGLDeleteProgram DeleteProgram;
+    AwarePFNGLGetUniformLocation GetUniformLocation;
+    AwarePFNGLUniformMatrix4fv UniformMatrix4fv;
+    AwarePFNGLUniform3f Uniform3f;
+    AwarePFNGLGenVertexArrays GenVertexArrays;
+    AwarePFNGLBindVertexArray BindVertexArray;
+    AwarePFNGLDeleteVertexArrays DeleteVertexArrays;
+    AwarePFNGLGenBuffers GenBuffers;
+    AwarePFNGLBindBuffer BindBuffer;
+    AwarePFNGLBufferData BufferData;
+    AwarePFNGLDeleteBuffers DeleteBuffers;
+    AwarePFNGLEnableVertexAttribArray EnableVertexAttribArray;
+    AwarePFNGLVertexAttribPointer VertexAttribPointer;
+    AwarePFNGLDrawElements DrawElements;
+} AwareGL46Procs;
+
+typedef struct {
+    bool active;
+    GLuint vao;
+    GLuint vbo;
+    GLuint ebo;
+    GLsizei index_count;
+} AwareGfx3dMeshSlot;
+
+static SDL_Window *g_gfx_window = NULL;
+static SDL_GLContext g_gfx_gl_ctx = NULL;
+static AwareGL46Procs g_gl;
+static bool g_gl_loaded = false;
+
+static GLuint g_shader_program = 0u;
+static GLint g_loc_mvp = -1;
+static GLint g_loc_model = -1;
+static GLint g_loc_light_dir = -1;
+static GLint g_loc_light_color = -1;
+
+static AwareGfx3dMeshSlot g_meshes[AWARE_GFX3D_MAX_MESHES];
+
+static int g_fb_width = 800;
+static int g_fb_height = 600;
+static bool g_quit_requested = false;
+static float g_mouse_x = 0.0f;
+static float g_mouse_y = 0.0f;
+static SDL_MouseButtonFlags g_mouse_buttons = 0u;
+static Uint64 g_last_delta_ns = 0u;
+static bool g_has_delta_stamp = false;
+
+/* Camera & light state */
+static float g_eye[3] = { 0.0f, 1.5f, 4.0f };
+static float g_target[3] = { 0.0f, 0.0f, 0.0f };
+static float g_fov_deg = 60.0f;
+static float g_near_z = 0.1f;
+static float g_far_z = 1000.0f;
+static float g_view_mat[16];
+static float g_proj_mat[16];
+static float g_view_proj_mat[16];
+
+static float g_light_dir[3] = { -0.45f, -0.75f, -0.48f };
+static float g_light_color[3] = { 1.0f, 0.98f, 0.95f };
+
+static char g_version_buf[256] = "uninitialized";
+static size_t g_version_len = 13u;
+
+/* --- Default GLSL 4.60 Core Shaders --- */
+static const char *const k_vertex_shader_src =
+    "#version 460 core\n"
+    "layout(location = 0) in vec3 a_pos;\n"
+    "layout(location = 1) in vec3 a_normal;\n"
+    "layout(location = 2) in vec3 a_color;\n"
+    "uniform mat4 u_mvp;\n"
+    "uniform mat4 u_model;\n"
+    "out vec3 v_world_normal;\n"
+    "out vec3 v_color;\n"
+    "void main() {\n"
+    "    gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+    "    v_world_normal = normalize(mat3(u_model) * a_normal);\n"
+    "    v_color = a_color;\n"
+    "}\n";
+
+static const char *const k_fragment_shader_src =
+    "#version 460 core\n"
+    "in vec3 v_world_normal;\n"
+    "in vec3 v_color;\n"
+    "uniform vec3 u_light_dir;\n"
+    "uniform vec3 u_light_color;\n"
+    "out vec4 frag_color;\n"
+    "void main() {\n"
+    "    vec3 n = normalize(v_world_normal);\n"
+    "    vec3 l = normalize(-u_light_dir);\n"
+    "    float ndotl = max(dot(n, l), 0.0);\n"
+    "    vec3 ambient = vec3(0.18, 0.20, 0.24);\n"
+    "    vec3 lit = v_color * (ambient + u_light_color * ndotl);\n"
+    "    frag_color = vec4(lit, 1.0);\n"
+    "}\n";
+
+/* --- Helpers --- */
+
+static const char *gfx3d_cstr_view(AwareString s, char *stack_buf, size_t stack_cap) {
+    if (s.ptr == NULL || s.len == 0u) {
+        return "";
+    }
+    if (s.ptr[s.len] == '\0') {
+        return s.ptr;
+    }
+    if (stack_buf == NULL || stack_cap == 0u) {
+        return "";
+    }
+    size_t n = (s.len < stack_cap - 1u) ? s.len : (stack_cap - 1u);
+    memcpy(stack_buf, s.ptr, n);
+    stack_buf[n] = '\0';
+    return stack_buf;
+}
+
+static bool gfx3d_is_uncapped(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (driver != NULL && strcmp(driver, "dummy") == 0) {
+        return true;
+    }
+    const char *env_driver = getenv("SDL_VIDEODRIVER");
+    if (env_driver != NULL && strcmp(env_driver, "dummy") == 0) {
+        return true;
+    }
+    const char *uncapped = getenv("AWARE_UNCAPPED");
+    if (uncapped != NULL && uncapped[0] != '\0' && strcmp(uncapped, "0") != 0) {
+        return true;
+    }
+    return false;
+}
+
+static void mat4_identity(float out[16]) {
+    memset(out, 0, sizeof(float) * 16u);
+    out[0] = 1.0f;
+    out[5] = 1.0f;
+    out[10] = 1.0f;
+    out[15] = 1.0f;
+}
+
+static void mat4_mul(const float a[16], const float b[16], float out[16]) {
+    float res[16];
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            res[col * 4 + row] = sum;
+        }
+    }
+    memcpy(out, res, sizeof(res));
+}
+
+static void mat4_perspective(float fov_deg, float aspect, float znear, float zfar, float out[16]) {
+    memset(out, 0, sizeof(float) * 16u);
+    if (fov_deg < 1.0f) {
+        fov_deg = 1.0f;
+    } else if (fov_deg > 175.0f) {
+        fov_deg = 175.0f;
+    }
+    if (aspect <= 0.0001f) {
+        aspect = 1.0f;
+    }
+    if (znear <= 0.0001f) {
+        znear = 0.01f;
+    }
+    if (zfar <= znear + 0.001f) {
+        zfar = znear + 100.0f;
+    }
+    float half_rad = (fov_deg * (float)AWARE_PI / 180.0f) * 0.5f;
+    float f = 1.0f / tanf(half_rad);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (zfar + znear) / (znear - zfar);
+    out[11] = -1.0f;
+    out[14] = (2.0f * zfar * znear) / (znear - zfar);
+}
+
+static void mat4_look_at(
+    const float eye[3],
+    const float target[3],
+    float out[16]
+) {
+    float fx = target[0] - eye[0];
+    float fy = target[1] - eye[1];
+    float fz = target[2] - eye[2];
+    float flen = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (flen < 1e-6f) {
+        fx = 0.0f;
+        fy = 0.0f;
+        fz = -1.0f;
+    } else {
+        fx /= flen;
+        fy /= flen;
+        fz /= flen;
+    }
+
+    float ux = 0.0f;
+    float uy = 1.0f;
+    float uz = 0.0f;
+    if (fabsf(fy) > 0.999f) {
+        ux = 0.0f;
+        uy = 0.0f;
+        uz = 1.0f;
+    }
+
+    /* side = normalize(cross(forward, up)) */
+    float sx = fy * uz - fz * uy;
+    float sy = fz * ux - fx * uz;
+    float sz = fx * uy - fy * ux;
+    float slen = sqrtf(sx * sx + sy * sy + sz * sz);
+    if (slen < 1e-6f) {
+        sx = 1.0f;
+        sy = 0.0f;
+        sz = 0.0f;
+    } else {
+        sx /= slen;
+        sy /= slen;
+        sz /= slen;
+    }
+
+    /* true_up = cross(side, forward) */
+    float tx = sy * fz - sz * fy;
+    float ty = sz * fx - sx * fz;
+    float tz = sx * fy - sy * fx;
+
+    mat4_identity(out);
+    out[0] = sx;
+    out[4] = sy;
+    out[8] = sz;
+    out[12] = -(sx * eye[0] + sy * eye[1] + sz * eye[2]);
+
+    out[1] = tx;
+    out[5] = ty;
+    out[9] = tz;
+    out[13] = -(tx * eye[0] + ty * eye[1] + tz * eye[2]);
+
+    out[2] = -fx;
+    out[6] = -fy;
+    out[10] = -fz;
+    out[14] = (fx * eye[0] + fy * eye[1] + fz * eye[2]);
+}
+
+static void rebuild_camera_matrices(void) {
+    float aspect = (g_fb_height > 0) ? ((float)g_fb_width / (float)g_fb_height) : 1.0f;
+    mat4_look_at(g_eye, g_target, g_view_mat);
+    mat4_perspective(g_fov_deg, aspect, g_near_z, g_far_z, g_proj_mat);
+    mat4_mul(g_proj_mat, g_view_mat, g_view_proj_mat);
+}
+
+static void sync_viewport_if_needed(void) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    int pw = 0;
+    int ph = 0;
+    if (SDL_GetWindowSizeInPixels(g_gfx_window, &pw, &ph) && pw > 0 && ph > 0) {
+        if (pw != g_fb_width || ph != g_fb_height) {
+            g_fb_width = pw;
+            g_fb_height = ph;
+            g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
+            rebuild_camera_matrices();
+        }
+    }
+}
+
+#define AWARE_LOAD_GL(field, type, sym)                                               \
+    do {                                                                              \
+        SDL_FunctionPointer fp_ = SDL_GL_GetProcAddress(sym);                         \
+        if (fp_ == NULL) {                                                            \
+            fprintf(                                                                  \
+                stderr,                                                               \
+                "aware gfx3d (%s:%d): failed to load OpenGL 4.6 Core symbol '%s'\n",  \
+                __FILE__,                                                             \
+                __LINE__,                                                             \
+                sym                                                                   \
+            );                                                                        \
+            fflush(stderr);                                                           \
+            return false;                                                             \
+        }                                                                             \
+        g_gl.field = (type)fp_;                                                       \
+    } while (0)
+
+static bool load_gl46_procs(void) {
+    memset(&g_gl, 0, sizeof(g_gl));
+    AWARE_LOAD_GL(GetString, AwarePFNGLGetString, "glGetString");
+    AWARE_LOAD_GL(GetError, AwarePFNGLGetError, "glGetError");
+    AWARE_LOAD_GL(Viewport, AwarePFNGLViewport, "glViewport");
+    AWARE_LOAD_GL(Enable, AwarePFNGLEnable, "glEnable");
+    AWARE_LOAD_GL(DepthFunc, AwarePFNGLDepthFunc, "glDepthFunc");
+    AWARE_LOAD_GL(CullFace, AwarePFNGLCullFace, "glCullFace");
+    AWARE_LOAD_GL(FrontFace, AwarePFNGLFrontFace, "glFrontFace");
+    AWARE_LOAD_GL(ClearColor, AwarePFNGLClearColor, "glClearColor");
+    AWARE_LOAD_GL(Clear, AwarePFNGLClear, "glClear");
+    AWARE_LOAD_GL(CreateShader, AwarePFNGLCreateShader, "glCreateShader");
+    AWARE_LOAD_GL(ShaderSource, AwarePFNGLShaderSource, "glShaderSource");
+    AWARE_LOAD_GL(CompileShader, AwarePFNGLCompileShader, "glCompileShader");
+    AWARE_LOAD_GL(GetShaderiv, AwarePFNGLGetShaderiv, "glGetShaderiv");
+    AWARE_LOAD_GL(GetShaderInfoLog, AwarePFNGLGetShaderInfoLog, "glGetShaderInfoLog");
+    AWARE_LOAD_GL(DeleteShader, AwarePFNGLDeleteShader, "glDeleteShader");
+    AWARE_LOAD_GL(CreateProgram, AwarePFNGLCreateProgram, "glCreateProgram");
+    AWARE_LOAD_GL(AttachShader, AwarePFNGLAttachShader, "glAttachShader");
+    AWARE_LOAD_GL(LinkProgram, AwarePFNGLLinkProgram, "glLinkProgram");
+    AWARE_LOAD_GL(GetProgramiv, AwarePFNGLGetProgramiv, "glGetProgramiv");
+    AWARE_LOAD_GL(GetProgramInfoLog, AwarePFNGLGetProgramInfoLog, "glGetProgramInfoLog");
+    AWARE_LOAD_GL(UseProgram, AwarePFNGLUseProgram, "glUseProgram");
+    AWARE_LOAD_GL(DeleteProgram, AwarePFNGLDeleteProgram, "glDeleteProgram");
+    AWARE_LOAD_GL(GetUniformLocation, AwarePFNGLGetUniformLocation, "glGetUniformLocation");
+    AWARE_LOAD_GL(UniformMatrix4fv, AwarePFNGLUniformMatrix4fv, "glUniformMatrix4fv");
+    AWARE_LOAD_GL(Uniform3f, AwarePFNGLUniform3f, "glUniform3f");
+    AWARE_LOAD_GL(GenVertexArrays, AwarePFNGLGenVertexArrays, "glGenVertexArrays");
+    AWARE_LOAD_GL(BindVertexArray, AwarePFNGLBindVertexArray, "glBindVertexArray");
+    AWARE_LOAD_GL(DeleteVertexArrays, AwarePFNGLDeleteVertexArrays, "glDeleteVertexArrays");
+    AWARE_LOAD_GL(GenBuffers, AwarePFNGLGenBuffers, "glGenBuffers");
+    AWARE_LOAD_GL(BindBuffer, AwarePFNGLBindBuffer, "glBindBuffer");
+    AWARE_LOAD_GL(BufferData, AwarePFNGLBufferData, "glBufferData");
+    AWARE_LOAD_GL(DeleteBuffers, AwarePFNGLDeleteBuffers, "glDeleteBuffers");
+    AWARE_LOAD_GL(EnableVertexAttribArray, AwarePFNGLEnableVertexAttribArray, "glEnableVertexAttribArray");
+    AWARE_LOAD_GL(VertexAttribPointer, AwarePFNGLVertexAttribPointer, "glVertexAttribPointer");
+    AWARE_LOAD_GL(DrawElements, AwarePFNGLDrawElements, "glDrawElements");
+    return true;
+}
+
+static GLuint compile_shader(GLenum stage, const char *src, const char *label) {
+    GLuint sh = g_gl.CreateShader(stage);
+    if (sh == 0u) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): glCreateShader failed for %s (glError=0x%x)\n",
+            __FILE__,
+            __LINE__,
+            label,
+            (unsigned int)g_gl.GetError()
+        );
+        fflush(stderr);
+        return 0u;
+    }
+    const GLchar *sources[1];
+    sources[0] = src;
+    g_gl.ShaderSource(sh, 1, sources, NULL);
+    g_gl.CompileShader(sh);
+    GLint ok = 0;
+    g_gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (ok == 0) {
+        char log_buf[1024];
+        GLsizei log_len = 0;
+        g_gl.GetShaderInfoLog(sh, (GLsizei)sizeof(log_buf), &log_len, log_buf);
+        log_buf[(log_len < (GLsizei)sizeof(log_buf)) ? log_len : ((GLsizei)sizeof(log_buf) - 1)] = '\0';
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): GLSL 4.60 %s shader compile failed:\n%s\n",
+            __FILE__,
+            __LINE__,
+            label,
+            log_buf
+        );
+        fflush(stderr);
+        g_gl.DeleteShader(sh);
+        return 0u;
+    }
+    return sh;
+}
+
+static bool build_default_pipeline(void) {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, k_vertex_shader_src, "vertex");
+    if (vs == 0u) {
+        return false;
+    }
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, k_fragment_shader_src, "fragment");
+    if (fs == 0u) {
+        g_gl.DeleteShader(vs);
+        return false;
+    }
+    GLuint prog = g_gl.CreateProgram();
+    if (prog == 0u) {
+        g_gl.DeleteShader(vs);
+        g_gl.DeleteShader(fs);
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): glCreateProgram failed (glError=0x%x)\n",
+            __FILE__,
+            __LINE__,
+            (unsigned int)g_gl.GetError()
+        );
+        fflush(stderr);
+        return false;
+    }
+    g_gl.AttachShader(prog, vs);
+    g_gl.AttachShader(prog, fs);
+    g_gl.LinkProgram(prog);
+    g_gl.DeleteShader(vs);
+    g_gl.DeleteShader(fs);
+
+    GLint linked = 0;
+    g_gl.GetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (linked == 0) {
+        char log_buf[1024];
+        GLsizei log_len = 0;
+        g_gl.GetProgramInfoLog(prog, (GLsizei)sizeof(log_buf), &log_len, log_buf);
+        log_buf[(log_len < (GLsizei)sizeof(log_buf)) ? log_len : ((GLsizei)sizeof(log_buf) - 1)] = '\0';
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): GLSL 4.60 program link failed:\n%s\n",
+            __FILE__,
+            __LINE__,
+            log_buf
+        );
+        fflush(stderr);
+        g_gl.DeleteProgram(prog);
+        return false;
+    }
+
+    g_shader_program = prog;
+    g_loc_mvp = g_gl.GetUniformLocation(prog, "u_mvp");
+    g_loc_model = g_gl.GetUniformLocation(prog, "u_model");
+    g_loc_light_dir = g_gl.GetUniformLocation(prog, "u_light_dir");
+    g_loc_light_color = g_gl.GetUniformLocation(prog, "u_light_color");
+    return true;
+}
+
+static void destroy_all_meshes(void) {
+    for (int i = 0; i < AWARE_GFX3D_MAX_MESHES; ++i) {
+        if (g_meshes[i].active) {
+            if (g_gl_loaded) {
+                if (g_meshes[i].ebo != 0u) {
+                    g_gl.DeleteBuffers(1, &g_meshes[i].ebo);
+                }
+                if (g_meshes[i].vbo != 0u) {
+                    g_gl.DeleteBuffers(1, &g_meshes[i].vbo);
+                }
+                if (g_meshes[i].vao != 0u) {
+                    g_gl.DeleteVertexArrays(1, &g_meshes[i].vao);
+                }
+            }
+            g_meshes[i].active = false;
+            g_meshes[i].vao = 0u;
+            g_meshes[i].vbo = 0u;
+            g_meshes[i].ebo = 0u;
+            g_meshes[i].index_count = 0;
+        }
+    }
+}
+
+/* === Public Zone 1 C-FFI Functions === */
+
+int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
+    if (g_gfx_window != NULL) {
+        aware_gfx3d_close();
+    }
+
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            fprintf(
+                stderr,
+                "aware gfx3d (%s:%d): SDL_Init(VIDEO) failed: %s\n",
+                __FILE__,
+                __LINE__,
+                SDL_GetError()
+            );
+            fflush(stderr);
+            return 0;
+        }
+    }
+
+    SDL_GL_ResetAttributes();
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 6);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+
+    int w = (width > 0 && width <= 16384) ? (int)width : 800;
+    int h = (height > 0 && height <= 16384) ? (int)height : 600;
+    char title_buf[256];
+    const char *win_title =
+        (title.len > 0u) ? gfx3d_cstr_view(title, title_buf, sizeof(title_buf)) : "Aware 3D";
+
+    g_gfx_window = SDL_CreateWindow(
+        win_title,
+        w,
+        h,
+        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE
+    );
+    if (g_gfx_window == NULL) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): SDL_CreateWindow(OPENGL) failed: %s\n",
+            __FILE__,
+            __LINE__,
+            SDL_GetError()
+        );
+        fflush(stderr);
+        return 0;
+    }
+
+    g_gfx_gl_ctx = SDL_GL_CreateContext(g_gfx_window);
+    if (g_gfx_gl_ctx == NULL) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): SDL_GL_CreateContext(OpenGL 4.6 Core) failed: %s\n",
+            __FILE__,
+            __LINE__,
+            SDL_GetError()
+        );
+        fflush(stderr);
+        SDL_DestroyWindow(g_gfx_window);
+        g_gfx_window = NULL;
+        return 0;
+    }
+
+    if (!SDL_GL_MakeCurrent(g_gfx_window, g_gfx_gl_ctx)) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): SDL_GL_MakeCurrent failed: %s\n",
+            __FILE__,
+            __LINE__,
+            SDL_GetError()
+        );
+        fflush(stderr);
+        SDL_GL_DestroyContext(g_gfx_gl_ctx);
+        g_gfx_gl_ctx = NULL;
+        SDL_DestroyWindow(g_gfx_window);
+        g_gfx_window = NULL;
+        return 0;
+    }
+
+    if (!load_gl46_procs()) {
+        aware_gfx3d_close();
+        return 0;
+    }
+    g_gl_loaded = true;
+
+    if (!build_default_pipeline()) {
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    if (gfx3d_is_uncapped()) {
+        SDL_GL_SetSwapInterval(0);
+    } else {
+        SDL_GL_SetSwapInterval(1);
+    }
+
+    g_gl.Enable(GL_DEPTH_TEST);
+    g_gl.DepthFunc(GL_LESS);
+    g_gl.Enable(GL_CULL_FACE);
+    g_gl.CullFace(GL_BACK);
+    g_gl.FrontFace(GL_CCW);
+
+    g_fb_width = w;
+    g_fb_height = h;
+    int pw = 0;
+    int ph = 0;
+    if (SDL_GetWindowSizeInPixels(g_gfx_window, &pw, &ph) && pw > 0 && ph > 0) {
+        g_fb_width = pw;
+        g_fb_height = ph;
+    }
+    g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
+
+    const GLubyte *ver = g_gl.GetString(GL_VERSION);
+    const GLubyte *ren = g_gl.GetString(GL_RENDERER);
+    if (ver != NULL && ren != NULL) {
+        snprintf(
+            g_version_buf,
+            sizeof(g_version_buf),
+            "OpenGL %s | %s",
+            (const char *)ver,
+            (const char *)ren
+        );
+    } else if (ver != NULL) {
+        snprintf(g_version_buf, sizeof(g_version_buf), "OpenGL %s", (const char *)ver);
+    } else {
+        snprintf(g_version_buf, sizeof(g_version_buf), "OpenGL 4.6 Core");
+    }
+    g_version_len = strlen(g_version_buf);
+
+    g_eye[0] = 0.0f;
+    g_eye[1] = 1.5f;
+    g_eye[2] = 4.0f;
+    g_target[0] = 0.0f;
+    g_target[1] = 0.0f;
+    g_target[2] = 0.0f;
+    g_fov_deg = 60.0f;
+    g_near_z = 0.1f;
+    g_far_z = 1000.0f;
+    rebuild_camera_matrices();
+
+    g_light_dir[0] = -0.45f;
+    g_light_dir[1] = -0.75f;
+    g_light_dir[2] = -0.48f;
+    g_light_color[0] = 1.0f;
+    g_light_color[1] = 0.98f;
+    g_light_color[2] = 0.95f;
+
+    g_quit_requested = false;
+    g_last_delta_ns = SDL_GetTicksNS();
+    g_has_delta_stamp = false;
+    return 1;
+}
+
+void aware_gfx3d_close(void) {
+    destroy_all_meshes();
+    if (g_gl_loaded && g_shader_program != 0u) {
+        g_gl.DeleteProgram(g_shader_program);
+        g_shader_program = 0u;
+    }
+    g_loc_mvp = -1;
+    g_loc_model = -1;
+    g_loc_light_dir = -1;
+    g_loc_light_color = -1;
+    g_gl_loaded = false;
+
+    if (g_gfx_gl_ctx != NULL) {
+        SDL_GL_DestroyContext(g_gfx_gl_ctx);
+        g_gfx_gl_ctx = NULL;
+    }
+    if (g_gfx_window != NULL) {
+        SDL_DestroyWindow(g_gfx_window);
+        g_gfx_window = NULL;
+    }
+    g_quit_requested = false;
+    g_last_delta_ns = 0u;
+    g_has_delta_stamp = false;
+    snprintf(g_version_buf, sizeof(g_version_buf), "uninitialized");
+    g_version_len = strlen(g_version_buf);
+    SDL_Quit();
+}
+
+void aware_gfx3d_begin_frame(double r, double g, double b) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    sync_viewport_if_needed();
+    g_gl.ClearColor((GLfloat)r, (GLfloat)g, (GLfloat)b, 1.0f);
+    g_gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    g_gl.UseProgram(g_shader_program);
+    if (g_loc_light_dir >= 0) {
+        g_gl.Uniform3f(g_loc_light_dir, g_light_dir[0], g_light_dir[1], g_light_dir[2]);
+    }
+    if (g_loc_light_color >= 0) {
+        g_gl.Uniform3f(g_loc_light_color, g_light_color[0], g_light_color[1], g_light_color[2]);
+    }
+}
+
+void aware_gfx3d_end_frame(void) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    SDL_GL_SwapWindow(g_gfx_window);
+    if (!g_has_delta_stamp) {
+        g_last_delta_ns = SDL_GetTicksNS();
+    }
+}
+
+void aware_gfx3d_set_camera(
+    double eye_x,
+    double eye_y,
+    double eye_z,
+    double target_x,
+    double target_y,
+    double target_z,
+    double fov_deg,
+    double near_z,
+    double far_z
+) {
+    g_eye[0] = (float)eye_x;
+    g_eye[1] = (float)eye_y;
+    g_eye[2] = (float)eye_z;
+    g_target[0] = (float)target_x;
+    g_target[1] = (float)target_y;
+    g_target[2] = (float)target_z;
+    g_fov_deg = (float)fov_deg;
+    g_near_z = (float)near_z;
+    g_far_z = (float)far_z;
+    rebuild_camera_matrices();
+}
+
+void aware_gfx3d_set_light(
+    double dir_x,
+    double dir_y,
+    double dir_z,
+    double r,
+    double g,
+    double b
+) {
+    float dx = (float)dir_x;
+    float dy = (float)dir_y;
+    float dz = (float)dir_z;
+    float len = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (len < 1e-6f) {
+        dx = 0.0f;
+        dy = -1.0f;
+        dz = 0.0f;
+    } else {
+        dx /= len;
+        dy /= len;
+        dz /= len;
+    }
+    g_light_dir[0] = dx;
+    g_light_dir[1] = dy;
+    g_light_dir[2] = dz;
+    g_light_color[0] = (float)r;
+    g_light_color[1] = (float)g;
+    g_light_color[2] = (float)b;
+}
+
+int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_mesh_create called before gfx3d_open\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return -1;
+    }
+    if (verts.ptr == NULL || verts.len <= 0 || (verts.len % AWARE_GFX3D_VERTEX_STRIDE) != 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): invalid vertex slice length %lld (must be positive multiple of %d: px,py,pz,nx,ny,nz,r,g,b)\n",
+            __FILE__,
+            __LINE__,
+            (long long)verts.len,
+            AWARE_GFX3D_VERTEX_STRIDE
+        );
+        fflush(stderr);
+        return -1;
+    }
+    if (indices.ptr == NULL || indices.len <= 0 || (indices.len % 3) != 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): invalid index slice length %lld (must be positive multiple of 3)\n",
+            __FILE__,
+            __LINE__,
+            (long long)indices.len
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < AWARE_GFX3D_MAX_MESHES; ++i) {
+        if (!g_meshes[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): mesh table full (max %d)\n",
+            __FILE__,
+            __LINE__,
+            AWARE_GFX3D_MAX_MESHES
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    int64_t vertex_count = verts.len / AWARE_GFX3D_VERTEX_STRIDE;
+    for (int64_t i = 0; i < indices.len; ++i) {
+        int64_t idx = indices.ptr[i];
+        if (idx < 0 || idx >= vertex_count) {
+            fprintf(
+                stderr,
+                "aware gfx3d (%s:%d): mesh index[%lld]=%lld out of bounds (vertex_count=%lld)\n",
+                __FILE__,
+                __LINE__,
+                (long long)i,
+                (long long)idx,
+                (long long)vertex_count
+            );
+            fflush(stderr);
+            return -1;
+        }
+    }
+
+    float *vdata = (float *)malloc((size_t)verts.len * sizeof(float));
+    uint32_t *idata = (uint32_t *)malloc((size_t)indices.len * sizeof(uint32_t));
+    if (vdata == NULL || idata == NULL) {
+        free(vdata);
+        free(idata);
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): out of memory staging mesh buffers\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return -1;
+    }
+    for (int64_t i = 0; i < verts.len; ++i) {
+        vdata[i] = (float)verts.ptr[i];
+    }
+    for (int64_t i = 0; i < indices.len; ++i) {
+        idata[i] = (uint32_t)indices.ptr[i];
+    }
+
+    GLuint vao = 0u;
+    GLuint vbo = 0u;
+    GLuint ebo = 0u;
+    g_gl.GenVertexArrays(1, &vao);
+    g_gl.GenBuffers(1, &vbo);
+    g_gl.GenBuffers(1, &ebo);
+
+    g_gl.BindVertexArray(vao);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+    g_gl.BufferData(
+        GL_ARRAY_BUFFER,
+        (GLsizeiptr)((size_t)verts.len * sizeof(float)),
+        vdata,
+        GL_STATIC_DRAW
+    );
+
+    g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    g_gl.BufferData(
+        GL_ELEMENT_ARRAY_BUFFER,
+        (GLsizeiptr)((size_t)indices.len * sizeof(uint32_t)),
+        idata,
+        GL_STATIC_DRAW
+    );
+
+    const GLsizei stride = (GLsizei)(AWARE_GFX3D_VERTEX_STRIDE * sizeof(float));
+    g_gl.EnableVertexAttribArray(0u);
+    g_gl.VertexAttribPointer(0u, 3, GL_FLOAT, GL_FALSE, stride, (const void *)0);
+    g_gl.EnableVertexAttribArray(1u);
+    g_gl.VertexAttribPointer(1u, 3, GL_FLOAT, GL_FALSE, stride, (const void *)(3u * sizeof(float)));
+    g_gl.EnableVertexAttribArray(2u);
+    g_gl.VertexAttribPointer(2u, 3, GL_FLOAT, GL_FALSE, stride, (const void *)(6u * sizeof(float)));
+
+    g_gl.BindVertexArray(0u);
+    free(vdata);
+    free(idata);
+
+    GLenum err = g_gl.GetError();
+    if (err != GL_NO_ERROR) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): OpenGL error 0x%x during gfx3d_mesh_create\n",
+            __FILE__,
+            __LINE__,
+            (unsigned int)err
+        );
+        fflush(stderr);
+        g_gl.DeleteBuffers(1, &ebo);
+        g_gl.DeleteBuffers(1, &vbo);
+        g_gl.DeleteVertexArrays(1, &vao);
+        return -1;
+    }
+
+    g_meshes[slot].active = true;
+    g_meshes[slot].vao = vao;
+    g_meshes[slot].vbo = vbo;
+    g_meshes[slot].ebo = ebo;
+    g_meshes[slot].index_count = (GLsizei)indices.len;
+    return (int64_t)slot;
+}
+
+void aware_gfx3d_mesh_destroy(int64_t handle) {
+    if (handle < 0 || handle >= AWARE_GFX3D_MAX_MESHES) {
+        return;
+    }
+    AwareGfx3dMeshSlot *slot = &g_meshes[handle];
+    if (!slot->active) {
+        return;
+    }
+    if (g_gl_loaded) {
+        if (slot->ebo != 0u) {
+            g_gl.DeleteBuffers(1, &slot->ebo);
+        }
+        if (slot->vbo != 0u) {
+            g_gl.DeleteBuffers(1, &slot->vbo);
+        }
+        if (slot->vao != 0u) {
+            g_gl.DeleteVertexArrays(1, &slot->vao);
+        }
+    }
+    slot->active = false;
+    slot->vao = 0u;
+    slot->vbo = 0u;
+    slot->ebo = 0u;
+    slot->index_count = 0;
+}
+
+static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    if (handle < 0 || handle >= AWARE_GFX3D_MAX_MESHES || !g_meshes[handle].active) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): invalid mesh handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        return;
+    }
+    float mvp[16];
+    mat4_mul(g_view_proj_mat, model, mvp);
+    if (g_loc_mvp >= 0) {
+        g_gl.UniformMatrix4fv(g_loc_mvp, 1, GL_FALSE, mvp);
+    }
+    if (g_loc_model >= 0) {
+        g_gl.UniformMatrix4fv(g_loc_model, 1, GL_FALSE, model);
+    }
+    g_gl.BindVertexArray(g_meshes[handle].vao);
+    g_gl.DrawElements(GL_TRIANGLES, g_meshes[handle].index_count, GL_UNSIGNED_INT, (const void *)0);
+}
+
+void aware_gfx3d_draw_mesh(int64_t handle, AwareConstSlice_Float model_mat) {
+    if (model_mat.ptr == NULL || model_mat.len != 16) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_draw_mesh expects 16-element 4x4 matrix slice, got %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)model_mat.len
+        );
+        fflush(stderr);
+        return;
+    }
+    float model[16];
+    for (int i = 0; i < 16; ++i) {
+        model[i] = (float)model_mat.ptr[i];
+    }
+    draw_mesh_with_mat4(handle, model);
+}
+
+void aware_gfx3d_draw_mesh_trs(
+    int64_t handle,
+    double tx,
+    double ty,
+    double tz,
+    double rx,
+    double ry,
+    double rz,
+    double sx,
+    double sy,
+    double sz
+) {
+    float cx = cosf((float)rx);
+    float srx = sinf((float)rx);
+    float cy = cosf((float)ry);
+    float sry = sinf((float)ry);
+    float cz = cosf((float)rz);
+    float srz = sinf((float)rz);
+
+    /* Column-major T * Rz * Ry * Rx * S */
+    float m[16];
+    m[0] = (cz * cy) * (float)sx;
+    m[1] = (srz * cy) * (float)sx;
+    m[2] = (-sry) * (float)sx;
+    m[3] = 0.0f;
+
+    m[4] = (cz * sry * srx - srz * cx) * (float)sy;
+    m[5] = (srz * sry * srx + cz * cx) * (float)sy;
+    m[6] = (cy * srx) * (float)sy;
+    m[7] = 0.0f;
+
+    m[8] = (cz * sry * cx + srz * srx) * (float)sz;
+    m[9] = (srz * sry * cx - cz * srx) * (float)sz;
+    m[10] = (cy * cx) * (float)sz;
+    m[11] = 0.0f;
+
+    m[12] = (float)tx;
+    m[13] = (float)ty;
+    m[14] = (float)tz;
+    m[15] = 1.0f;
+
+    draw_mesh_with_mat4(handle, m);
+}
+
+AwareString aware_gfx3d_backend_name(void) {
+    static const char k_name[] = "OpenGL 4.6 Core";
+    AwareString s;
+    s.ptr = k_name;
+    s.len = sizeof(k_name) - 1u;
+    return s;
+}
+
+AwareString aware_gfx3d_version_string(void) {
+    AwareString s;
+    s.ptr = g_version_buf;
+    s.len = g_version_len;
+    return s;
+}
+
+/* === Input & Timing === */
+
+int64_t aware_gfx3d_poll_event(void) {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            g_quit_requested = true;
+        } else if (
+            ev.type == SDL_EVENT_WINDOW_RESIZED ||
+            ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+        ) {
+            sync_viewport_if_needed();
+        }
+    }
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return g_quit_requested ? 1 : 0;
+}
+
+int64_t aware_gfx3d_key_down(int64_t scancode) {
+    int numkeys = 0;
+    const bool *state = SDL_GetKeyboardState(&numkeys);
+    if (state == NULL || scancode < 0 || scancode >= (int64_t)numkeys) {
+        return 0;
+    }
+    return state[(int)scancode] ? 1 : 0;
+}
+
+int64_t aware_gfx3d_mouse_x(void) {
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return (int64_t)g_mouse_x;
+}
+
+int64_t aware_gfx3d_mouse_y(void) {
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return (int64_t)g_mouse_y;
+}
+
+int64_t aware_gfx3d_mouse_down(int64_t button) {
+    if (button < 1 || button > 5) {
+        return 0;
+    }
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return (g_mouse_buttons & SDL_BUTTON_MASK((int)button)) != 0u ? 1 : 0;
+}
+
+int64_t aware_gfx3d_time_ticks_ms(void) {
+    return (int64_t)SDL_GetTicks();
+}
+
+double aware_gfx3d_time_delta(void) {
+    Uint64 now = SDL_GetTicksNS();
+    if (!g_has_delta_stamp) {
+        g_last_delta_ns = now;
+        g_has_delta_stamp = true;
+        return 1.0 / 60.0;
+    }
+    Uint64 elapsed_ns = (now >= g_last_delta_ns) ? (now - g_last_delta_ns) : 0u;
+    g_last_delta_ns = now;
+
+    double dt = (double)elapsed_ns / 1000000000.0;
+    if (dt < 0.0) {
+        dt = 0.0;
+    } else if (dt > 0.25) {
+        dt = 0.25;
+    }
+    return dt;
+}

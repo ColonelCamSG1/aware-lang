@@ -345,6 +345,7 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
                     && !fn_names_in_file.contains(&ext.name)
                     && !ext.name.starts_with("aware_rt_")
                     && !ext.name.starts_with("aware_sdl_")
+                    && !ext.name.starts_with("aware_gfx3d_")
                 {
                     export_entries.push(BridgeExport {
                         name: ext.name.clone(),
@@ -1818,6 +1819,7 @@ struct Auditor<'a> {
     extern_fn_decls: HashMap<String, &'a ExternFnDecl>,
     extra_fn_return_types: HashMap<String, Type>,
     bridge_fn_names: HashSet<String>,
+    bridge_fn_decls: HashMap<String, &'a FnDecl>,
     bridge_exports: HashMap<String, BridgeExport>,
     imported_fn_meta: HashMap<String, ImportedFnMeta>,
 
@@ -1872,6 +1874,7 @@ impl<'a> Auditor<'a> {
         let mut extern_fn_decls = HashMap::new();
         let mut extra_fn_return_types = HashMap::new();
         let mut bridge_fn_names = HashSet::new();
+        let mut bridge_fn_decls = HashMap::new();
 
         for item in &program.items {
             match item {
@@ -1953,6 +1956,7 @@ impl<'a> Auditor<'a> {
                     }
                     Item::Fn(f) => {
                         bridge_fn_names.insert(f.name.clone());
+                        bridge_fn_decls.insert(f.name.clone(), f);
                         extra_fn_return_types.insert(f.name.clone(), f.return_type.clone());
                     }
                     Item::ExternFn(e) => {
@@ -1998,6 +2002,7 @@ impl<'a> Auditor<'a> {
             extern_fn_decls,
             extra_fn_return_types,
             bridge_fn_names,
+            bridge_fn_decls,
             bridge_exports,
             imported_fn_meta: imported_meta
                 .iter()
@@ -4590,19 +4595,29 @@ impl<'a> Auditor<'a> {
                 }
                 Item::ExternFn(e) => {
                     for p in &e.params {
+                        self.validate_type_array_lens(&p.ty, p.span);
                         if p.mode != ParamMode::Value {
-                            self.push_error(
-                                AuditRule::TypeSafety,
-                                self.source_path.clone(),
-                                Some(p.span),
-                                format!(
-                                    "'{}' parameter mode is not supported on extern fn '{}'",
-                                    p.mode, e.name
-                                ),
+                            match &p.ty {
+                                Type::Slice(inner) if !Self::type_contains_slice(inner) => {}
+                                _ => {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(p.span),
+                                        format!(
+                                            "'{}' parameter mode on extern fn '{}' is only supported for unsized slice types '[T]'",
+                                            p.mode, e.name
+                                        ),
+                                    );
+                                }
+                            }
+                        } else {
+                            self.reject_slice_type(
+                                &p.ty,
+                                &format!("extern fn '{}' parameter '{}'", e.name, p.name),
+                                p.span,
                             );
                         }
-                        self.validate_type_array_lens(&p.ty, p.span);
-                        self.reject_slice_type(&p.ty, &format!("extern fn '{}' parameter '{}'", e.name, p.name), p.span);
                     }
                     self.validate_type_array_lens(&e.return_type, e.span);
                     self.reject_slice_type(&e.return_type, &format!("extern fn '{}' return type", e.name), e.span);
@@ -5968,7 +5983,11 @@ impl<'a> Auditor<'a> {
                             }
                         }
                         _ => {
-                            if let Some(&fdecl) = self.fn_decls.get(fn_name) {
+                            if let Some(&fdecl) = self
+                                .fn_decls
+                                .get(fn_name)
+                                .or_else(|| self.bridge_fn_decls.get(fn_name))
+                            {
                                 for (param, arg) in fdecl.params.iter().zip(args.iter()) {
                                     self.check_fixed_str_literal_bounds(
                                         &param.ty,
@@ -6986,7 +7005,12 @@ impl<'a> Auditor<'a> {
         match expr {
             Expr::Call { callee, args, .. } => {
                 if let Expr::Ident(callee_name, _) = callee.as_ref() {
-                    if let Some(callee_decl) = self.fn_decls.get(callee_name).copied() {
+                    if let Some(callee_decl) = self
+                        .fn_decls
+                        .get(callee_name)
+                        .or_else(|| self.bridge_fn_decls.get(callee_name))
+                        .copied()
+                    {
                         let callee_disp = self.display_fn_name(callee_name);
                         let mut seen_in: Vec<PlacePath> = Vec::new();
                         let mut seen_inout: Vec<PlacePath> = Vec::new();
@@ -15076,6 +15100,134 @@ mod tests {
             errs.iter()
                 .any(|e| e.message.contains("heap 'List' mutation '.push()' is not allowed inside 'parallel_for'")),
             "expected List.push inside parallel_for error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn gfx3d_bridge_enforces_display_capability_and_slice_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_gfx3d_audit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        std::fs::write(
+            dir.join("os_bridge/io.aware"),
+            include_str!("../os_bridge/io.aware"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("os_bridge/fs.aware"),
+            include_str!("../os_bridge/fs.aware"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // 1. Valid: full gfx3d lifecycle with w [Display] r [Display, Input]
+        let ok_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [Display, Input] w [Display] {
+                let ok = gfx3d_open("Test 3D", 640, 480);
+                if (ok == 0) {
+                    return 0;
+                }
+                let verts = [
+                    0.0, 0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.2, 0.2,
+                   -0.5,-0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.2,
+                    0.5,-0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.2, 1.0
+                ];
+                let idx = [0, 1, 2];
+                let model = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0
+                ];
+                let mesh = gfx3d_mesh_create(verts, idx);
+                gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
+                gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 1.0, 1.0);
+                let quit = gfx3d_poll_event();
+                if (quit == 0) {
+                    gfx3d_begin_frame(0.1, 0.1, 0.15);
+                    gfx3d_draw_mesh(mesh, model);
+                    gfx3d_end_frame();
+                }
+                let name = gfx3d_backend_name();
+                let ver = gfx3d_version_string();
+                gfx3d_mesh_destroy(mesh);
+                gfx3d_close();
+                return name.len() + ver.len();
+            }
+        "#;
+        let ok_path = dir.join("ok.aware");
+        std::fs::write(&ok_path, ok_src).unwrap();
+        audit_project_file(&ok_path, &parse(ok_src))
+            .expect("valid gfx3d program should pass Stage 3");
+
+        // 2. Reject calling gfx3d_open / gfx3d_draw_mesh without w [Display]
+        let no_cap_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [] w [] {
+                let ok = gfx3d_open("No Cap", 640, 480);
+                let model = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0
+                ];
+                gfx3d_draw_mesh(ok, model);
+                return 0;
+            }
+        "#;
+        let no_cap_path = dir.join("no_cap.aware");
+        std::fs::write(&no_cap_path, no_cap_src).unwrap();
+        let errs = audit_project_file(&no_cap_path, &parse(no_cap_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("Display")
+                    && (e.message.contains("gfx3d_open") || e.message.contains("gfx3d_draw_mesh"))
+            }),
+            "expected w [Display] capability rejection for gfx3d calls, got: {errs:?}"
+        );
+
+        // 3. Reject wrong slice element type passed to gfx3d_mesh_create
+        let bad_slice_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [] w [Display] {
+                let wrong_verts = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+                let idx = [0, 1, 2];
+                let h = gfx3d_mesh_create(wrong_verts, idx);
+                return h;
+            }
+        "#;
+        let bad_slice_path = dir.join("bad_slice.aware");
+        std::fs::write(&bad_slice_path, bad_slice_src).unwrap();
+        let errs = audit_project_file(&bad_slice_path, &parse(bad_slice_src)).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("type mismatch for slice parameter 'verts' of 'gfx3d_mesh_create'")
+            }),
+            "expected slice type mismatch error on gfx3d_mesh_create, got: {errs:?}"
         );
     }
 }

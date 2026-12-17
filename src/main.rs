@@ -11,7 +11,7 @@ use std::process;
 use audit::{audit_project_file, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c_with_files, program_uses_sdl3, BuildOptions, TargetPlatform,
+    generate_c_with_files, program_uses_gfx3d, program_uses_sdl3, BuildOptions, TargetPlatform,
 };
 use lexer::Lexer;
 use parser::{Item, Parser};
@@ -22,6 +22,9 @@ const EMBED_PROC_AWARE: &str = include_str!("../os_bridge/proc.aware");
 const EMBED_SDL3_AWARE: &str = include_str!("../os_bridge/sdl3.aware");
 const EMBED_SDL3_BRIDGE_H: &str = include_str!("../os_bridge/sdl3_bridge.h");
 const EMBED_SDL3_BRIDGE_C: &str = include_str!("../os_bridge/sdl3_bridge.c");
+const EMBED_GFX3D_AWARE: &str = include_str!("../os_bridge/gfx3d.aware");
+const EMBED_GFX3D_GL_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_gl_bridge.h");
+const EMBED_GFX3D_GL_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_gl_bridge.c");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
 const EMBED_GEMINI_MD: &str = include_str!("../GEMINI.md");
 
@@ -214,6 +217,9 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("os_bridge/sdl3.aware", EMBED_SDL3_AWARE),
         ("os_bridge/sdl3_bridge.h", EMBED_SDL3_BRIDGE_H),
         ("os_bridge/sdl3_bridge.c", EMBED_SDL3_BRIDGE_C),
+        ("os_bridge/gfx3d.aware", EMBED_GFX3D_AWARE),
+        ("os_bridge/gfx3d_gl_bridge.h", EMBED_GFX3D_GL_BRIDGE_H),
+        ("os_bridge/gfx3d_gl_bridge.c", EMBED_GFX3D_GL_BRIDGE_C),
         ("bridge.lock", EMBED_BRIDGE_LOCK),
         ("GEMINI.md", EMBED_GEMINI_MD),
         ("main.aware", TEMPLATE_MAIN_AWARE),
@@ -492,6 +498,12 @@ fn compile_command(args: &[String]) {
         &audited.bridge_modules,
         &extra_link_flags,
     );
+    let requires_gfx3d = program_uses_gfx3d(
+        &audited.merged_program,
+        &audited.imported_files,
+        &audited.bridge_modules,
+        &extra_link_flags,
+    );
     if requires_sdl3 {
         if let Some(root) = &audited.project_root {
             let sdl_c = root.join("os_bridge").join("sdl3_bridge.c");
@@ -504,15 +516,28 @@ fn compile_command(args: &[String]) {
             }
         }
     }
+    if requires_gfx3d {
+        if let Some(root) = &audited.project_root {
+            let gfx_c = root.join("os_bridge").join("gfx3d_gl_bridge.c");
+            if gfx_c.is_file() && !extra_c_sources.contains(&gfx_c) {
+                extra_c_sources.push(gfx_c);
+            }
+            let bridge_inc = root.join("os_bridge");
+            if bridge_inc.is_dir() && !extra_include_dirs.contains(&bridge_inc) {
+                extra_include_dirs.push(bridge_inc);
+            }
+        }
+    }
 
     let mut build_opts = BuildOptions {
         extra_c_sources,
         extra_include_dirs,
         extra_link_flags,
-        requires_sdl3,
+        requires_sdl3: requires_sdl3 || requires_gfx3d,
+        requires_gfx3d,
         sdl3_dll_path: None,
     };
-    if requires_sdl3 && target == TargetPlatform::WindowsX86_64 {
+    if (requires_sdl3 || requires_gfx3d) && target == TargetPlatform::WindowsX86_64 {
         configure_windows_sdl3_options(audited.project_root.as_deref(), &mut build_opts);
     }
 
@@ -580,6 +605,7 @@ fn usage_text() -> &'static str {
         "\n",
         "Notes:\n",
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
+        "  Importing \"os_bridge/gfx3d.aware\" automatically compiles os_bridge/gfx3d_gl_bridge.c and links -lGL (or -lopengl32 on Windows) plus -lSDL3.\n",
         "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )
 }
@@ -598,7 +624,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 10);
+        assert_eq!(report.written.len(), 13);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -610,6 +636,9 @@ mod tests {
             "os_bridge/sdl3.aware",
             "os_bridge/sdl3_bridge.h",
             "os_bridge/sdl3_bridge.c",
+            "os_bridge/gfx3d.aware",
+            "os_bridge/gfx3d_gl_bridge.h",
+            "os_bridge/gfx3d_gl_bridge.c",
             "os_bridge/win32/include/SDL3/SDL.h",
             "os_bridge/win32/lib/libSDL3.dll.a",
             "os_bridge/win32/bin/SDL3.dll",
@@ -627,12 +656,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 10);
+        assert_eq!(second.skipped.len(), 13);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 10);
+        assert_eq!(forced.written.len(), 13);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock
@@ -651,10 +680,12 @@ mod tests {
         let lock_before =
             audit::BridgeLock::parse(&fs::read_to_string(dir.join("bridge.lock")).unwrap())
                 .expect("embedded bridge.lock should parse");
-        assert_eq!(lock_before.files.len(), 4);
+        assert_eq!(lock_before.files.len(), 5);
         assert!(lock_before.exports.contains_key("display_open"));
         assert!(lock_before.exports.contains_key("display_draw_text"));
         assert!(lock_before.exports.contains_key("time_delta"));
+        assert!(lock_before.exports.contains_key("gfx3d_open"));
+        assert!(lock_before.exports.contains_key("gfx3d_draw_mesh"));
 
         let io_path = dir.join("os_bridge").join("io.aware");
         let mut updated_io = fs::read_to_string(&io_path).unwrap();
