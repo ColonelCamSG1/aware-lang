@@ -72,12 +72,23 @@ impl TargetPlatform {
 
 /// Generates a standalone, deterministic C11 translation unit from an audited
 /// Aware `Program` and its verified `/os_bridge/` modules.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn generate_c(
     program: &Program,
     bridge_modules: &[(String, Program)],
     target: TargetPlatform,
 ) -> Result<String, CodegenError> {
-    let mut cg = CGenerator::new(program, bridge_modules, target);
+    generate_c_with_file("<input>.aware", program, bridge_modules, target)
+}
+
+/// Same as `generate_c`, embedding `source_file` for runtime `Str<N>` and `brief` overflow logs.
+pub fn generate_c_with_file(
+    source_file: &str,
+    program: &Program,
+    bridge_modules: &[(String, Program)],
+    target: TargetPlatform,
+) -> Result<String, CodegenError> {
+    let mut cg = CGenerator::new(source_file, program, bridge_modules, target);
     cg.emit_translation_unit()?;
     Ok(cg.out)
 }
@@ -235,6 +246,7 @@ fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
                     .as_ref()
                     .is_some_and(|cb| block_calls_any(cb, symbols))
         }
+        Stmt::Brief { body, .. } => block_calls_any(body, symbols),
         Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
         Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Fail { message, .. } => message.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
@@ -267,7 +279,9 @@ fn expr_calls_any(expr: &Expr, symbols: &HashSet<String>) -> bool {
             expr_calls_any(left, symbols) || expr_calls_any(right, symbols)
         }
         Expr::ArrayLit { elements, .. } => elements.iter().any(|e| expr_calls_any(e, symbols)),
-        Expr::ArrayRepeat { value, .. } => expr_calls_any(value, symbols),
+        Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
+            expr_calls_any(value, symbols)
+        }
         Expr::StructLit { fields, .. } => fields.iter().any(|(_, v, _)| expr_calls_any(v, symbols)),
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
@@ -585,6 +599,7 @@ struct CGenerator<'a> {
     out: String,
     indent: usize,
     target: TargetPlatform,
+    source_file: String,
 
     soa_components: Vec<&'a ComponentDecl>,
     lease_components: Vec<&'a ComponentDecl>,
@@ -606,20 +621,27 @@ struct CGenerator<'a> {
     struct_field_types: HashMap<(String, String), Type>,
     enum_variants: HashMap<(String, String), Option<Type>>,
     fn_return_types: HashMap<String, Type>,
+    fn_param_types: HashMap<String, Vec<Type>>,
     list_elem_types: Vec<Type>,
     array_types: Vec<(Type, usize)>,
+    fixed_str_caps: Vec<usize>,
 
     /// Per-function state during body emission.
     var_scopes: Vec<HashMap<String, Type>>,
+    current_fn_return_type: Type,
     active_try_frames: Vec<ActiveTryFrame>,
     loop_try_depth_stack: Vec<usize>,
+    active_brief_frames: Vec<String>,
+    loop_brief_depth_stack: Vec<usize>,
     try_counter: usize,
+    brief_counter: usize,
     match_counter: usize,
     for_counter: usize,
 }
 
 impl<'a> CGenerator<'a> {
     fn new(
+        source_file: &str,
         program: &'a Program,
         bridge_modules: &'a [(String, Program)],
         target: TargetPlatform,
@@ -645,6 +667,7 @@ impl<'a> CGenerator<'a> {
         let mut struct_field_types = HashMap::new();
         let mut enum_variants = HashMap::new();
         let mut fn_return_types = HashMap::new();
+        let mut fn_param_types = HashMap::new();
 
         // Collect from bridge modules first.
         for (_, bprog) in bridge_modules {
@@ -699,12 +722,20 @@ impl<'a> CGenerator<'a> {
                     Item::ExternFn(e) => {
                         if extern_names.insert(e.name.clone()) {
                             fn_return_types.insert(e.name.clone(), e.return_type.clone());
+                            fn_param_types.insert(
+                                e.name.clone(),
+                                e.params.iter().map(|p| p.ty.clone()).collect(),
+                            );
                             extern_fns.push(e);
                         }
                     }
                     Item::Fn(f) => {
                         if seen_fn_names.insert(f.name.clone()) {
                             fn_return_types.insert(f.name.clone(), f.return_type.clone());
+                            fn_param_types.insert(
+                                f.name.clone(),
+                                f.params.iter().map(|p| p.ty.clone()).collect(),
+                            );
                             bridge_fns.push(f);
                         }
                     }
@@ -764,12 +795,20 @@ impl<'a> CGenerator<'a> {
                 Item::ExternFn(e) => {
                     if extern_names.insert(e.name.clone()) {
                         fn_return_types.insert(e.name.clone(), e.return_type.clone());
+                        fn_param_types.insert(
+                            e.name.clone(),
+                            e.params.iter().map(|p| p.ty.clone()).collect(),
+                        );
                         extern_fns.push(e);
                     }
                 }
                 Item::Fn(f) => {
                     if seen_fn_names.insert(f.name.clone()) {
                         fn_return_types.insert(f.name.clone(), f.return_type.clone());
+                        fn_param_types.insert(
+                            f.name.clone(),
+                            f.params.iter().map(|p| p.ty.clone()).collect(),
+                        );
                         core_fns.push(f);
                     }
                 }
@@ -797,6 +836,7 @@ impl<'a> CGenerator<'a> {
             out: String::with_capacity(8192),
             indent: 0,
             target,
+            source_file: source_file.to_string(),
             soa_components,
             lease_components,
             consts,
@@ -816,12 +856,18 @@ impl<'a> CGenerator<'a> {
             struct_field_types,
             enum_variants,
             fn_return_types,
+            fn_param_types,
             list_elem_types,
             array_types: Vec::new(),
+            fixed_str_caps: Vec::new(),
             var_scopes: Vec::new(),
+            current_fn_return_type: Type::Void,
             active_try_frames: Vec::new(),
             loop_try_depth_stack: Vec::new(),
+            active_brief_frames: Vec::new(),
+            loop_brief_depth_stack: Vec::new(),
             try_counter: 0,
+            brief_counter: 0,
             match_counter: 0,
             for_counter: 0,
         };
@@ -833,8 +879,10 @@ impl<'a> CGenerator<'a> {
         self.emit_preamble();
         self.emit_consts()?;
         self.emit_lease_handles();
+        self.emit_brief_runtime();
         self.emit_try_runtime();
         self.emit_string_runtime();
+        self.emit_fixed_str_runtime();
         self.emit_list_bounds_helper();
         let mut emitted_arrays: HashSet<String> = HashSet::new();
         let mut emitted_lists: HashSet<String> = HashSet::new();
@@ -888,8 +936,15 @@ impl<'a> CGenerator<'a> {
 #define AWARE_SOA_CAPACITY 1024u
 #define AWARE_LEASE_CAPACITY 256u
 #define AWARE_WHEEL_BUCKETS 64u
-
-#ifndef AWARE_STRING_DEFINED
+"#,
+        );
+        let _ = writeln!(
+            self.out,
+            "#define AWARE_SOURCE_FILE \"{}\"\n",
+            escape_c_string(&self.source_file)
+        );
+        self.out.push_str(
+            r#"#ifndef AWARE_STRING_DEFINED
 #define AWARE_STRING_DEFINED
 typedef struct {
     const char *ptr;
@@ -1197,12 +1252,60 @@ static char **aware_g_argv = NULL;
         self.out.push_str(" \\\n)(h)\n\n");
     }
 
+    fn emit_brief_runtime(&mut self) {
+        self.out.push_str(
+            r#"/* === Stage 4.2c: Scoped Temporary Memory Bump Arena (`brief { ... }`) === */
+#ifndef AWARE_BRIEF_CAPACITY
+#define AWARE_BRIEF_CAPACITY (64u * 1024u)
+#endif
+
+static unsigned char aware_brief_buf[AWARE_BRIEF_CAPACITY];
+static size_t aware_brief_offset = 0u;
+static size_t aware_brief_depth = 0u;
+
+static inline char *aware_brief_alloc(size_t size, const char *file, int line) {
+    size_t aligned = (size + 7u) & ~(size_t)7u;
+    size_t remaining = (aware_brief_offset <= (size_t)AWARE_BRIEF_CAPACITY)
+        ? ((size_t)AWARE_BRIEF_CAPACITY - aware_brief_offset)
+        : 0u;
+    if (aligned > remaining) {
+        fprintf(
+            stderr,
+            "aware brief buffer overflow at %s:%d: requested %zu bytes (aligned %zu), remaining %zu bytes, total brief capacity %zu bytes\n",
+            file,
+            line,
+            size,
+            aligned,
+            remaining,
+            (size_t)AWARE_BRIEF_CAPACITY
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    char *ptr = (char *)(aware_brief_buf + aware_brief_offset);
+    aware_brief_offset += aligned;
+    return ptr;
+}
+
+static inline char *aware_temp_alloc(size_t size, const char *file, int line) {
+    if (aware_brief_depth > 0u) {
+        return aware_brief_alloc(size, file, line);
+    }
+    return (char *)malloc(size);
+}
+
+"#,
+        );
+    }
+
     fn emit_try_runtime(&mut self) {
         self.out.push_str(
             r#"/* === Stage 4.3: Component-Scoped Try Policy Runtime (rollback/clamp/skip/halt) === */
 typedef struct AwareTryFrame {
     jmp_buf env;
     AwareString error_msg;
+    size_t brief_offset;
+    size_t brief_depth;
     struct AwareTryFrame *prev;
 } AwareTryFrame;
 
@@ -1275,9 +1378,39 @@ static inline size_t aware_arr_idx(int64_t idx, size_t len, int line) {
     fn emit_string_runtime(&mut self) {
         self.out.push_str(
             r#"/* === Stage 4.3a: Portable C11 String Operations & Conversions === */
-static inline AwareString aware_str_concat(AwareString a, AwareString b) {
+static inline void aware_fstr_copy_checked(
+    char *dst_data,
+    size_t *dst_len,
+    size_t cap,
+    AwareString src,
+    const char *target_name,
+    const char *file,
+    int line
+) {
+    if (src.len > cap) {
+        fprintf(
+            stderr,
+            "aware Str<%zu> overflow at %s:%d: target '%s' received %zu bytes (max capacity %zu)\n",
+            cap,
+            file,
+            line,
+            target_name,
+            src.len,
+            cap
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    if (src.len > 0u) {
+        memcpy(dst_data, src.ptr, src.len);
+    }
+    dst_data[src.len] = '\0';
+    *dst_len = src.len;
+}
+
+static inline AwareString aware_str_concat(AwareString a, AwareString b, const char *file, int line) {
     size_t total = a.len + b.len;
-    char *buf = (char *)malloc(total + 1u);
+    char *buf = aware_temp_alloc(total + 1u, file, line);
     if (buf == NULL) {
         aware_fail(aware_str("String concat out of memory"));
     }
@@ -1298,7 +1431,7 @@ static inline int64_t aware_str_len(AwareString s) {
     return (int64_t)s.len;
 }
 
-static inline AwareString aware_str_slice(AwareString s, int64_t start, int64_t end, int line) {
+static inline AwareString aware_str_slice(AwareString s, int64_t start, int64_t end, const char *file, int line) {
     if (start < 0 || end < start || (uint64_t)end > (uint64_t)s.len) {
         static char err_buf[160];
         snprintf(
@@ -1313,7 +1446,7 @@ static inline AwareString aware_str_slice(AwareString s, int64_t start, int64_t 
         aware_fail(aware_str(err_buf));
     }
     size_t slice_len = (size_t)(end - start);
-    char *buf = (char *)malloc(slice_len + 1u);
+    char *buf = aware_temp_alloc(slice_len + 1u, file, line);
     if (buf == NULL) {
         aware_fail(aware_str("String.slice out of memory"));
     }
@@ -1347,7 +1480,7 @@ static inline bool aware_str_starts_with(AwareString s, AwareString prefix) {
     return prefix.len <= s.len && (prefix.len == 0u || memcmp(s.ptr, prefix.ptr, prefix.len) == 0);
 }
 
-static inline AwareString aware_str_char_at(AwareString s, int64_t index, int line) {
+static inline AwareString aware_str_char_at(AwareString s, int64_t index, const char *file, int line) {
     if (index < 0 || (uint64_t)index >= (uint64_t)s.len) {
         static char err_buf[160];
         snprintf(
@@ -1360,7 +1493,7 @@ static inline AwareString aware_str_char_at(AwareString s, int64_t index, int li
         );
         aware_fail(aware_str(err_buf));
     }
-    char *buf = (char *)malloc(2u);
+    char *buf = aware_temp_alloc(2u, file, line);
     if (buf == NULL) {
         aware_fail(aware_str("String.char_at out of memory"));
     }
@@ -1372,14 +1505,14 @@ static inline AwareString aware_str_char_at(AwareString s, int64_t index, int li
     return res;
 }
 
-static inline AwareString aware_int_to_str(int64_t n) {
+static inline AwareString aware_int_to_str(int64_t n, const char *file, int line) {
     char tmp[32];
     int len = snprintf(tmp, sizeof(tmp), "%" PRId64, n);
     if (len < 0) {
         aware_fail(aware_str("int_to_str formatting error"));
     }
     size_t ulen = (size_t)len;
-    char *buf = (char *)malloc(ulen + 1u);
+    char *buf = aware_temp_alloc(ulen + 1u, file, line);
     if (buf == NULL) {
         aware_fail(aware_str("int_to_str out of memory"));
     }
@@ -1439,6 +1572,43 @@ static inline int64_t aware_str_to_int(AwareString s, int line) {
         );
     }
 
+    fn emit_fixed_str_runtime(&mut self) {
+        if self.fixed_str_caps.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Stage 4.3a2: Fixed-Size Persistent Strings (`Str<N>`) === */\n");
+        let caps = self.fixed_str_caps.clone();
+        for cap in caps {
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    char data[{}u];", cap + 1);
+            let _ = writeln!(self.out, "    size_t len;");
+            let _ = writeln!(self.out, "}} AwareStr_{cap};\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline AwareStr_{cap} aware_fstr_make_{cap}(AwareString src, const char *target_name, const char *file, int line) {{"
+            );
+            let _ = writeln!(self.out, "    AwareStr_{cap} out;");
+            let _ = writeln!(
+                self.out,
+                "    aware_fstr_copy_checked(out.data, &out.len, {cap}u, src, target_name, file, line);"
+            );
+            let _ = writeln!(self.out, "    return out;");
+            let _ = writeln!(self.out, "}}\n");
+
+            let _ = writeln!(
+                self.out,
+                "static inline AwareString aware_fstr_view_{cap}(const AwareStr_{cap} *s) {{"
+            );
+            let _ = writeln!(self.out, "    AwareString v;");
+            let _ = writeln!(self.out, "    v.ptr = s->data;");
+            let _ = writeln!(self.out, "    v.len = s->len;");
+            let _ = writeln!(self.out, "    return v;");
+            let _ = writeln!(self.out, "}}\n");
+        }
+    }
+
     fn emit_list_bounds_helper(&mut self) {
         if self.list_elem_types.is_empty() {
             return;
@@ -1474,6 +1644,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
     fn resolve_type(&self, ty: &Type) -> Type {
         match ty {
+            Type::FixedStr(len) => Type::FixedStr(ArrayLen::Lit(self.resolve_array_len(len))),
             Type::List(inner) => Type::List(Box::new(self.resolve_type(inner))),
             Type::Array(inner, len) => Type::Array(
                 Box::new(self.resolve_type(inner)),
@@ -1505,6 +1676,12 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
     fn register_array_type_in_ty(&mut self, ty: &Type, seen: &mut HashSet<String>) {
         match ty {
+            Type::FixedStr(len) => {
+                let cap = self.resolve_array_len(len);
+                if !self.fixed_str_caps.contains(&cap) {
+                    self.fixed_str_caps.push(cap);
+                }
+            }
             Type::Array(inner, len) => {
                 self.register_array_type_in_ty(inner, seen);
                 let n = self.resolve_array_len(len);
@@ -1693,6 +1870,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.var_scopes.pop();
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.collect_array_types_in_block(body, seen);
+            }
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
                     self.collect_array_types_in_expr(e, seen);
@@ -1717,6 +1897,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 if let Some(t) = self.infer_expr_type(expr) {
                     self.register_array_type_in_ty(&t, seen);
                 }
+            }
+            Expr::StrFrom { len, value, .. } => {
+                self.register_array_type_in_ty(&Type::FixedStr(len.clone()), seen);
+                self.collect_array_types_in_expr(value, seen);
             }
             Expr::ArrayRepeat { value, .. } => {
                 self.collect_array_types_in_expr(value, seen);
@@ -2433,11 +2617,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         let _ = writeln!(self.out, "{qual} {ret} aware_fn_{}({params}) {{", f.name);
 
         self.var_scopes.clear();
+        self.current_fn_return_type = self.resolve_type(&f.return_type);
         self.active_try_frames.clear();
         self.loop_try_depth_stack.clear();
+        self.active_brief_frames.clear();
+        self.loop_brief_depth_stack.clear();
         let mut root = HashMap::new();
         for p in &f.params {
-            root.insert(p.name.clone(), p.ty.clone());
+            root.insert(p.name.clone(), self.resolve_type(&p.ty));
         }
         self.var_scopes.push(root);
 
@@ -2503,7 +2690,11 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
     fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), CodegenError> {
         match stmt {
             Stmt::Let {
-                name, ty, value, ..
+                name,
+                ty,
+                value,
+                span,
+                ..
             } => {
                 let resolved_ty = ty
                     .as_ref()
@@ -2527,7 +2718,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         });
                     }
                 } else {
-                    self.emit_expr(value)?
+                    self.emit_expr_as_type(value, &resolved_ty, name, span.line)?
                 };
                 self.write_indent();
                 let _ = writeln!(self.out, "{c_ty} aware_v_{name} = {val_code};");
@@ -2536,9 +2727,45 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 }
             }
             Stmt::Assign {
-                target, op, value, ..
+                target,
+                op,
+                value,
+                span,
             } => {
                 let lhs = self.emit_expr(target)?;
+                if *op == AssignOp::Assign {
+                    if let Some(target_ty) = self.infer_expr_type(target) {
+                        if let Type::FixedStr(cap_len) = &target_ty {
+                            let cap = self.resolve_array_len(cap_len);
+                            let val_ty = self.infer_expr_type(value);
+                            if matches!(&val_ty, Some(Type::FixedStr(src_len)) if self.resolve_array_len(src_len) == cap)
+                            {
+                                let rhs = self.emit_expr(value)?;
+                                self.write_indent();
+                                let _ = writeln!(self.out, "{lhs} = {rhs};");
+                            } else {
+                                let src_view = self.emit_expr_as_aware_string(value)?;
+                                let desc = expr_target_label(target);
+                                self.write_indent();
+                                let _ = writeln!(
+                                    self.out,
+                                    "aware_fstr_copy_checked(({lhs}).data, &({lhs}).len, {cap}u, {src_view}, \"{}\", AWARE_SOURCE_FILE, {});",
+                                    escape_c_string(&desc),
+                                    span.line
+                                );
+                            }
+                            return Ok(());
+                        }
+                        if matches!(&target_ty, Type::Array(_, _) | Type::String) {
+                            let desc = expr_target_label(target);
+                            let rhs =
+                                self.emit_expr_as_type(value, &target_ty, &desc, span.line)?;
+                            self.write_indent();
+                            let _ = writeln!(self.out, "{lhs} = {rhs};");
+                            return Ok(());
+                        }
+                    }
+                }
                 let rhs = self.emit_expr(value)?;
                 let clamp_ty = self
                     .target_component_name(target)
@@ -2649,7 +2876,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 let _ = writeln!(self.out, "while ({cond_code}) {{");
                 self.indent += 1;
                 self.loop_try_depth_stack.push(self.active_try_frames.len());
+                self.loop_brief_depth_stack
+                    .push(self.active_brief_frames.len());
                 self.emit_block(body)?;
+                self.loop_brief_depth_stack.pop();
                 self.loop_try_depth_stack.pop();
                 self.indent -= 1;
                 self.write_indent();
@@ -2675,6 +2905,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 );
                 self.indent += 1;
                 self.loop_try_depth_stack.push(self.active_try_frames.len());
+                self.loop_brief_depth_stack
+                    .push(self.active_brief_frames.len());
                 self.var_scopes.push(HashMap::new());
                 if let Some(top) = self.var_scopes.last_mut() {
                     top.insert(var.clone(), Type::Int);
@@ -2683,17 +2915,20 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.emit_stmt(s)?;
                 }
                 self.var_scopes.pop();
+                self.loop_brief_depth_stack.pop();
                 self.loop_try_depth_stack.pop();
                 self.indent -= 1;
                 self.write_indent();
                 self.out.push_str("}\n");
             }
             Stmt::Break { .. } => {
+                self.emit_loop_brief_unwind();
                 self.emit_loop_try_unwind();
                 self.write_indent();
                 self.out.push_str("break;\n");
             }
             Stmt::Continue { .. } => {
+                self.emit_loop_brief_unwind();
                 self.emit_loop_try_unwind();
                 self.write_indent();
                 self.out.push_str("continue;\n");
@@ -2845,6 +3080,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 let _ = writeln!(self.out, "{frame_var}.error_msg = aware_str(\"\");");
                 self.write_indent();
+                let _ = writeln!(self.out, "{frame_var}.brief_offset = aware_brief_offset;");
+                self.write_indent();
+                let _ = writeln!(self.out, "{frame_var}.brief_depth = aware_brief_depth;");
+                self.write_indent();
                 let _ = writeln!(self.out, "{frame_var}.prev = aware_try_top;");
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_try_top = &{frame_var};");
@@ -2873,6 +3112,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.indent += 1;
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_try_top = {frame_var}.prev;");
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_brief_offset = {frame_var}.brief_offset;");
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_brief_depth = {frame_var}.brief_depth;");
 
                 if *policy == TryPolicy::Rollback {
                     for (snap_var, global_var) in &snaps {
@@ -2922,14 +3165,41 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 self.out.push_str("}\n");
             }
-            Stmt::Return { value, .. } => {
-                // Evaluate return value BEFORE unwinding active setjmp try frames & freeing rollback snapshots.
+            Stmt::Brief { body, .. } => {
+                let brief_id = self.brief_counter;
+                self.brief_counter += 1;
+                let saved_var = format!("aware_brief_saved_{brief_id}");
+                self.write_indent();
+                let _ = writeln!(self.out, "{{ /* brief */");
+                self.indent += 1;
+                self.write_indent();
+                let _ = writeln!(self.out, "size_t {saved_var} = aware_brief_offset;");
+                self.write_indent();
+                self.out.push_str("aware_brief_depth += 1u;\n");
+                self.active_brief_frames.push(saved_var.clone());
+                self.emit_block(body)?;
+                self.active_brief_frames.pop();
+                self.write_indent();
+                self.out.push_str("aware_brief_depth -= 1u;\n");
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_brief_offset = {saved_var};");
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            Stmt::Return { value, span } => {
+                // Evaluate return value BEFORE unwinding active try/brief frames & freeing rollback snapshots.
                 let outer_setjmp_frame = self
                     .active_try_frames
                     .iter()
                     .find(|f| !f.frame_var.is_empty())
                     .cloned();
-                if let Some(outer_frame) = outer_setjmp_frame {
+                let outer_brief = self.active_brief_frames.first().cloned();
+                let brief_count = self.active_brief_frames.len();
+                let needs_unwind = outer_setjmp_frame.is_some() || outer_brief.is_some();
+
+                let ret_ty_expected = self.current_fn_return_type.clone();
+                if needs_unwind {
                     let active_snaps: Vec<String> = self
                         .active_try_frames
                         .iter()
@@ -2937,20 +3207,37 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         .flat_map(|f| f.snap_vars.iter().cloned())
                         .collect();
                     if let Some(expr) = value {
-                        let ret_code = self.emit_expr(expr)?;
-                        let ret_ty = self.infer_expr_type(expr).unwrap_or(Type::Int);
+                        let ret_code = self.emit_expr_as_type(
+                            expr,
+                            &ret_ty_expected,
+                            "return",
+                            span.line,
+                        )?;
+                        let ret_ty = if ret_ty_expected != Type::Void {
+                            ret_ty_expected
+                        } else {
+                            self.infer_expr_type(expr).unwrap_or(Type::Int)
+                        };
                         let c_ty = self.c_type(&ret_ty);
                         self.write_indent();
                         let _ = writeln!(self.out, "{{");
                         self.indent += 1;
                         self.write_indent();
                         let _ = writeln!(self.out, "{c_ty} aware_ret_tmp = {ret_code};");
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "aware_try_top = {}.prev;",
-                            outer_frame.frame_var
-                        );
+                        if let Some(saved_brief) = outer_brief {
+                            self.write_indent();
+                            let _ = writeln!(self.out, "aware_brief_depth -= {brief_count}u;");
+                            self.write_indent();
+                            let _ = writeln!(self.out, "aware_brief_offset = {saved_brief};");
+                        }
+                        if let Some(outer_frame) = outer_setjmp_frame {
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "aware_try_top = {}.prev;",
+                                outer_frame.frame_var
+                            );
+                        }
                         for snap_var in active_snaps {
                             self.write_indent();
                             let _ = writeln!(self.out, "free({snap_var});");
@@ -2961,12 +3248,20 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         self.write_indent();
                         self.out.push_str("}\n");
                     } else {
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "aware_try_top = {}.prev;",
-                            outer_frame.frame_var
-                        );
+                        if let Some(saved_brief) = outer_brief {
+                            self.write_indent();
+                            let _ = writeln!(self.out, "aware_brief_depth -= {brief_count}u;");
+                            self.write_indent();
+                            let _ = writeln!(self.out, "aware_brief_offset = {saved_brief};");
+                        }
+                        if let Some(outer_frame) = outer_setjmp_frame {
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "aware_try_top = {}.prev;",
+                                outer_frame.frame_var
+                            );
+                        }
                         for snap_var in active_snaps {
                             self.write_indent();
                             let _ = writeln!(self.out, "free({snap_var});");
@@ -2975,7 +3270,12 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         self.out.push_str("return;\n");
                     }
                 } else if let Some(expr) = value {
-                    let ret_code = self.emit_expr(expr)?;
+                    let ret_code = self.emit_expr_as_type(
+                        expr,
+                        &ret_ty_expected,
+                        "return",
+                        span.line,
+                    )?;
                     self.write_indent();
                     let _ = writeln!(self.out, "return {ret_code};");
                 } else {
@@ -3043,6 +3343,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     message: "untyped 'List.new()' requires a 'List<T>' type annotation or 'List<T>.new()'".to_string(),
                 }),
             },
+            Expr::StrFrom { len, value, span } => {
+                let cap = self.resolve_array_len(len);
+                let src_view = self.emit_expr_as_aware_string(value)?;
+                Ok(format!(
+                    "aware_fstr_make_{cap}({src_view}, \"Str<{cap}>.from\", AWARE_SOURCE_FILE, {})",
+                    span.line
+                ))
+            }
             Expr::ArrayLit { elements, .. } => {
                 let elem_ty = elements
                     .first()
@@ -3072,8 +3380,21 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             }
             Expr::StructLit { name, fields, .. } => {
                 let mut inits = Vec::with_capacity(fields.len());
-                for (fname, fexpr, _) in fields {
-                    let val = self.emit_expr(fexpr)?;
+                for (fname, fexpr, fspan) in fields {
+                    let val = if let Some(expected_ty) = self
+                        .struct_field_types
+                        .get(&(name.clone(), fname.clone()))
+                        .map(|t| self.resolve_type(t))
+                    {
+                        self.emit_expr_as_type(
+                            fexpr,
+                            &expected_ty,
+                            &format!("{name}.{fname}"),
+                            fspan.line,
+                        )?
+                    } else {
+                        self.emit_expr(fexpr)?
+                    };
                     inits.push(format!(".f_{fname} = {val}"));
                 }
                 if inits.is_empty() {
@@ -3107,22 +3428,34 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 }
             }
             Expr::Binary {
-                left, op, right, ..
+                left,
+                op,
+                right,
+                span,
             } => {
-                let l = self.emit_expr(left)?;
-                let r = self.emit_expr(right)?;
                 let lt = self.infer_expr_type(left);
                 let rt = self.infer_expr_type(right);
-                let is_str = matches!(lt, Some(Type::String)) || matches!(rt, Some(Type::String));
+                let is_str = matches!(lt, Some(Type::String | Type::FixedStr(_)))
+                    || matches!(rt, Some(Type::String | Type::FixedStr(_)));
 
                 if is_str {
+                    let l_str = self.emit_expr_as_aware_string(left)?;
+                    let r_str = self.emit_expr_as_aware_string(right)?;
                     match op {
-                        BinaryOp::Add => return Ok(format!("aware_str_concat({l}, {r})")),
-                        BinaryOp::Eq => return Ok(format!("aware_str_eq({l}, {r})")),
-                        BinaryOp::Neq => return Ok(format!("(!aware_str_eq({l}, {r}))")),
+                        BinaryOp::Add => {
+                            return Ok(format!(
+                                "aware_str_concat({l_str}, {r_str}, AWARE_SOURCE_FILE, {})",
+                                span.line
+                            ));
+                        }
+                        BinaryOp::Eq => return Ok(format!("aware_str_eq({l_str}, {r_str})")),
+                        BinaryOp::Neq => return Ok(format!("(!aware_str_eq({l_str}, {r_str}))")),
                         _ => {}
                     }
                 }
+
+                let l = self.emit_expr(left)?;
+                let r = self.emit_expr(right)?;
 
                 if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
                     if let Some(Type::Named(ename)) = lt.as_ref().or(rt.as_ref()) {
@@ -3241,54 +3574,96 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             }),
                         };
                     }
-                    // String method lowering
-                    if self.infer_expr_type(object) == Some(Type::String) {
-                        let recv = self.emit_expr(object)?;
-                        return match field.as_str() {
-                            "len" => Ok(format!("aware_str_len({recv})")),
-                            "slice" => {
-                                let start = self.emit_expr(&args[0])?;
-                                let end = self.emit_expr(&args[1])?;
-                                Ok(format!(
-                                    "aware_str_slice({recv}, {start}, {end}, {})",
-                                    span.line
-                                ))
+                    // String / Str<N> method lowering
+                    if let Some(obj_ty) = self.infer_expr_type(object) {
+                        if let Type::FixedStr(cap_len) = &obj_ty {
+                            let cap = self.resolve_array_len(cap_len);
+                            match field.as_str() {
+                                "copy" => {
+                                    let recv = self.emit_expr(object)?;
+                                    let src_view = self.emit_expr_as_aware_string(&args[0])?;
+                                    let desc = expr_target_label(object);
+                                    return Ok(format!(
+                                        "aware_fstr_copy_checked(({recv}).data, &({recv}).len, {cap}u, {src_view}, \"{}\", AWARE_SOURCE_FILE, {})",
+                                        escape_c_string(&desc),
+                                        span.line
+                                    ));
+                                }
+                                "len" => {
+                                    let recv = self.emit_expr(object)?;
+                                    return Ok(format!("((int64_t)(({recv}).len))"));
+                                }
+                                _ => {}
                             }
-                            "contains" => {
-                                let sub = self.emit_expr(&args[0])?;
-                                Ok(format!("aware_str_contains({recv}, {sub})"))
-                            }
-                            "starts_with" => {
-                                let pre = self.emit_expr(&args[0])?;
-                                Ok(format!("aware_str_starts_with({recv}, {pre})"))
-                            }
-                            "char_at" => {
-                                let idx = self.emit_expr(&args[0])?;
-                                Ok(format!(
-                                    "aware_str_char_at({recv}, {idx}, {})",
-                                    span.line
-                                ))
-                            }
-                            other => Err(CodegenError {
-                                message: format!("unknown String method '.{other}'"),
-                            }),
-                        };
+                        }
+                        if matches!(obj_ty, Type::String | Type::FixedStr(_)) {
+                            let recv = self.emit_expr_as_aware_string(object)?;
+                            return match field.as_str() {
+                                "len" => Ok(format!("aware_str_len({recv})")),
+                                "slice" => {
+                                    let start = self.emit_expr(&args[0])?;
+                                    let end = self.emit_expr(&args[1])?;
+                                    Ok(format!(
+                                        "aware_str_slice({recv}, {start}, {end}, AWARE_SOURCE_FILE, {})",
+                                        span.line
+                                    ))
+                                }
+                                "contains" => {
+                                    let sub = self.emit_expr_as_aware_string(&args[0])?;
+                                    Ok(format!("aware_str_contains({recv}, {sub})"))
+                                }
+                                "starts_with" => {
+                                    let pre = self.emit_expr_as_aware_string(&args[0])?;
+                                    Ok(format!("aware_str_starts_with({recv}, {pre})"))
+                                }
+                                "char_at" => {
+                                    let idx = self.emit_expr(&args[0])?;
+                                    Ok(format!(
+                                        "aware_str_char_at({recv}, {idx}, AWARE_SOURCE_FILE, {})",
+                                        span.line
+                                    ))
+                                }
+                                other => Err(CodegenError {
+                                    message: format!("unknown {obj_ty} method '.{other}'"),
+                                }),
+                            };
+                        }
                     }
                 }
-
-                let mut arg_strs = Vec::with_capacity(args.len());
-                for arg in args {
-                    arg_strs.push(self.emit_expr(arg)?);
-                }
-                let joined = arg_strs.join(", ");
 
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     if name == "int_to_str" {
-                        return Ok(format!("aware_int_to_str({joined})"));
+                        let a0 = self.emit_expr(&args[0])?;
+                        return Ok(format!(
+                            "aware_int_to_str({a0}, AWARE_SOURCE_FILE, {})",
+                            span.line
+                        ));
                     }
                     if name == "str_to_int" {
-                        return Ok(format!("aware_str_to_int({joined}, {})", span.line));
+                        let a0 = self.emit_expr_as_aware_string(&args[0])?;
+                        return Ok(format!("aware_str_to_int({a0}, {})", span.line));
                     }
+                    let mut arg_strs = Vec::with_capacity(args.len());
+                    if let Some(param_tys) = self.fn_param_types.get(name) {
+                        for (idx, arg) in args.iter().enumerate() {
+                            if let Some(pty) = param_tys.get(idx) {
+                                let resolved_pty = self.resolve_type(pty);
+                                arg_strs.push(self.emit_expr_as_type(
+                                    arg,
+                                    &resolved_pty,
+                                    &format!("{name}(arg{idx})"),
+                                    arg.span().line,
+                                )?);
+                            } else {
+                                arg_strs.push(self.emit_expr(arg)?);
+                            }
+                        }
+                    } else {
+                        for arg in args {
+                            arg_strs.push(self.emit_expr(arg)?);
+                        }
+                    }
+                    let joined = arg_strs.join(", ");
                     if name == "sqrt" {
                         return Ok(format!("sqrt({joined})"));
                     }
@@ -3338,6 +3713,11 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         Ok(format!("aware_fn_{name}({joined})"))
                     }
                 } else {
+                    let mut arg_strs = Vec::with_capacity(args.len());
+                    for arg in args {
+                        arg_strs.push(self.emit_expr(arg)?);
+                    }
+                    let joined = arg_strs.join(", ");
                     let callee_code = self.emit_expr(callee)?;
                     Ok(format!("{callee_code}({joined})"))
                 }
@@ -3483,6 +3863,97 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         }
     }
 
+    fn emit_expr_as_aware_string(&self, expr: &Expr) -> Result<String, CodegenError> {
+        let code = self.emit_expr(expr)?;
+        if let Some(Type::FixedStr(cap_len)) = self.infer_expr_type(expr) {
+            let cap = self.resolve_array_len(&cap_len);
+            let is_lvalue = matches!(
+                expr,
+                Expr::Ident(_, _) | Expr::FieldAccess { .. } | Expr::Index { .. }
+            );
+            if is_lvalue {
+                Ok(format!("aware_fstr_view_{cap}(&({code}))"))
+            } else {
+                Ok(format!(
+                    "aware_fstr_view_{cap}(&((AwareStr_{cap}[]){{ {code} }}[0]))"
+                ))
+            }
+        } else {
+            Ok(code)
+        }
+    }
+
+    fn emit_expr_as_type(
+        &self,
+        expr: &Expr,
+        expected_ty: &Type,
+        target_desc: &str,
+        line: usize,
+    ) -> Result<String, CodegenError> {
+        let exp = self.resolve_type(expected_ty);
+        match &exp {
+            Type::FixedStr(cap_len) => {
+                let cap = self.resolve_array_len(cap_len);
+                let act = self.infer_expr_type(expr);
+                if matches!(&act, Some(Type::FixedStr(src_len)) if self.resolve_array_len(src_len) == cap)
+                {
+                    return self.emit_expr(expr);
+                }
+                let src_view = self.emit_expr_as_aware_string(expr)?;
+                Ok(format!(
+                    "aware_fstr_make_{cap}({src_view}, \"{}\", AWARE_SOURCE_FILE, {line})",
+                    escape_c_string(target_desc)
+                ))
+            }
+            Type::String => self.emit_expr_as_aware_string(expr),
+            Type::Array(elem_ty, arr_len) => {
+                if matches!(elem_ty.as_ref(), Type::FixedStr(_)) {
+                    let n = self.resolve_array_len(arr_len);
+                    let suffix = c_type_suffix(elem_ty, &self.const_int_values);
+                    if let Expr::ArrayLit { elements, .. } = expr {
+                        let mut parts = Vec::with_capacity(elements.len());
+                        for (idx, elem) in elements.iter().enumerate() {
+                            parts.push(self.emit_expr_as_type(
+                                elem,
+                                elem_ty,
+                                &format!("{target_desc}[{idx}]"),
+                                elem.span().line,
+                            )?);
+                        }
+                        return Ok(format!(
+                            "((AwareArray_{suffix}_{n}){{ .data = {{ {} }} }})",
+                            parts.join(", ")
+                        ));
+                    }
+                    if let Expr::ArrayRepeat { value, .. } = expr {
+                        let val_code = self.emit_expr_as_type(
+                            value,
+                            elem_ty,
+                            target_desc,
+                            value.span().line,
+                        )?;
+                        return Ok(format!("aware_arr_repeat_{suffix}_{n}({val_code})"));
+                    }
+                }
+                self.emit_expr(expr)
+            }
+            _ => self.emit_expr(expr),
+        }
+    }
+
+    fn emit_loop_brief_unwind(&mut self) {
+        let base_depth = self.loop_brief_depth_stack.last().copied().unwrap_or(0);
+        if self.active_brief_frames.len() <= base_depth {
+            return;
+        }
+        let count = self.active_brief_frames.len() - base_depth;
+        let outer_saved = self.active_brief_frames[base_depth].clone();
+        self.write_indent();
+        let _ = writeln!(self.out, "aware_brief_depth -= {count}u;");
+        self.write_indent();
+        let _ = writeln!(self.out, "aware_brief_offset = {outer_saved};");
+    }
+
     fn emit_loop_try_unwind(&mut self) {
         let base_depth = self.loop_try_depth_stack.last().copied().unwrap_or(0);
         if self.active_try_frames.len() <= base_depth {
@@ -3513,6 +3984,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Type::Float => "double".to_string(),
             Type::Bool => "bool".to_string(),
             Type::String => "AwareString".to_string(),
+            Type::FixedStr(len) => format!("AwareStr_{}", self.resolve_array_len(len)),
             Type::Void => "void".to_string(),
             Type::List(inner) => format!(
                 "AwareList_{}",
@@ -3543,6 +4015,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Type::Float => "0.0".to_string(),
             Type::Bool => "false".to_string(),
             Type::String => "aware_str(\"\")".to_string(),
+            Type::FixedStr(len) => {
+                format!("((AwareStr_{}){{ .data = {{ 0 }}, .len = 0u }})", self.resolve_array_len(len))
+            }
             Type::Void => "0".to_string(),
             Type::List(inner) => format!(
                 "aware_list_{}_new()",
@@ -3611,6 +4086,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     .as_ref()
                     .map(|t| Type::List(Box::new(self.resolve_type(t))))
             }
+            Expr::StrFrom { len, .. } => {
+                Some(Type::FixedStr(ArrayLen::Lit(self.resolve_array_len(len))))
+            }
             Expr::ArrayLit { elements, .. } => elements.first().and_then(|e| {
                 self.infer_expr_type(e)
                     .map(|t| Type::Array(Box::new(t), ArrayLen::Lit(elements.len())))
@@ -3647,7 +4125,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 | BinaryOp::Mod => {
                     let lt = self.infer_expr_type(left);
                     let rt = self.infer_expr_type(right);
-                    if *op == BinaryOp::Add && (lt == Some(Type::String) || rt == Some(Type::String))
+                    if *op == BinaryOp::Add
+                        && (matches!(lt, Some(Type::String | Type::FixedStr(_)))
+                            || matches!(rt, Some(Type::String | Type::FixedStr(_))))
                     {
                         Some(Type::String)
                     } else if lt == Some(Type::Float) || rt == Some(Type::Float) {
@@ -3695,6 +4175,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         },
                         Some(Type::String) => match field.as_str() {
                             "len" => Some(Type::Int),
+                            "slice" | "char_at" => Some(Type::String),
+                            "contains" | "starts_with" => Some(Type::Bool),
+                            _ => None,
+                        },
+                        Some(Type::FixedStr(_)) => match field.as_str() {
+                            "len" => Some(Type::Int),
+                            "copy" => Some(Type::Void),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
@@ -3788,6 +4275,7 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
             block_has_fail_stmt(try_block)
                 || catch_block.as_ref().is_some_and(block_has_fail_stmt)
         }
+        Stmt::Brief { body, .. } => block_has_fail_stmt(body),
         Stmt::Let { .. }
         | Stmt::Assign { .. }
         | Stmt::Break { .. }
@@ -3829,6 +4317,7 @@ fn c_type_suffix(ty: &Type, const_int_values: &HashMap<String, i64>) -> String {
         Type::Float => "Float".to_string(),
         Type::Bool => "Bool".to_string(),
         Type::String => "String".to_string(),
+        Type::FixedStr(len) => format!("Str_{}", resolve_array_len_map(len, const_int_values)),
         Type::Void => "Void".to_string(),
         Type::Named(name) => name.clone(),
         Type::List(inner) => format!("List_{}", c_type_suffix(inner, const_int_values)),
@@ -3992,6 +4481,7 @@ fn collect_list_types_in_stmt(
                 collect_list_types_in_block(cb, const_int_values, seen, out);
             }
         }
+        Stmt::Brief { body, .. } => collect_list_types_in_block(body, const_int_values, seen, out),
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
                 collect_list_types_in_expr(e, const_int_values, seen, out);
@@ -4024,7 +4514,7 @@ fn collect_list_types_in_expr(
                 collect_list_types_in_expr(e, const_int_values, seen, out);
             }
         }
-        Expr::ArrayRepeat { value, .. } => {
+        Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
             collect_list_types_in_expr(value, const_int_values, seen, out);
         }
         Expr::Unary { operand, .. }
@@ -4061,6 +4551,17 @@ fn collect_list_types_in_expr(
         | Expr::Ident(_, _)
         | Expr::Path { .. }
         | Expr::ListNew { elem_ty: None, .. } => {}
+    }
+}
+
+fn expr_target_label(expr: &Expr) -> String {
+    match expr {
+        Expr::Ident(name, _) => name.clone(),
+        Expr::FieldAccess { object, field, .. } => {
+            format!("{}.{field}", expr_target_label(object))
+        }
+        Expr::Index { object, .. } => format!("{}[...]", expr_target_label(object)),
+        _ => "Str".to_string(),
     }
 }
 
@@ -5547,6 +6048,222 @@ mod tests {
         assert!(
             stdout.contains("[aware] ns_import_hp: 32"),
             "expected ns_import_hp: 32, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_fixed_str_in_comp_struct_array_and_nested_brief_loop_reuse() {
+        let src = r#"
+            const LABEL_CAP: Int = 32;
+
+            comp Entity {
+                name: Str<LABEL_CAP>,
+            }
+
+            struct TagCard {
+                title: Str<16>,
+                slots: [Str<16>; 3],
+            }
+
+            fn make_card(prefix: Str<8>) -> TagCard r [] w [] {
+                let mut card = TagCard {
+                    title: "card",
+                    slots: ["s0", "s1", "s2"],
+                };
+                brief {
+                    let combined = prefix + "_" + card.title;
+                    card.title = combined;
+                    brief {
+                        let inner = prefix + "_" + card.slots[1];
+                        card.slots[1] = inner;
+                    }
+                }
+                return card;
+            }
+
+            fn main() -> Int r [Entity] w [Entity, OsConsole] {
+                // Allocate ~40 bytes per iteration across 5,000 iterations (~200 KiB total > 64 KiB arena).
+                // This succeeds only because `brief` restores its bump offset on every iteration.
+                let mut total_len = 0;
+                for i in 0..5000 {
+                    brief {
+                        let outer = "iter_payload_0123456789_" + int_to_str(i);
+                        brief {
+                            let nested = outer + "_sub";
+                            total_len += nested.len();
+                        }
+                        if (i == 4999) {
+                            Entity[0].name = outer;
+                        }
+                    }
+                }
+
+                let card = make_card(Str<8>.from("hero"));
+                os_log(Entity[0].name, total_len);
+                os_log(card.title, card.slots[1].len());
+                os_log(card.slots[1], card.slots[2].len());
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("brief_loop_test.aware", &program, Some(&lock), &bridge)
+            .expect("Str<N> and nested brief loop reuse program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "brief_loop_test.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        // Verify zero-heap flat C11 struct layout and O(1) offset restore without zeroing buffer bytes
+        assert!(c_code.contains("char data[33u];"));
+        assert!(c_code.contains("} AwareStr_32;"));
+        assert!(c_code.contains("size_t aware_brief_saved_"));
+        assert!(c_code.contains("aware_brief_offset = aware_brief_saved_"));
+        assert!(!c_code.contains("memset(aware_brief_buf"));
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_fixed_str_brief_test_{}",
+            std::process::id()
+        ));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] iter_payload_0123456789_4999:"),
+            "expected final Entity[0].name log, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] hero_card: 7"),
+            "expected hero_card: 7, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[aware] hero_s1: 2"),
+            "expected hero_s1: 2, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn fixed_str_runtime_copy_overflow_logs_diagnostics_and_exits_nonzero() {
+        let src = r#"
+            comp Player {
+                name: Str<8>,
+            }
+
+            fn main() -> Int r [Player] w [Player, OsConsole] {
+                brief {
+                    let dynamic_long = "player_" + int_to_str(123456);
+                    Player[0].name = dynamic_long;
+                }
+                os_log(Player[0].name, 0);
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("str_overflow_test.aware", &program, Some(&lock), &bridge)
+            .expect("dynamic runtime overflow test should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "str_overflow_test.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_str_overflow_test_{}",
+            std::process::id()
+        ));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            !run_out.status.success(),
+            "expected non-zero exit on Str<8> runtime copy overflow"
+        );
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stderr.contains("Str<8> overflow")
+                && stderr.contains("Player[...].name")
+                && stderr.contains("str_overflow_test.aware:9")
+                && stderr.contains("received 13 bytes")
+                && stderr.contains("max capacity 8"),
+            "expected clear Str<N> runtime overflow diagnostic on stderr, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn brief_buffer_overflow_logs_diagnostics_and_exits_nonzero() {
+        let src = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                brief {
+                    let mut big: String = "0123456789abcdef";
+                    for i in 0..16 {
+                        big = big + big;
+                        if (i == 99) {
+                            os_log(big, i);
+                        }
+                    }
+                    os_log(big, big.len());
+                }
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("brief_overflow_test.aware", &program, Some(&lock), &bridge)
+            .expect("brief overflow test should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "brief_overflow_test.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_brief_overflow_test_{}",
+            std::process::id()
+        ));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            !run_out.status.success(),
+            "expected non-zero exit on brief arena overflow"
+        );
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stderr.contains("brief buffer overflow")
+                && stderr.contains("brief_overflow_test.aware:6")
+                && stderr.contains("requested")
+                && stderr.contains("remaining")
+                && stderr.contains("total brief capacity 65536"),
+            "expected clear brief overflow diagnostic on stderr, got:\n{stderr}"
         );
     }
 }

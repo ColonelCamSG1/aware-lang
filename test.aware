@@ -220,8 +220,10 @@ fn main() -> Int r [Position, Health, Projectile, OsFs, OsProc] w [Position, Hea
     // Iterate List<CommandLog> and log every applied command
     let mut m: Int = 0;
     while (m < logs.len()) {
-        let entry: CommandLog = logs.get(m);
-        os_log("cmd_log_" + entry.raw, entry.applied_hp);
+        brief {
+            let entry: CommandLog = logs.get(m);
+            os_log("cmd_log_" + entry.raw, entry.applied_hp);
+        }
         m += 1;
     }
 

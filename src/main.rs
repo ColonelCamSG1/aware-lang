@@ -11,7 +11,7 @@ use std::process;
 use audit::{audit_project_file, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c, program_uses_sdl3, BuildOptions, TargetPlatform,
+    generate_c_with_file, program_uses_sdl3, BuildOptions, TargetPlatform,
 };
 use lexer::Lexer;
 use parser::{Item, Parser};
@@ -433,7 +433,12 @@ fn compile_command(args: &[String]) {
     if !has_main {
         if let Some(c_path) = &c_out_path {
             let c_source =
-                match generate_c(&audited.merged_program, &audited.bridge_modules, target) {
+                match generate_c_with_file(
+                    &path,
+                    &audited.merged_program,
+                    &audited.bridge_modules,
+                    target,
+                ) {
                     Ok(c) => c,
                     Err(err) => {
                         eprintln!("awarec: {err}");
@@ -457,7 +462,12 @@ fn compile_command(args: &[String]) {
         return;
     }
 
-    let c_source = match generate_c(&audited.merged_program, &audited.bridge_modules, target) {
+    let c_source = match generate_c_with_file(
+        &path,
+        &audited.merged_program,
+        &audited.bridge_modules,
+        target,
+    ) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("awarec: {err}");

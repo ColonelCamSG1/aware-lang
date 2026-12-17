@@ -128,6 +128,7 @@ pub enum Type {
     Float,
     Bool,
     String,
+    FixedStr(ArrayLen),
     Void,
     List(Box<Type>),
     Array(Box<Type>, ArrayLen),
@@ -141,6 +142,7 @@ impl fmt::Display for Type {
             Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
+            Type::FixedStr(len) => write!(f, "Str<{len}>"),
             Type::Void => write!(f, "Void"),
             Type::List(inner) => write!(f, "List<{inner}>"),
             Type::Array(inner, len) => write!(f, "[{inner}; {len}]"),
@@ -254,6 +256,11 @@ pub enum Stmt {
         catch_block: Option<Block>,
         span: Span,
     },
+    /// Scoped temporary bump-allocated memory arena: `brief { ... }`.
+    Brief {
+        body: Block,
+        span: Span,
+    },
     Return {
         value: Option<Expr>,
         span: Span,
@@ -321,6 +328,12 @@ pub enum Expr {
         elem_ty: Option<Type>,
         span: Span,
     },
+    /// Explicit fixed-size string copy constructor: `Str<N>.from(expr)`.
+    StrFrom {
+        len: ArrayLen,
+        value: Box<Expr>,
+        span: Span,
+    },
     ArrayLit {
         elements: Vec<Expr>,
         span: Span,
@@ -382,6 +395,7 @@ impl Expr {
             | Expr::Ident(_, s)
             | Expr::Path { span: s, .. }
             | Expr::ListNew { span: s, .. }
+            | Expr::StrFrom { span: s, .. }
             | Expr::ArrayLit { span: s, .. }
             | Expr::ArrayRepeat { span: s, .. }
             | Expr::StructLit { span: s, .. }
@@ -813,6 +827,13 @@ impl Parser {
                 self.advance();
                 Ok((Type::String, tok.span))
             }
+            TokenKind::TypeStr => {
+                self.advance();
+                self.expect(&TokenKind::Lt, "expected '<' after 'Str'")?;
+                let len = self.parse_array_len()?;
+                let end_span = self.expect_generic_gt("expected '>' after Str capacity")?;
+                Ok((Type::FixedStr(len), tok.span.merge(end_span)))
+            }
             TokenKind::TypeVoid => {
                 self.advance();
                 Ok((Type::Void, tok.span))
@@ -944,6 +965,7 @@ impl Parser {
             }
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Try => self.parse_try_catch_stmt(),
+            TokenKind::Brief => self.parse_brief_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Fail => self.parse_fail_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
@@ -1208,6 +1230,16 @@ impl Parser {
             try_block,
             catch_binding,
             catch_block,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_brief_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let start_span = self.expect(&TokenKind::Brief, "expected 'brief'")?.span;
+        let body = self.parse_block()?;
+        let end_span = body.span;
+        Ok(Stmt::Brief {
+            body,
             span: start_span.merge(end_span),
         })
     }
@@ -1515,6 +1547,36 @@ impl Parser {
                         span: path_span,
                     })
                 }
+            }
+            TokenKind::TypeStr => {
+                let start = self.advance().span;
+                self.expect(&TokenKind::Lt, "expected '<' after 'Str'")?;
+                let len = self.parse_array_len()?;
+                self.expect_generic_gt("expected '>' after Str capacity")?;
+                self.expect(&TokenKind::Dot, "expected '.from(...)' after 'Str<N>'")?;
+                let (method, method_span) = self.expect_ident("expected 'from' after 'Str<N>.'")?;
+                if method != "from" {
+                    return Err(ParseError {
+                        message: format!(
+                            "unknown Str constructor 'Str.{method}'; expected 'Str<N>.from(expr)'"
+                        ),
+                        span: method_span,
+                    });
+                }
+                self.expect(&TokenKind::LParen, "expected '(' after 'Str<N>.from'")?;
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                let val_res = self.parse_expr();
+                self.allow_struct_lit = prev;
+                let value = val_res?;
+                let end = self
+                    .expect(&TokenKind::RParen, "expected ')' after 'Str<N>.from(...)'")?
+                    .span;
+                Ok(Expr::StrFrom {
+                    len,
+                    value: Box::new(value),
+                    span: start.merge(end),
+                })
             }
             TokenKind::TypeList => {
                 let start = self.advance().span;
@@ -2203,5 +2265,88 @@ mod tests {
         } else {
             panic!("expected Import");
         }
+    }
+
+    #[test]
+    fn parses_fixed_str_types_constructors_and_nested_brief_blocks() {
+        let src = r#"
+            const NAME_CAP: Int = 32;
+
+            comp Player {
+                name: Str<NAME_CAP>,
+            }
+
+            struct Badge {
+                title: Str<16>,
+                tags: [Str<8>; 4],
+            }
+
+            fn echo(s: Str<16>) -> Str<16> r [] w [] {
+                return s;
+            }
+
+            fn main() -> Int r [] w [Player] {
+                let mut labels: List<Str<16>> = List.new();
+                labels.push(Str<16>.from("alpha"));
+                let b = Badge {
+                    title: Str<16>.from("vip"),
+                    tags: ["a", "b", "c", "d"],
+                };
+                brief {
+                    let outer: String = "p_" + b.title;
+                    brief {
+                        let inner: String = outer + "_1";
+                        Player[0].name = inner;
+                    }
+                }
+                let _e: Str<16> = echo(b.title);
+                return labels.len();
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse Str<N>, Str<N>.from, and nested brief");
+        // Check Player.name is Type::FixedStr(ArrayLen::Const("NAME_CAP"))
+        match &prog.items[1] {
+            Item::Component(c) => {
+                assert_eq!(
+                    c.fields[0].ty,
+                    Type::FixedStr(ArrayLen::Const("NAME_CAP".to_string()))
+                );
+            }
+            _ => panic!("expected Component"),
+        }
+        // Check Badge.tags is [Str<8>; 4]
+        match &prog.items[2] {
+            Item::Struct(s) => {
+                assert_eq!(s.fields[0].ty, Type::FixedStr(ArrayLen::Lit(16)));
+                assert_eq!(
+                    s.fields[1].ty,
+                    Type::Array(
+                        Box::new(Type::FixedStr(ArrayLen::Lit(8))),
+                        ArrayLen::Lit(4)
+                    )
+                );
+            }
+            _ => panic!("expected Struct"),
+        }
+        // Check nested Brief in main
+        match &prog.items[4] {
+            Item::Fn(f) => {
+                let brief_stmt = f
+                    .body
+                    .stmts
+                    .iter()
+                    .find(|s| matches!(s, Stmt::Brief { .. }))
+                    .expect("expected outer Brief stmt");
+                if let Stmt::Brief { body, .. } = brief_stmt {
+                    assert!(
+                        body.stmts.iter().any(|s| matches!(s, Stmt::Brief { .. })),
+                        "expected nested Brief stmt"
+                    );
+                }
+            }
+            _ => panic!("expected Function"),
+        }
+        // Zero-length Str<0> must be rejected at parse time
+        assert!(parse_src("fn main() -> Int r [] w [] { let s: Str<0> = \"\"; return 0; }").is_err());
     }
 }

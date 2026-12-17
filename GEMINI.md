@@ -27,7 +27,8 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 | `Int` | `int64_t` | 64-bit signed integer |
 | `Float` | `double` | 64-bit IEEE-754 floating-point number |
 | `Bool` | `bool` | Boolean (`true` / `false`) |
-| `String` | `AwareString` (`const char*` + `size_t`) | Immutable UTF-8 length-prefixed string |
+| `String` | `AwareString` (`const char*` + `size_t`) | Immutable UTF-8 length-prefixed string view (literals or `brief` arena) |
+| `Str<N>` | `AwareStr_<N>` (`char data[N+1]` + `size_t len`) | Fixed-capacity persistent UTF-8 string (zero heap allocations) |
 | `Void` | `void` | Absence of return value (default if omitted) |
 | `[T; N]` | `AwareArray_<T>_<N>` | Fixed-size, bounds-checked stack array (zero heap allocations) |
 | `List<T>` | `AwareList_<T>` | Type-safe, bounds-checked dynamic array |
@@ -217,6 +218,50 @@ import "os_bridge/sdl3.aware";                       // locked Zone 1 OS bridge
 - **Prefix Collision & Cycle Rejection:** Importing two different files with the same filename stem in the same file (e.g., `a/utils.aware` and `b/utils.aware`) or forming a circular import chain is a **hard compile error**. Repeated or diamond imports of the same file are deduplicated automatically.
 - **Caller-Enforced `r`/`w` Ceilings:** Every function inside an imported core file may only declare/use (directly or transitively) `r` and `w` components within the importing ceiling (`r [] w []` by default when omitted). If the same file is imported from multiple sites with different ceilings, Stage 3 enforces the **strictest ceiling** (intersection of all callers' ceilings) so access is never silently widened.
 
+### 3.7 Fixed-Size Persistent Strings (`Str<N>`)
+Persistent strings that live in `comp` tables, value `struct`s, fixed arrays (`[Str<32>; 8]`), local bindings, or function parameters/returns use `Str<N>`, where `N` is a positive compile-time integer literal or top-level `Int` `const`:
+
+```aware
+const NAME_CAP: Int = 32;
+
+comp Player {
+    name: Str<NAME_CAP>,
+}
+
+struct Tag {
+    label: Str<16>,
+}
+
+fn rename(id: Int, suffix: String) -> Void r [] w [Player] {
+    brief {
+        let full = "Hero_" + suffix;
+        Player[id].name = full; // checked runtime copy into flat Str<32> buffer
+    }
+}
+```
+
+- **Flat Zero-Heap C11 Layout:** Each `Str<N>` lowers to a fixed-size C11 value struct (`typedef struct { char data[N + 1u]; size_t len; } AwareStr_<N>;`) that stores a null-terminated UTF-8 payload inline with zero heap allocations.
+- **Copying & Conversions:** Copy a `String` literal, a `brief`-scoped `String`, or another `Str<M>` into a `Str<N>` via initialization (`let s: Str<16> = "ok";`), assignment (`Player[0].name = tmp;`), explicit construction (`Str<16>.from(expr)`), or in-place mutation (`buf.copy(expr)` on a `let mut` binding or writable `comp` field). `Str<N>` also supports `.len()`, `.slice(start, end)`, `.contains(sub)`, `.starts_with(prefix)`, `.char_at(index)`, `+`, `==`, and `!=`.
+- **Compile-Time Literal Bounds Check:** Assigning or passing a string literal (or `const String`) whose byte length exceeds `N` is a **hard compile error**.
+- **Runtime Overflow Diagnostics (No Silent Truncation):** Copying a dynamic string longer than `N` into a `Str<N>` prints an explicit diagnostic to `stderr` naming the exact target variable/field, source file and line number, attempted length, and maximum capacity `N`, then exits non-zero.
+
+### 3.8 Scoped Temporary Memory (`brief { ... }`)
+Aware eliminates hidden heap allocations and garbage collection for temporary strings via explicit bump-allocated `brief { ... }` scratch scopes:
+
+```aware
+for i in 0..1000 {
+    brief {
+        let msg = "tick=" + int_to_str(i);
+        os_log(msg, i);
+    } // O(1) bump-pointer restore (buffer bytes are NOT zeroed)
+}
+```
+
+- **O(1) Bump Arena & Nesting:** Entering `brief { ... }` saves the current arena offset (`aware_brief_offset`) and exiting restores it without zeroing buffer bytes. Nested `brief { ... }` blocks save and restore their own offsets cleanly, and `return`, `break`, `continue`, and `try` `longjmp` unwind active `brief` scopes automatically.
+- **Mandatory Loop Scoping:** Constructing temporary strings (`+`, `int_to_str(...)`, `.slice(...)`, `.char_at(...)`) inside a `while` or `for` loop **must** be wrapped in an enclosing `brief { ... }` block; otherwise Stage 3 emits a **hard compile error** pointing to the loop.
+- **Strict Escape Analysis:** A `brief`-scoped `String` (or value derived from one) **cannot** escape its `brief` block: returning it from a function, assigning it directly to a `comp` `String` field, assigning it to an outer `let mut` binding, or pushing/setting it into an outer `List<String>` are all **hard compile errors**. To persist temporary text past a `brief` block, copy it into a fixed-size `Str<N>` (e.g., `Player[0].name = tmp;` or `let saved: Str<32> = tmp;`).
+- **Runtime Arena Overflow Diagnostics:** The default `brief` arena capacity is `64 KiB` (customizable at C compile time via `-DAWARE_BRIEF_CAPACITY=<bytes>`). If an allocation inside `brief { ... }` exceeds remaining space, the runtime prints a diagnostic to `stderr` showing the source file/line, requested bytes, remaining bytes, and total `brief` buffer capacity, then exits non-zero.
+
 ---
 
 ## 4. Two-Zone OS Bridge Architecture
@@ -361,7 +406,7 @@ param_list     := param ( "," param )* ","? ;
 param          := IDENT ":" type ;
 ident_list     := IDENT ( "," IDENT )* ","? ;
 
-type           := "Int" | "Float" | "Bool" | "String" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | qualified_ident ) "]" | qualified_ident ;
+type           := "Int" | "Float" | "Bool" | "String" | "Str" "<" ( INT | qualified_ident ) ">" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | qualified_ident ) "]" | qualified_ident ;
 qualified_ident := IDENT ( "::" IDENT )? ;
 
 block          := "{" stmt* "}" ;
@@ -373,6 +418,7 @@ stmt           := let_stmt
                 | break_stmt
                 | continue_stmt
                 | match_stmt
+                | brief_stmt
                 | try_stmt
                 | return_stmt
                 | fail_stmt
@@ -387,6 +433,7 @@ break_stmt     := "break" ";" ;
 continue_stmt  := "continue" ";" ;
 match_stmt     := "match" expr "{" match_arm* "}" ;
 match_arm      := IDENT ( "::" IDENT )? ( "::" | "." ) IDENT ( "(" IDENT ")" )? "=>" block ","? ;
+brief_stmt     := "brief" block ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;

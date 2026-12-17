@@ -97,10 +97,12 @@ fn render_frame() -> Void r [PlayerRect, FrameStats] w [Display] {
         140
     );
 
-    let hud: String = "FPS: " + int_to_str(FrameStats[0].fps)
-        + "  dt: " + int_to_str(FrameStats[0].dt_ms) + "ms"
-        + "  t: " + int_to_str(FrameStats[0].ticks_ms) + "ms";
-    display_draw_text(hud, 16, 16, 235, 240, 250);
+    brief {
+        let hud: String = "FPS: " + int_to_str(FrameStats[0].fps)
+            + "  dt: " + int_to_str(FrameStats[0].dt_ms) + "ms"
+            + "  t: " + int_to_str(FrameStats[0].ticks_ms) + "ms";
+        display_draw_text(hud, 16, 16, 235, 240, 250);
+    }
     display_draw_text("Arrows/WASD: Move | Space/Click: Beep | Esc: Quit", 16, 36, 160, 180, 200);
     display_present();
 }

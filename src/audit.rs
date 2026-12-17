@@ -1209,6 +1209,10 @@ impl<'a> ModuleRewriter<'a> {
     fn rewrite_type(&mut self, ty: &Type, span: Span) -> Type {
         match ty {
             Type::Named(n) => Type::Named(self.resolve_type_name(n, span)),
+            Type::FixedStr(len) => Type::FixedStr(match len {
+                ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+                ArrayLen::Const(c) => ArrayLen::Const(self.resolve_const_len_name(c, span)),
+            }),
             Type::List(inner) => Type::List(Box::new(self.rewrite_type(inner, span))),
             Type::Array(inner, len) => {
                 let new_inner = self.rewrite_type(inner, span);
@@ -1386,6 +1390,10 @@ impl<'a> ModuleRewriter<'a> {
                     span: *span,
                 }
             }
+            Stmt::Brief { body, span } => Stmt::Brief {
+                body: self.rewrite_block(body, scopes),
+                span: *span,
+            },
             Stmt::Return { value, span } => Stmt::Return {
                 value: value.as_ref().map(|e| self.rewrite_expr(e, scopes)),
                 span: *span,
@@ -1505,6 +1513,14 @@ impl<'a> ModuleRewriter<'a> {
             }
             Expr::ListNew { elem_ty, span } => Expr::ListNew {
                 elem_ty: elem_ty.as_ref().map(|t| self.rewrite_type(t, *span)),
+                span: *span,
+            },
+            Expr::StrFrom { len, value, span } => Expr::StrFrom {
+                len: match len {
+                    ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+                    ArrayLen::Const(c) => ArrayLen::Const(self.resolve_const_len_name(c, *span)),
+                },
+                value: Box::new(self.rewrite_expr(value, scopes)),
                 span: *span,
             },
             Expr::ArrayLit { elements, span } => Expr::ArrayLit {
@@ -1730,6 +1746,7 @@ struct Auditor<'a> {
     enum_variants: HashMap<(String, String), Option<Type>>,
     const_types: HashMap<String, Type>,
     const_int_values: HashMap<String, i64>,
+    const_str_values: HashMap<String, String>,
     fn_decls: HashMap<String, &'a FnDecl>,
     extern_decls: HashSet<String>,
     extern_fn_decls: HashMap<String, &'a ExternFnDecl>,
@@ -1783,6 +1800,7 @@ impl<'a> Auditor<'a> {
         let mut enum_variants = HashMap::new();
         let mut const_types = HashMap::new();
         let mut const_int_values = HashMap::new();
+        let mut const_str_values = HashMap::new();
         let mut fn_decls = HashMap::new();
         let mut extern_decls = HashSet::new();
         let mut extern_fn_decls = HashMap::new();
@@ -1826,6 +1844,9 @@ impl<'a> Auditor<'a> {
                     const_types.insert(c.name.clone(), c.ty.clone());
                     if let Some(iv) = const_int_literal_value(&c.value) {
                         const_int_values.insert(c.name.clone(), iv);
+                    }
+                    if let Expr::StringLit(s, _) = &c.value {
+                        const_str_values.insert(c.name.clone(), s.clone());
                     }
                 }
                 Item::Fn(f) => {
@@ -1876,6 +1897,9 @@ impl<'a> Auditor<'a> {
                         if let Some(iv) = const_int_literal_value(&c.value) {
                             const_int_values.insert(c.name.clone(), iv);
                         }
+                        if let Expr::StringLit(s, _) = &c.value {
+                            const_str_values.insert(c.name.clone(), s.clone());
+                        }
                     }
                     Item::Import(_) => {}
                 }
@@ -1901,6 +1925,7 @@ impl<'a> Auditor<'a> {
             enum_variants,
             const_types,
             const_int_values,
+            const_str_values,
             fn_decls,
             extern_decls,
             extern_fn_decls,
@@ -1951,8 +1976,11 @@ impl<'a> Auditor<'a> {
         // Struct & enum definition checks (duplicate fields, cyclic value containment)
         self.check_struct_and_enum_defs();
 
-        // List<T>, local type inference, and expression type safety
+        // List<T>, Str<N>, local type inference, and expression type safety
         self.check_list_type_safety();
+
+        // Scoped temporary memory `brief { ... }` loop & escape analysis
+        self.check_brief_rules();
 
         // Top-level const validation, mutability checks, and break/continue loop checks
         self.check_consts_and_loop_control();
@@ -2234,6 +2262,9 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.scan_block_accesses(body, env, reads, writes, calls);
+            }
             Stmt::Return { value, .. } => {
                 if let Some(expr) = value {
                     self.scan_expr_accesses(expr, env, reads, writes, calls);
@@ -2331,7 +2362,20 @@ impl<'a> Auditor<'a> {
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     calls.push((name.clone(), *span));
                 } else {
-                    self.scan_expr_accesses(callee, env, reads, writes, calls);
+                    if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                        if field == "copy"
+                            && matches!(env.infer_expr_type(object), Some(Type::FixedStr(_)))
+                        {
+                            self.scan_assign_target_subexprs(object, env, reads, writes, calls);
+                            if let Some((comp, cspan)) = self.resolve_expr_component(object, env) {
+                                writes.push((comp, cspan));
+                            }
+                        } else {
+                            self.scan_expr_accesses(callee, env, reads, writes, calls);
+                        }
+                    } else {
+                        self.scan_expr_accesses(callee, env, reads, writes, calls);
+                    }
                 }
                 for arg in args {
                     self.scan_expr_accesses(arg, env, reads, writes, calls);
@@ -2342,7 +2386,7 @@ impl<'a> Auditor<'a> {
                     self.scan_expr_accesses(elem, env, reads, writes, calls);
                 }
             }
-            Expr::ArrayRepeat { value, .. } => {
+            Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
                 self.scan_expr_accesses(value, env, reads, writes, calls);
             }
             Expr::StructLit { fields, .. } => {
@@ -2897,6 +2941,9 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.check_try_in_block(fn_name, enclosing_reads, enclosing_writes, body, env);
+            }
             Stmt::TryCatch {
                 policy,
                 components,
@@ -3332,6 +3379,18 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.verify_try_block_purity(
+                    policy,
+                    comps_display,
+                    scoped_comps,
+                    body,
+                    env,
+                    outer_locals,
+                    inner_locals,
+                    used_comps,
+                );
+            }
             Stmt::TryCatch {
                 policy: inner_policy,
                 components: inner_comps,
@@ -3671,7 +3730,7 @@ impl<'a> Auditor<'a> {
                     );
                 }
             }
-            Expr::ArrayRepeat { value, .. } => {
+            Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
                 self.verify_try_expr_purity(
                     policy,
                     comps_display,
@@ -3798,6 +3857,7 @@ impl<'a> Auditor<'a> {
                 }
                 found
             }
+            Stmt::Brief { body, .. } => self.block_has_recovery_or_fail(scoped_comps, body, env),
             Stmt::TryCatch {
                 try_block,
                 catch_block,
@@ -3972,6 +4032,9 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.check_alive_block(body, env, guarded);
+            }
             Stmt::TryCatch {
                 try_block,
                 catch_binding,
@@ -4123,7 +4186,7 @@ impl<'a> Auditor<'a> {
                     self.check_alive_expr(elem, env, guarded);
                 }
             }
-            Expr::ArrayRepeat { value, .. } => {
+            Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
                 self.check_alive_expr(value, env, guarded);
             }
             Expr::StructLit { fields, .. } => {
@@ -4229,8 +4292,86 @@ impl<'a> Auditor<'a> {
                 self.validate_array_len(len, span);
                 self.validate_type_array_lens(inner, span);
             }
+            Type::FixedStr(len) => {
+                self.validate_array_len(len, span);
+            }
             Type::List(inner) => self.validate_type_array_lens(inner, span),
             _ => {}
+        }
+    }
+
+    fn resolve_fixed_str_cap(&self, len: &ArrayLen) -> Option<usize> {
+        match len {
+            ArrayLen::Lit(n) if *n > 0 => Some(*n),
+            ArrayLen::Const(name) => self
+                .const_int_values
+                .get(name)
+                .copied()
+                .filter(|&v| v > 0)
+                .map(|v| v as usize),
+            _ => None,
+        }
+    }
+
+    fn check_fixed_str_literal_bounds(
+        &mut self,
+        expected_ty: &Type,
+        value: &Expr,
+        target_desc: &str,
+        span: Span,
+    ) {
+        match expected_ty {
+            Type::FixedStr(cap_len) => {
+                let lit_str: Option<&str> = match value {
+                    Expr::StringLit(s, _) => Some(s.as_str()),
+                    Expr::Ident(c, _) => self.const_str_values.get(c).map(String::as_str),
+                    _ => None,
+                };
+                if let (Some(cap), Some(s)) = (self.resolve_fixed_str_cap(cap_len), lit_str) {
+                    if s.len() > cap {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(span),
+                            format!(
+                                "string literal of length {} exceeds fixed capacity Str<{cap}> for '{target_desc}'",
+                                s.len()
+                            ),
+                        );
+                    }
+                }
+            }
+            Type::Array(elem_ty, _) => {
+                if let Expr::ArrayLit { elements, .. } = value {
+                    for (idx, elem) in elements.iter().enumerate() {
+                        self.check_fixed_str_literal_bounds(
+                            elem_ty,
+                            elem,
+                            &format!("{target_desc}[{idx}]"),
+                            elem.span(),
+                        );
+                    }
+                } else if let Expr::ArrayRepeat { value: elem, .. } = value {
+                    self.check_fixed_str_literal_bounds(elem_ty, elem, target_desc, elem.span());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_type_assignable(&self, expected: &Type, actual: &Type, env: &TypeEnv) -> bool {
+        let exp = env.resolve_type(expected);
+        let act = env.resolve_type(actual);
+        if exp == act {
+            return true;
+        }
+        match (&exp, &act) {
+            (Type::FixedStr(_), Type::String | Type::FixedStr(_)) => true,
+            (Type::String, Type::FixedStr(_)) => true,
+            (Type::Array(e_elem, e_len), Type::Array(a_elem, a_len)) if e_len == a_len => {
+                self.is_type_assignable(e_elem, a_elem, env)
+            }
+            _ => false,
         }
     }
 
@@ -4266,22 +4407,22 @@ impl<'a> Auditor<'a> {
                     }
                     self.validate_type_array_lens(&f.return_type, f.span);
                     let mut env = self.make_type_env(f);
-                    self.check_list_types_block(&f.body, &mut env);
+                    self.check_list_types_block(&f.body, &f.return_type, &mut env);
                 }
                 Item::Import(_) | Item::Const(_) => {}
             }
         }
     }
 
-    fn check_list_types_block(&mut self, block: &Block, env: &mut TypeEnv) {
+    fn check_list_types_block(&mut self, block: &Block, ret_ty: &Type, env: &mut TypeEnv) {
         env.push_scope();
         for stmt in &block.stmts {
-            self.check_list_types_stmt(stmt, env);
+            self.check_list_types_stmt(stmt, ret_ty, env);
         }
         env.pop_scope();
     }
 
-    fn check_list_types_stmt(&mut self, stmt: &Stmt, env: &mut TypeEnv) {
+    fn check_list_types_stmt(&mut self, stmt: &Stmt, ret_ty: &Type, env: &mut TypeEnv) {
         match stmt {
             Stmt::Let {
                 name,
@@ -4342,15 +4483,19 @@ impl<'a> Auditor<'a> {
                     self.check_list_types_expr(value, env);
                     let inferred = env.infer_expr_type(value);
                     match (ty, &inferred) {
-                        (Some(ann), Some(inf)) if !env.types_eq(ann, inf) => {
-                            self.push_error(
-                                AuditRule::TypeSafety,
-                                self.source_path.clone(),
-                                Some(*span),
-                                format!(
-                                    "type mismatch for '{name}': annotated '{ann}' but initializer has type '{inf}'"
-                                ),
-                            );
+                        (Some(ann), Some(inf)) => {
+                            if !self.is_type_assignable(ann, inf, env) {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "type mismatch for '{name}': annotated '{ann}' but initializer has type '{inf}'"
+                                    ),
+                                );
+                            } else {
+                                self.check_fixed_str_literal_bounds(ann, value, name, *span);
+                            }
                         }
                         (None, None) => {
                             self.push_error(
@@ -4397,7 +4542,7 @@ impl<'a> Auditor<'a> {
                         if let (Some(expected_ty), Some(actual_ty)) =
                             (env.lookup(var_name).cloned(), env.infer_expr_type(value))
                         {
-                            if !env.types_eq(&actual_ty, &expected_ty) {
+                            if !self.is_type_assignable(&expected_ty, &actual_ty, env) {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
@@ -4405,6 +4550,13 @@ impl<'a> Auditor<'a> {
                                     format!(
                                         "type mismatch assigning to '{var_name}': expected '{expected_ty}', found '{actual_ty}'"
                                     ),
+                                );
+                            } else {
+                                self.check_fixed_str_literal_bounds(
+                                    &expected_ty,
+                                    value,
+                                    var_name,
+                                    *span,
                                 );
                             }
                         }
@@ -4420,7 +4572,7 @@ impl<'a> Auditor<'a> {
                         }
                         if let Some(Type::Array(elem_ty, _)) = env.infer_expr_type(object) {
                             if let Some(actual_ty) = env.infer_expr_type(value) {
-                                if !env.types_eq(&actual_ty, &elem_ty) {
+                                if !self.is_type_assignable(&elem_ty, &actual_ty, env) {
                                     self.push_error(
                                         AuditRule::TypeSafety,
                                         self.source_path.clone(),
@@ -4428,6 +4580,14 @@ impl<'a> Auditor<'a> {
                                         format!(
                                             "type mismatch assigning to array element: expected '{elem_ty}', found '{actual_ty}'"
                                         ),
+                                    );
+                                } else {
+                                    let desc = root_ident_name(target).unwrap_or("array");
+                                    self.check_fixed_str_literal_bounds(
+                                        &elem_ty,
+                                        value,
+                                        &format!("{desc}[...]"),
+                                        *span,
                                     );
                                 }
                             }
@@ -4444,21 +4604,36 @@ impl<'a> Auditor<'a> {
                                 ),
                             );
                         }
-                        if let Some(Type::Named(sname)) = env.infer_expr_type(object) {
-                            if let Some(expected_ty) =
-                                self.struct_field_types.get(&(sname.clone(), field.clone()))
-                            {
-                                if let Some(actual_ty) = env.infer_expr_type(value) {
-                                    if !env.types_eq(&actual_ty, expected_ty) {
-                                        self.push_error(
-                                            AuditRule::TypeSafety,
-                                            self.source_path.clone(),
-                                            Some(*span),
-                                            format!(
-                                                "type mismatch assigning to '{sname}.{field}': expected '{expected_ty}', found '{actual_ty}'"
-                                            ),
-                                        );
-                                    }
+                        if let Some(expected_ty) = env.infer_expr_type(target) {
+                            if let Some(actual_ty) = env.infer_expr_type(value) {
+                                if !self.is_type_assignable(&expected_ty, &actual_ty, env) {
+                                    let owner = env
+                                        .infer_expr_type(object)
+                                        .map(|t| t.to_string())
+                                        .or_else(|| {
+                                            self.resolve_expr_component(target, env).map(|(c, _)| c)
+                                        })
+                                        .unwrap_or_else(|| "target".to_string());
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "type mismatch assigning to '{owner}.{field}': expected '{expected_ty}', found '{actual_ty}'"
+                                        ),
+                                    );
+                                } else {
+                                    let owner = self
+                                        .resolve_expr_component(target, env)
+                                        .map(|(c, _)| c)
+                                        .or_else(|| root_ident_name(target).map(ToString::to_string))
+                                        .unwrap_or_else(|| "target".to_string());
+                                    self.check_fixed_str_literal_bounds(
+                                        &expected_ty,
+                                        value,
+                                        &format!("{owner}.{field}"),
+                                        *span,
+                                    );
                                 }
                             }
                         }
@@ -4473,8 +4648,8 @@ impl<'a> Auditor<'a> {
                 ..
             } => {
                 self.check_list_types_expr(target, env);
-                self.check_list_types_block(then_branch, env);
-                self.check_list_types_block(else_branch, env);
+                self.check_list_types_block(then_branch, ret_ty, env);
+                self.check_list_types_block(else_branch, ret_ty, env);
             }
             Stmt::If {
                 condition,
@@ -4483,11 +4658,11 @@ impl<'a> Auditor<'a> {
                 ..
             } => {
                 self.check_list_types_expr(condition, env);
-                self.check_list_types_block(then_branch, env);
+                self.check_list_types_block(then_branch, ret_ty, env);
                 if let Some(eb) = else_branch {
                     match eb {
-                        ElseBranch::Block(b) => self.check_list_types_block(b, env),
-                        ElseBranch::If(nested) => self.check_list_types_stmt(nested, env),
+                        ElseBranch::Block(b) => self.check_list_types_block(b, ret_ty, env),
+                        ElseBranch::If(nested) => self.check_list_types_stmt(nested, ret_ty, env),
                     }
                 }
             }
@@ -4495,7 +4670,7 @@ impl<'a> Auditor<'a> {
                 condition, body, ..
             } => {
                 self.check_list_types_expr(condition, env);
-                self.check_list_types_block(body, env);
+                self.check_list_types_block(body, ret_ty, env);
             }
             Stmt::ForRange {
                 var,
@@ -4533,7 +4708,7 @@ impl<'a> Auditor<'a> {
                 env.push_scope();
                 env.insert(var.clone(), Type::Int);
                 for s in &body.stmts {
-                    self.check_list_types_stmt(s, env);
+                    self.check_list_types_stmt(s, ret_ty, env);
                 }
                 env.pop_scope();
             }
@@ -4655,7 +4830,7 @@ impl<'a> Auditor<'a> {
                         env.insert(binding.clone(), pty);
                     }
                     for s in &arm.body.stmts {
-                        self.check_list_types_stmt(s, env);
+                        self.check_list_types_stmt(s, ret_ty, env);
                     }
                     env.pop_scope();
                 }
@@ -4682,21 +4857,25 @@ impl<'a> Auditor<'a> {
                 catch_block,
                 ..
             } => {
-                self.check_list_types_block(try_block, env);
+                self.check_list_types_block(try_block, ret_ty, env);
                 if let Some(cb) = catch_block {
                     env.push_scope();
                     if let Some(binding) = catch_binding {
                         env.insert(binding.clone(), Type::String);
                     }
                     for s in &cb.stmts {
-                        self.check_list_types_stmt(s, env);
+                        self.check_list_types_stmt(s, ret_ty, env);
                     }
                     env.pop_scope();
                 }
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Brief { body, .. } => {
+                self.check_list_types_block(body, ret_ty, env);
+            }
+            Stmt::Return { value, span } => {
                 if let Some(e) = value {
                     self.check_list_types_expr(e, env);
+                    self.check_fixed_str_literal_bounds(ret_ty, e, "return", *span);
                 }
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
@@ -4949,106 +5128,144 @@ impl<'a> Auditor<'a> {
                                 );
                             }
                         }
-                    } else if env.infer_expr_type(object) == Some(Type::String) {
-                        match field.as_str() {
-                            "len" => {
-                                if !args.is_empty() {
-                                    self.push_error(
-                                        AuditRule::TypeSafety,
-                                        self.source_path.clone(),
-                                        Some(*span),
-                                        format!(
-                                            "'String.len' expects 0 arguments, found {}",
-                                            args.len()
-                                        ),
-                                    );
-                                }
-                            }
-                            "slice" => {
-                                if args.len() != 2 {
-                                    self.push_error(
-                                        AuditRule::TypeSafety,
-                                        self.source_path.clone(),
-                                        Some(*span),
-                                        format!(
-                                            "'String.slice' expects 2 arguments (start, end), found {}",
-                                            args.len()
-                                        ),
-                                    );
-                                } else {
-                                    for (label, arg) in [("start", &args[0]), ("end", &args[1])] {
-                                        if let Some(t) = env.infer_expr_type(arg) {
-                                            if t != Type::Int {
+                    } else if let Some(obj_ty) = env.infer_expr_type(object) {
+                        if matches!(obj_ty, Type::String | Type::FixedStr(_)) {
+                            let is_fixed = matches!(obj_ty, Type::FixedStr(_));
+                            match field.as_str() {
+                                "copy" if is_fixed => {
+                                    if args.len() != 1 {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.copy' expects 1 argument (String or Str<M>), found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    } else {
+                                        if let Some(t) = env.infer_expr_type(&args[0]) {
+                                            if !matches!(t, Type::String | Type::FixedStr(_)) {
                                                 self.push_error(
                                                     AuditRule::TypeSafety,
                                                     self.source_path.clone(),
-                                                    Some(arg.span()),
+                                                    Some(args[0].span()),
                                                     format!(
-                                                        "type mismatch in 'String.slice': '{label}' must be 'Int', found '{t}'"
+                                                        "type mismatch in '{obj_ty}.copy(...)': expected 'String' or 'Str<M>', found '{t}'"
                                                     ),
                                                 );
                                             }
                                         }
+                                        let desc = root_ident_name(object).unwrap_or("Str");
+                                        self.check_fixed_str_literal_bounds(
+                                            &obj_ty, &args[0], desc, *span,
+                                        );
                                     }
                                 }
-                            }
-                            "contains" | "starts_with" => {
-                                if args.len() != 1 {
+                                "len" => {
+                                    if !args.is_empty() {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.len' expects 0 arguments, found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    }
+                                }
+                                "slice" => {
+                                    if args.len() != 2 {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.slice' expects 2 arguments (start, end), found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    } else {
+                                        for (label, arg) in [("start", &args[0]), ("end", &args[1])] {
+                                            if let Some(t) = env.infer_expr_type(arg) {
+                                                if t != Type::Int {
+                                                    self.push_error(
+                                                        AuditRule::TypeSafety,
+                                                        self.source_path.clone(),
+                                                        Some(arg.span()),
+                                                        format!(
+                                                            "type mismatch in '{obj_ty}.slice': '{label}' must be 'Int', found '{t}'"
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                "contains" | "starts_with" => {
+                                    if args.len() != 1 {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.{field}' expects 1 argument (String), found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                        if !matches!(t, Type::String | Type::FixedStr(_)) {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(args[0].span()),
+                                                format!(
+                                                    "type mismatch in '{obj_ty}.{field}': expected 'String', found '{t}'"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                "char_at" => {
+                                    if args.len() != 1 {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.char_at' expects 1 argument (index), found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                        if t != Type::Int {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(args[0].span()),
+                                                format!(
+                                                    "type mismatch in '{obj_ty}.char_at': index must be 'Int', found '{t}'"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                other => {
+                                    let supported = if is_fixed {
+                                        "len, copy, slice, contains, starts_with, char_at"
+                                    } else {
+                                        "len, slice, contains, starts_with, char_at"
+                                    };
                                     self.push_error(
                                         AuditRule::TypeSafety,
                                         self.source_path.clone(),
                                         Some(*span),
                                         format!(
-                                            "'String.{field}' expects 1 argument (String), found {}",
-                                            args.len()
+                                            "unknown method '.{other}' on '{obj_ty}' (supported: {supported})"
                                         ),
                                     );
-                                } else if let Some(t) = env.infer_expr_type(&args[0]) {
-                                    if t != Type::String {
-                                        self.push_error(
-                                            AuditRule::TypeSafety,
-                                            self.source_path.clone(),
-                                            Some(args[0].span()),
-                                            format!(
-                                                "type mismatch in 'String.{field}': expected 'String', found '{t}'"
-                                            ),
-                                        );
-                                    }
                                 }
-                            }
-                            "char_at" => {
-                                if args.len() != 1 {
-                                    self.push_error(
-                                        AuditRule::TypeSafety,
-                                        self.source_path.clone(),
-                                        Some(*span),
-                                        format!(
-                                            "'String.char_at' expects 1 argument (index), found {}",
-                                            args.len()
-                                        ),
-                                    );
-                                } else if let Some(t) = env.infer_expr_type(&args[0]) {
-                                    if t != Type::Int {
-                                        self.push_error(
-                                            AuditRule::TypeSafety,
-                                            self.source_path.clone(),
-                                            Some(args[0].span()),
-                                            format!(
-                                                "type mismatch in 'String.char_at': index must be 'Int', found '{t}'"
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                            other => {
-                                self.push_error(
-                                    AuditRule::TypeSafety,
-                                    self.source_path.clone(),
-                                    Some(*span),
-                                    format!(
-                                        "unknown method '.{other}' on 'String' (supported: len, slice, contains, starts_with, char_at)"
-                                    ),
-                                );
                             }
                         }
                     }
@@ -5090,7 +5307,7 @@ impl<'a> Auditor<'a> {
                                     ),
                                 );
                             } else if let Some(t) = env.infer_expr_type(&args[0]) {
-                                if t != Type::String {
+                                if !matches!(t, Type::String | Type::FixedStr(_)) {
                                     self.push_error(
                                         AuditRule::TypeSafety,
                                         self.source_path.clone(),
@@ -5243,7 +5460,18 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(&fdecl) = self.fn_decls.get(fn_name) {
+                                for (param, arg) in fdecl.params.iter().zip(args.iter()) {
+                                    self.check_fixed_str_literal_bounds(
+                                        &param.ty,
+                                        arg,
+                                        &format!("{fn_name}({})", param.name),
+                                        arg.span(),
+                                    );
+                                }
+                            }
+                        }
                     }
                 } else {
                     self.check_list_types_expr(callee, env);
@@ -5352,10 +5580,10 @@ impl<'a> Auditor<'a> {
                         );
                     }
                     if let Some(expected_ty) =
-                        self.struct_field_types.get(&(name.clone(), fname.clone()))
+                        self.struct_field_types.get(&(name.clone(), fname.clone())).cloned()
                     {
                         if let Some(actual_ty) = env.infer_expr_type(val) {
-                            if !env.types_eq(&actual_ty, expected_ty) {
+                            if !self.is_type_assignable(&expected_ty, &actual_ty, env) {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
@@ -5363,6 +5591,13 @@ impl<'a> Auditor<'a> {
                                     format!(
                                         "type mismatch for field '{name}.{fname}': expected '{expected_ty}', found '{actual_ty}'"
                                     ),
+                                );
+                            } else {
+                                self.check_fixed_str_literal_bounds(
+                                    &expected_ty,
+                                    val,
+                                    &format!("{name}.{fname}"),
+                                    val.span(),
                                 );
                             }
                         }
@@ -5409,6 +5644,28 @@ impl<'a> Auditor<'a> {
                         }
                     }
                 }
+            }
+            Expr::StrFrom { len, value, span } => {
+                self.validate_array_len(len, *span);
+                self.check_list_types_expr(value, env);
+                if let Some(actual_ty) = env.infer_expr_type(value) {
+                    if !matches!(actual_ty, Type::String | Type::FixedStr(_)) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(value.span()),
+                            format!(
+                                "type mismatch in 'Str<{len}>.from(...)': expected 'String' or 'Str<M>', found '{actual_ty}'"
+                            ),
+                        );
+                    }
+                }
+                self.check_fixed_str_literal_bounds(
+                    &Type::FixedStr(len.clone()),
+                    value,
+                    &format!("Str<{len}>.from"),
+                    *span,
+                );
             }
             Expr::ArrayRepeat { value, len, span } => {
                 self.check_list_types_expr(value, env);
@@ -5503,7 +5760,11 @@ impl<'a> Auditor<'a> {
                             Some(*span),
                             format!("cannot compare enum '{lt}' with '{rt}'"),
                         );
-                    } else if (lt == Type::String || rt == Type::String) && lt != rt {
+                    } else if (matches!(lt, Type::String | Type::FixedStr(_))
+                        || matches!(rt, Type::String | Type::FixedStr(_)))
+                        && !(matches!(lt, Type::String | Type::FixedStr(_))
+                            && matches!(rt, Type::String | Type::FixedStr(_)))
+                    {
                         match op {
                             BinaryOp::Add => {
                                 self.push_error(
@@ -6054,7 +6315,43 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Return { .. } | Stmt::Fail { .. } | Stmt::Expr { .. } => {}
+            Stmt::Brief { body, .. } => {
+                self.check_loop_and_const_in_block(body, loop_depth, locals, env);
+            }
+            Stmt::Return { .. } | Stmt::Fail { .. } => {}
+            Stmt::Expr { expr, .. } => {
+                if let Expr::Call { callee, span, .. } = expr {
+                    if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                        if field == "copy"
+                            && matches!(env.infer_expr_type(object), Some(Type::FixedStr(_)))
+                        {
+                            if let Some(root) = root_ident_name(object) {
+                                if let Some(b) =
+                                    locals.iter().rev().find_map(|s| s.get(root)).cloned()
+                                {
+                                    if !b.mutable {
+                                        let msg = if b.is_param {
+                                            format!(
+                                                "cannot mutate immutable parameter '{root}' via '.copy()'"
+                                            )
+                                        } else {
+                                            format!(
+                                                "cannot mutate immutable binding '{root}' via '.copy()'; declare it with 'let mut {root}'"
+                                            )
+                                        };
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            msg,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -6139,6 +6436,9 @@ impl<'a> Auditor<'a> {
                     self.check_perf_warnings_in_block(cb, loop_depth);
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.check_perf_warnings_in_block(body, loop_depth);
+            }
             Stmt::Let { .. }
             | Stmt::Assign { .. }
             | Stmt::Break { .. }
@@ -6148,6 +6448,567 @@ impl<'a> Auditor<'a> {
             | Stmt::Expr { .. } => {}
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Scoped Temporary Memory `brief { ... }`: Loop Requirement & Escape Analysis
+    // ------------------------------------------------------------------------
+
+    fn check_brief_rules(&mut self) {
+        let fns: Vec<&'a FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        for f in fns {
+            let mut env = self.make_type_env(f);
+            let mut root_scope: HashMap<String, BriefVarInfo> = HashMap::new();
+            for p in &f.params {
+                root_scope.insert(
+                    p.name.clone(),
+                    BriefVarInfo {
+                        decl_depth: 0,
+                        taint_depth: None,
+                    },
+                );
+            }
+            let mut scopes = vec![root_scope];
+            let mut loop_spans = Vec::new();
+            self.check_brief_block(&f.body, &f.return_type, 0, &mut loop_spans, &mut scopes, &mut env);
+        }
+    }
+
+    fn check_brief_block(
+        &mut self,
+        block: &Block,
+        ret_ty: &Type,
+        brief_depth: usize,
+        loop_spans: &mut Vec<Span>,
+        scopes: &mut Vec<HashMap<String, BriefVarInfo>>,
+        env: &mut TypeEnv,
+    ) {
+        scopes.push(HashMap::new());
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.check_brief_stmt(stmt, ret_ty, brief_depth, loop_spans, scopes, env);
+        }
+        env.pop_scope();
+        scopes.pop();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_brief_stmt(
+        &mut self,
+        stmt: &Stmt,
+        ret_ty: &Type,
+        brief_depth: usize,
+        loop_spans: &mut Vec<Span>,
+        scopes: &mut Vec<HashMap<String, BriefVarInfo>>,
+        env: &mut TypeEnv,
+    ) {
+        match stmt {
+            Stmt::Brief { body, .. } => {
+                self.check_brief_block(body, ret_ty, brief_depth + 1, loop_spans, scopes, env);
+            }
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.check_brief_expr(value, brief_depth, loop_spans, scopes, env);
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
+                let taint_depth = if matches!(resolved, Some(Type::FixedStr(_))) {
+                    None
+                } else {
+                    self.expr_brief_taint(value, brief_depth, scopes, env)
+                };
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                if let Some(top) = scopes.last_mut() {
+                    top.insert(
+                        name.clone(),
+                        BriefVarInfo {
+                            decl_depth: brief_depth,
+                            taint_depth,
+                        },
+                    );
+                }
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                self.check_brief_expr(target, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(value, brief_depth, loop_spans, scopes, env);
+
+                let target_ty = env.infer_expr_type(target);
+                if matches!(target_ty, Some(Type::FixedStr(_))) {
+                    // Copying into a fixed-size `Str<N>` is always persistent and safe.
+                    return;
+                }
+
+                if let Some(val_depth) = self.expr_brief_taint(value, brief_depth, scopes, env) {
+                    if val_depth > 0 {
+                        if let Some((comp, _)) = self.resolve_expr_component(target, env) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "brief-scoped value cannot be assigned directly to component '{comp}'; copy into a fixed-size 'Str<N>' field instead"
+                                ),
+                            );
+                        } else if let Some(root) = root_ident_name(target) {
+                            if let Some(info) =
+                                scopes.iter_mut().rev().find_map(|s| s.get_mut(root))
+                            {
+                                if val_depth > info.decl_depth {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "brief-scoped value cannot escape into outer variable '{root}' declared outside 'brief'; copy into a fixed-size 'Str<N>' instead"
+                                        ),
+                                    );
+                                } else {
+                                    info.taint_depth = Some(
+                                        info.taint_depth.map_or(val_depth, |old| old.max(val_depth)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_brief_expr(target, brief_depth, loop_spans, scopes, env);
+                self.check_brief_block(then_branch, ret_ty, brief_depth, loop_spans, scopes, env);
+                self.check_brief_block(else_branch, ret_ty, brief_depth, loop_spans, scopes, env);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_brief_expr(condition, brief_depth, loop_spans, scopes, env);
+                self.check_brief_block(then_branch, ret_ty, brief_depth, loop_spans, scopes, env);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            self.check_brief_block(b, ret_ty, brief_depth, loop_spans, scopes, env)
+                        }
+                        ElseBranch::If(nested) => self.check_brief_stmt(
+                            nested,
+                            ret_ty,
+                            brief_depth,
+                            loop_spans,
+                            scopes,
+                            env,
+                        ),
+                    }
+                }
+            }
+            Stmt::While {
+                condition,
+                body,
+                span,
+            } => {
+                loop_spans.push(*span);
+                self.check_brief_expr(condition, brief_depth, loop_spans, scopes, env);
+                self.check_brief_block(body, ret_ty, brief_depth, loop_spans, scopes, env);
+                loop_spans.pop();
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                span,
+                ..
+            } => {
+                self.check_brief_expr(start, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(end, brief_depth, loop_spans, scopes, env);
+                loop_spans.push(*span);
+                scopes.push(HashMap::from([(
+                    var.clone(),
+                    BriefVarInfo {
+                        decl_depth: brief_depth,
+                        taint_depth: None,
+                    },
+                )]));
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.check_brief_stmt(s, ret_ty, brief_depth, loop_spans, scopes, env);
+                }
+                env.pop_scope();
+                scopes.pop();
+                loop_spans.pop();
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.check_brief_expr(scrutinee, brief_depth, loop_spans, scopes, env);
+                let scrut_taint = self.expr_brief_taint(scrutinee, brief_depth, scopes, env);
+                for arm in arms {
+                    let mut scope = HashMap::new();
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        let pty = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                            .and_then(|o| o.clone())
+                            .map(|t| env.resolve_type(&t));
+                        let b_taint = if matches!(
+                            pty,
+                            Some(Type::Int | Type::Float | Type::Bool | Type::Void | Type::FixedStr(_))
+                        ) {
+                            None
+                        } else {
+                            scrut_taint
+                        };
+                        if let Some(t) = pty {
+                            env.insert(binding.clone(), t);
+                        }
+                        scope.insert(
+                            binding.clone(),
+                            BriefVarInfo {
+                                decl_depth: brief_depth,
+                                taint_depth: b_taint,
+                            },
+                        );
+                    }
+                    scopes.push(scope);
+                    for s in &arm.body.stmts {
+                        self.check_brief_stmt(s, ret_ty, brief_depth, loop_spans, scopes, env);
+                    }
+                    scopes.pop();
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.check_brief_block(try_block, ret_ty, brief_depth, loop_spans, scopes, env);
+                if let Some(cb) = catch_block {
+                    let mut scope = HashMap::new();
+                    env.push_scope();
+                    if let Some(binding) = catch_binding {
+                        env.insert(binding.clone(), Type::String);
+                        scope.insert(
+                            binding.clone(),
+                            BriefVarInfo {
+                                decl_depth: brief_depth,
+                                taint_depth: None,
+                            },
+                        );
+                    }
+                    scopes.push(scope);
+                    for s in &cb.stmts {
+                        self.check_brief_stmt(s, ret_ty, brief_depth, loop_spans, scopes, env);
+                    }
+                    scopes.pop();
+                    env.pop_scope();
+                }
+            }
+            Stmt::Return { value, span } => {
+                if let Some(e) = value {
+                    self.check_brief_expr(e, brief_depth, loop_spans, scopes, env);
+                    let ret_is_fixed = matches!(env.resolve_type(ret_ty), Type::FixedStr(_));
+                    if !ret_is_fixed {
+                        if let Some(td) = self.expr_brief_taint(e, brief_depth, scopes, env) {
+                            if td > 0 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    "brief-scoped value cannot escape function via 'return'; copy into a fixed-size 'Str<N>' first",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.check_brief_expr(e, brief_depth, loop_spans, scopes, env);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.check_brief_expr(expr, brief_depth, loop_spans, scopes, env);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+
+    fn is_temp_string_expr(&self, expr: &Expr, env: &TypeEnv) -> bool {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Add,
+                right,
+                ..
+            } => {
+                matches!(
+                    env.infer_expr_type(left),
+                    Some(Type::String | Type::FixedStr(_))
+                ) || matches!(
+                    env.infer_expr_type(right),
+                    Some(Type::String | Type::FixedStr(_))
+                )
+            }
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(name, _) => name == "int_to_str",
+                Expr::FieldAccess { object, field, .. } => {
+                    matches!(field.as_str(), "slice" | "char_at")
+                        && matches!(
+                            env.infer_expr_type(object),
+                            Some(Type::String | Type::FixedStr(_))
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn expr_brief_taint(
+        &self,
+        expr: &Expr,
+        brief_depth: usize,
+        scopes: &[HashMap<String, BriefVarInfo>],
+        env: &TypeEnv,
+    ) -> Option<usize> {
+        if matches!(
+            env.infer_expr_type(expr),
+            Some(Type::Int | Type::Float | Type::Bool | Type::Void | Type::FixedStr(_))
+        ) {
+            return None;
+        }
+        if brief_depth > 0 && self.is_temp_string_expr(expr, env) {
+            return Some(brief_depth);
+        }
+        match expr {
+            Expr::StringLit(_, _)
+            | Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::ListNew { .. }
+            | Expr::StrFrom { .. }
+            | Expr::Path { .. } => None,
+            Expr::Ident(name, _) => scopes
+                .iter()
+                .rev()
+                .find_map(|s| s.get(name))
+                .and_then(|info| info.taint_depth),
+            Expr::StructLit { name, fields, .. } => {
+                let mut max_d: Option<usize> = None;
+                for (fname, fexpr, _) in fields {
+                    let is_fixed = matches!(
+                        self.struct_field_types
+                            .get(&(name.clone(), fname.clone()))
+                            .map(|t| env.resolve_type(t)),
+                        Some(Type::FixedStr(_))
+                    );
+                    if !is_fixed {
+                        if let Some(d) = self.expr_brief_taint(fexpr, brief_depth, scopes, env) {
+                            max_d = Some(max_d.map_or(d, |m| m.max(d)));
+                        }
+                    }
+                }
+                max_d
+            }
+            Expr::ArrayLit { elements, .. } => {
+                let mut max_d: Option<usize> = None;
+                for e in elements {
+                    if let Some(d) = self.expr_brief_taint(e, brief_depth, scopes, env) {
+                        max_d = Some(max_d.map_or(d, |m| m.max(d)));
+                    }
+                }
+                max_d
+            }
+            Expr::ArrayRepeat { value, .. } => {
+                self.expr_brief_taint(value, brief_depth, scopes, env)
+            }
+            Expr::FieldAccess { object, .. } | Expr::Index { object, .. } => {
+                self.expr_brief_taint(object, brief_depth, scopes, env)
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                    if field == "get" && matches!(env.infer_expr_type(object), Some(Type::List(_)))
+                    {
+                        return self.expr_brief_taint(object, brief_depth, scopes, env);
+                    }
+                }
+                // Enum payload constructor carries payload taint
+                let is_enum_ctor = match callee.as_ref() {
+                    Expr::Path { segments, .. } => {
+                        segments.len() == 2 && self.enums.contains_key(&segments[0])
+                    }
+                    Expr::FieldAccess { object, .. } => matches!(
+                        object.as_ref(),
+                        Expr::Ident(n, _) if self.enums.contains_key(n)
+                    ),
+                    _ => false,
+                };
+                if is_enum_ctor {
+                    let mut max_d: Option<usize> = None;
+                    for arg in args {
+                        if let Some(d) = self.expr_brief_taint(arg, brief_depth, scopes, env) {
+                            max_d = Some(max_d.map_or(d, |m| m.max(d)));
+                        }
+                    }
+                    return max_d;
+                }
+                None
+            }
+            Expr::Unary { operand, .. } | Expr::Cast { expr: operand, .. } => {
+                self.expr_brief_taint(operand, brief_depth, scopes, env)
+            }
+            Expr::Binary { left, right, .. } => {
+                let ld = self.expr_brief_taint(left, brief_depth, scopes, env);
+                let rd = self.expr_brief_taint(right, brief_depth, scopes, env);
+                match (ld, rd) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+            Expr::Alive { .. } => None,
+        }
+    }
+
+    fn check_brief_expr(
+        &mut self,
+        expr: &Expr,
+        brief_depth: usize,
+        loop_spans: &[Span],
+        scopes: &mut [HashMap<String, BriefVarInfo>],
+        env: &TypeEnv,
+    ) {
+        if self.is_temp_string_expr(expr, env) && !loop_spans.is_empty() && brief_depth == 0 {
+            let loop_line = loop_spans.last().map(|s| s.line).unwrap_or(0);
+            self.push_error(
+                AuditRule::TypeSafety,
+                self.source_path.clone(),
+                Some(expr.span()),
+                format!(
+                    "temporary string construction inside a loop (line {loop_line}) must be wrapped in a 'brief {{ ... }}' block"
+                ),
+            );
+        }
+
+        match expr {
+            Expr::Call { callee, args, span } => {
+                // Check List.push / List.set escaping a brief-scoped value into an outer list
+                if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                    if let Some(Type::List(elem_ty)) = env.infer_expr_type(object) {
+                        if !matches!(elem_ty.as_ref(), Type::FixedStr(_))
+                            && matches!(field.as_str(), "push" | "set")
+                        {
+                            let val_arg = if field == "push" {
+                                args.first()
+                            } else {
+                                args.get(1)
+                            };
+                            if let (Some(arg), Some(list_name)) =
+                                (val_arg, root_ident_name(object))
+                            {
+                                if let Some(val_depth) =
+                                    self.expr_brief_taint(arg, brief_depth, scopes, env)
+                                {
+                                    if val_depth > 0 {
+                                        if let Some(info) = scopes
+                                            .iter_mut()
+                                            .rev()
+                                            .find_map(|s| s.get_mut(list_name))
+                                        {
+                                            if val_depth > info.decl_depth {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(*span),
+                                                    format!(
+                                                        "brief-scoped value cannot escape into outer list '{list_name}' declared outside 'brief'; copy into a fixed-size 'Str<N>' instead"
+                                                    ),
+                                                );
+                                            } else {
+                                                info.taint_depth = Some(
+                                                    info.taint_depth
+                                                        .map_or(val_depth, |old| old.max(val_depth)),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.check_brief_expr(callee, brief_depth, loop_spans, scopes, env);
+                for arg in args {
+                    self.check_brief_expr(arg, brief_depth, loop_spans, scopes, env);
+                }
+            }
+            Expr::FieldAccess { object, .. }
+            | Expr::Unary {
+                operand: object, ..
+            }
+            | Expr::Cast { expr: object, .. }
+            | Expr::Alive { target: object, .. }
+            | Expr::ArrayRepeat { value: object, .. }
+            | Expr::StrFrom { value: object, .. } => {
+                self.check_brief_expr(object, brief_depth, loop_spans, scopes, env);
+            }
+            Expr::Index { object, index, .. } => {
+                self.check_brief_expr(object, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(index, brief_depth, loop_spans, scopes, env);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.check_brief_expr(left, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(right, brief_depth, loop_spans, scopes, env);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, val, _) in fields {
+                    self.check_brief_expr(val, brief_depth, loop_spans, scopes, env);
+                }
+            }
+            Expr::ArrayLit { elements, .. } => {
+                for e in elements {
+                    self.check_brief_expr(e, brief_depth, loop_spans, scopes, env);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::Ident(_, _)
+            | Expr::Path { .. }
+            | Expr::ListNew { .. } => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BriefVarInfo {
+    decl_depth: usize,
+    taint_depth: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -6283,6 +7144,7 @@ impl TypeEnv {
 
     fn resolve_type(&self, ty: &Type) -> Type {
         match ty {
+            Type::FixedStr(len) => Type::FixedStr(self.resolve_array_len(len)),
             Type::List(inner) => Type::List(Box::new(self.resolve_type(inner))),
             Type::Array(inner, len) => Type::Array(
                 Box::new(self.resolve_type(inner)),
@@ -6352,6 +7214,7 @@ impl TypeEnv {
                     .as_ref()
                     .map(|t| Type::List(Box::new(self.resolve_type(t))))
             }
+            Expr::StrFrom { len, .. } => Some(Type::FixedStr(self.resolve_array_len(len))),
             Expr::ArrayLit { elements, .. } => elements.first().and_then(|e| {
                 self.infer_expr_type(e)
                     .map(|t| Type::Array(Box::new(t), ArrayLen::Lit(elements.len())))
@@ -6388,7 +7251,9 @@ impl TypeEnv {
                 | BinaryOp::Mod => {
                     let lt = self.infer_expr_type(left);
                     let rt = self.infer_expr_type(right);
-                    if *op == BinaryOp::Add && (lt == Some(Type::String) || rt == Some(Type::String))
+                    if *op == BinaryOp::Add
+                        && (matches!(lt, Some(Type::String | Type::FixedStr(_)))
+                            || matches!(rt, Some(Type::String | Type::FixedStr(_))))
                     {
                         Some(Type::String)
                     } else if lt == Some(Type::Float) || rt == Some(Type::Float) {
@@ -6483,6 +7348,13 @@ impl TypeEnv {
                         },
                         Some(Type::String) => match field.as_str() {
                             "len" => Some(Type::Int),
+                            "slice" | "char_at" => Some(Type::String),
+                            "contains" | "starts_with" => Some(Type::Bool),
+                            _ => None,
+                        },
+                        Some(Type::FixedStr(_)) => match field.as_str() {
+                            "len" => Some(Type::Int),
+                            "copy" => Some(Type::Void),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
@@ -7163,6 +8035,9 @@ impl<'a> LivenessTracker<'a> {
                     *state = merged;
                 }
             }
+            Stmt::Brief { body, .. } => {
+                self.analyze_block(body, state);
+            }
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
                     self.analyze_expr(e, state);
@@ -7236,7 +8111,7 @@ impl<'a> LivenessTracker<'a> {
                     self.analyze_expr(elem, state);
                 }
             }
-            Expr::ArrayRepeat { value, .. } => {
+            Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
                 self.analyze_expr(value, state);
             }
             Expr::StructLit { name, fields, .. } => {
@@ -7299,6 +8174,68 @@ impl<'a> LivenessTracker<'a> {
                         }
                     }
                 } else if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                    if field == "copy"
+                        && matches!(self.type_env.infer_expr_type(object), Some(Type::FixedStr(_)))
+                    {
+                        // Mutating `dst.copy(src)` writes to `dst` (local, struct field, array elem, or comp field).
+                        if let Expr::Ident(var_name, _) = object.as_ref() {
+                            if let Some(vid) = self.lookup_var(var_name) {
+                                let wid = self.alloc_write(
+                                    WriteOrigin::LocalAssign {
+                                        var_id: vid,
+                                        name: var_name.clone(),
+                                    },
+                                    *span,
+                                );
+                                state.live.insert(WriteKey::Local(vid), HashSet::from([wid]));
+                            }
+                        } else if let Some((vid, var_name, path)) =
+                            self.resolve_struct_field_chain(object)
+                        {
+                            let (leaf_struct, leaf_field) = path.last().unwrap().clone();
+                            let wid = self.alloc_write(
+                                WriteOrigin::StructFieldAssign {
+                                    var_id: vid,
+                                    var_name,
+                                    struct_name: leaf_struct,
+                                    field: leaf_field,
+                                },
+                                *span,
+                            );
+                            state
+                                .live
+                                .insert(WriteKey::StructField(vid, path), HashSet::from([wid]));
+                        } else if let Some((comp, f, fkey)) = self.resolve_field_key(object) {
+                            self.analyze_target_indices(object, state);
+                            self.field_writes.push((comp.clone(), f.clone(), *span));
+                            let wid = self.alloc_write(
+                                WriteOrigin::FieldAssign { comp, field: f },
+                                *span,
+                            );
+                            if let Some(key) = fkey {
+                                state.live.insert(WriteKey::Field(key), HashSet::from([wid]));
+                            } else {
+                                self.escaped_field_writes.insert(wid);
+                            }
+                        } else if let Some(root_name) = root_ident_name(object) {
+                            self.analyze_array_target_indices(object, state);
+                            if let Some(vid) = self.lookup_var(root_name) {
+                                let wid = self.alloc_write(
+                                    WriteOrigin::LocalAssign {
+                                        var_id: vid,
+                                        name: root_name.to_string(),
+                                    },
+                                    *span,
+                                );
+                                state
+                                    .live
+                                    .entry(WriteKey::Local(vid))
+                                    .or_default()
+                                    .insert(wid);
+                            }
+                        }
+                        return;
+                    }
                     if let Expr::Ident(name, _) = object.as_ref() {
                         if self.components.contains(name) && (field == "spawn" || field == "tick") {
                             if field == "tick" {
@@ -7767,6 +8704,7 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
                 collect_raw_calls_in_block(cb, calls);
             }
         }
+        Stmt::Brief { body, .. } => collect_raw_calls_in_block(body, calls),
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
                 collect_raw_calls_in_expr(e, calls);
@@ -7811,7 +8749,9 @@ fn collect_raw_calls_in_expr(expr: &Expr, calls: &mut Vec<(String, Span)>) {
                 collect_raw_calls_in_expr(elem, calls);
             }
         }
-        Expr::ArrayRepeat { value, .. } => collect_raw_calls_in_expr(value, calls),
+        Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
+            collect_raw_calls_in_expr(value, calls)
+        }
         Expr::StructLit { fields, .. } => {
             for (_, val, _) in fields {
                 collect_raw_calls_in_expr(val, calls);
@@ -9797,5 +10737,208 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixed_str_valid_usage_and_compile_time_literal_overflow_rejection() {
+        // 1. Valid Str<N> across comp, struct, [Str<N>; M], params/returns, and copy from brief
+        let valid_src = r#"
+            const CAP: Int = 16;
+            comp Player { name: Str<CAP> }
+            struct Label { text: Str<8>, tags: [Str<6>; 2] }
+
+            fn format_label(src: Str<8>) -> Str<8> r [] w [] {
+                return src;
+            }
+
+            fn main() -> Int r [Player] w [Player] {
+                let mut l = Label { text: "hero", tags: ["ok", "go"] };
+                let mut buf: Str<12> = Str<12>.from("init");
+                let init_len = buf.len();
+                brief {
+                    let tmp = "hi_" + l.text;
+                    Player[0].name = tmp;
+                    buf.copy(tmp);
+                }
+                let out = format_label(l.text);
+                l.text = "done";
+                if (Player[0].name == buf && l.text != out && l.tags[0].len() == 2) {
+                    return buf.len() + init_len;
+                }
+                return 0;
+            }
+        "#;
+        audit_in_memory("game/str_test.aware", &parse(valid_src), None, &[])
+            .expect("valid Str<N> program should pass Stage 3");
+
+        // 2. Compile-time literal overflow in let binding
+        let overflow_let = r#"
+            fn main() -> Int r [] w [] {
+                let s: Str<4> = "hello";
+                return s.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/str_test.aware", &parse(overflow_let), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("exceeds fixed capacity Str<4>")),
+            "expected Str<4> literal overflow error, got: {errs:?}"
+        );
+
+        // 3. Compile-time literal overflow in comp field assignment
+        let overflow_comp = r#"
+            comp Player { name: Str<5> }
+            fn main() -> Int r [Player] w [Player] {
+                Player[0].name = "123456";
+                return Player[0].name.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/str_test.aware", &parse(overflow_comp), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("exceeds fixed capacity Str<5>")),
+            "expected comp field literal overflow error, got: {errs:?}"
+        );
+
+        // 4. Compile-time literal overflow in [Str<3>; 2] array literal
+        let overflow_arr = r#"
+            fn main() -> Int r [] w [] {
+                let arr: [Str<3>; 2] = ["ok", "toolong"];
+                return arr[0].len() + arr[1].len();
+            }
+        "#;
+        let errs = audit_in_memory("game/str_test.aware", &parse(overflow_arr), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("exceeds fixed capacity Str<3>")),
+            "expected array element literal overflow error, got: {errs:?}"
+        );
+
+        // 5. Compile-time literal overflow in Str<N>.from(...) and .copy(...)
+        let overflow_from_copy = r#"
+            fn main() -> Int r [] w [] {
+                let mut a: Str<3> = Str<3>.from("abcd");
+                a.copy("wxyz");
+                return a.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/str_test.aware", &parse(overflow_from_copy), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().filter(|e| e.message.contains("exceeds fixed capacity Str<3>")).count() >= 2,
+            "expected literal overflow errors on both Str<3>.from and .copy, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn brief_escape_analysis_and_loop_temp_string_enforcement() {
+        // 1. Returning a brief-scoped string directly must be rejected
+        let escape_ret = r#"
+            fn bad_ret() -> String r [] w [] {
+                brief {
+                    let s = "a" + "b";
+                    return s;
+                }
+                return "";
+            }
+            fn main() -> Int r [] w [] {
+                let res = bad_ret();
+                return res.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/brief_test.aware", &parse(escape_ret), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("brief-scoped value cannot escape function via 'return'")),
+            "expected brief return escape error, got: {errs:?}"
+        );
+
+        // 2. Assigning a brief-scoped string directly to a comp String field must be rejected
+        let escape_comp = r#"
+            comp Log { msg: String }
+            fn main() -> Int r [Log] w [Log] {
+                brief {
+                    let s = "hello_" + int_to_str(42);
+                    Log[0].msg = s;
+                }
+                return Log[0].msg.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/brief_test.aware", &parse(escape_comp), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("brief-scoped value cannot be assigned directly to component 'Log'")),
+            "expected brief comp escape error, got: {errs:?}"
+        );
+
+        // 3. Assigning a brief-scoped string to an outer let mut String must be rejected
+        let escape_outer = r#"
+            fn main() -> Int r [] w [] {
+                let mut saved: String = "init";
+                brief {
+                    let tmp = "tmp_" + int_to_str(7);
+                    saved = tmp;
+                }
+                return saved.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/brief_test.aware", &parse(escape_outer), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("brief-scoped value cannot escape into outer variable 'saved'")),
+            "expected brief outer variable escape error, got: {errs:?}"
+        );
+
+        // 4. Pushing a brief-scoped string to an outer List<String> must be rejected
+        let escape_list = r#"
+            fn main() -> Int r [] w [] {
+                let items: List<String> = List.new();
+                brief {
+                    let tmp = "item_" + int_to_str(1);
+                    items.push(tmp);
+                }
+                return items.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/brief_test.aware", &parse(escape_list), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("brief-scoped value cannot escape into outer list 'items'")),
+            "expected brief outer list escape error, got: {errs:?}"
+        );
+
+        // 5. Temporary string construction inside a loop without brief { ... } must be rejected
+        let loop_no_brief = r#"
+            fn main() -> Int r [] w [] {
+                let mut total = 0;
+                for i in 0..5 {
+                    let s = "n=" + int_to_str(i);
+                    total += s.len();
+                }
+                return total;
+            }
+        "#;
+        let errs = audit_in_memory("game/brief_test.aware", &parse(loop_no_brief), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("temporary string construction inside a loop")
+                    && e.message.contains("must be wrapped in a 'brief { ... }' block")
+            }),
+            "expected loop brief requirement error, got: {errs:?}"
+        );
+
+        // 6. Wrapping the loop body in brief { ... } and persisting via Str<N> passes cleanly
+        let loop_with_brief = r#"
+            comp Last { text: Str<32> }
+            fn main() -> Int r [Last] w [Last] {
+                let mut saved: Str<32> = "";
+                for i in 0..5 {
+                    brief {
+                        let s = "n=" + int_to_str(i);
+                        Last[0].text = s;
+                        saved = s;
+                    }
+                }
+                return Last[0].text.len() + saved.len();
+            }
+        "#;
+        audit_in_memory("game/brief_test.aware", &parse(loop_with_brief), None, &[])
+            .expect("loop with brief { ... } copying into Str<N> should pass Stage 3");
     }
 }
