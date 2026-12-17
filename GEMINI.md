@@ -204,6 +204,19 @@ fn describe(m: Mode) -> Int r [] w [] {
 - Variants may be referenced with `Name::Variant` (preferred) or `Name.Variant` in expressions and `match` arms, and compared directly with `==` and `!=`.
 - Every `match` statement must cover **all** variants exhaustively (missing or duplicate arms are **hard compile errors**).
 
+### 3.6 Multi-File `import`, `filename::` Namespacing & `r`/`w` Ceilings
+Core `.aware` modules are imported relative to the importing file with optional caller-enforced read/write ceilings:
+
+```aware
+import "math_utils.aware";                           // pure ceiling: r [] w []
+import "systems/ui.aware" r [Health] w [Display];    // explicit r/w ceiling
+import "os_bridge/sdl3.aware";                       // locked Zone 1 OS bridge
+```
+
+- **Automatic `filename::` Namespacing:** Every imported core module derives its namespace prefix from the file's stem (e.g., `systems/ui.aware` -> `ui::`, `math_utils.aware` -> `math_utils::`). All imported functions, constants, structs, and enums **must** be referenced through their prefix (`ui::update_hud()`, `math_utils::PI`, `geom::Vec2 { ... }`, `ui::Mode::Active(1)`), preventing cross-file name collisions and making every external dependency explicit at the call site.
+- **Prefix Collision & Cycle Rejection:** Importing two different files with the same filename stem in the same file (e.g., `a/utils.aware` and `b/utils.aware`) or forming a circular import chain is a **hard compile error**. Repeated or diamond imports of the same file are deduplicated automatically.
+- **Caller-Enforced `r`/`w` Ceilings:** Every function inside an imported core file may only declare/use (directly or transitively) `r` and `w` components within the importing ceiling (`r [] w []` by default when omitted). If the same file is imported from multiple sites with different ceilings, Stage 3 enforces the **strictest ceiling** (intersection of all callers' ceilings) so access is never silently widened.
+
 ---
 
 ## 4. Two-Zone OS Bridge Architecture
@@ -328,7 +341,7 @@ Stage 3 also runs a non-blocking warning pass (printing `warning: <file>:<line>:
 program        := item* EOF ;
 item           := import_decl | const_decl | comp_decl | lease_decl | struct_decl | enum_decl | extern_fn_decl | fn_decl ;
 
-import_decl    := "import" STRING ";" ;
+import_decl    := "import" STRING contract* ";" ;
 const_decl     := "const" IDENT ":" ( "Int" | "Float" | "Bool" | "String" ) "=" literal_expr ";" ;
 comp_decl      := "comp" IDENT "{" field_list? "}" ;
 lease_decl     := "lease" "comp" IDENT "{" field_list? "}" ;
@@ -348,7 +361,8 @@ param_list     := param ( "," param )* ","? ;
 param          := IDENT ":" type ;
 ident_list     := IDENT ( "," IDENT )* ","? ;
 
-type           := "Int" | "Float" | "Bool" | "String" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | IDENT ) "]" | IDENT ;
+type           := "Int" | "Float" | "Bool" | "String" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | qualified_ident ) "]" | qualified_ident ;
+qualified_ident := IDENT ( "::" IDENT )? ;
 
 block          := "{" stmt* "}" ;
 stmt           := let_stmt
@@ -372,7 +386,7 @@ for_stmt       := "for" IDENT "in" expr ".." expr block ;
 break_stmt     := "break" ";" ;
 continue_stmt  := "continue" ";" ;
 match_stmt     := "match" expr "{" match_arm* "}" ;
-match_arm      := IDENT ( "::" | "." ) IDENT ( "(" IDENT ")" )? "=>" block ","? ;
+match_arm      := IDENT ( "::" IDENT )? ( "::" | "." ) IDENT ( "(" IDENT ")" )? "=>" block ","? ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;

@@ -32,6 +32,10 @@ pub struct ConstDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub path: String,
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+    pub has_reads_clause: bool,
+    pub has_writes_clause: bool,
     pub span: Span,
 }
 
@@ -308,6 +312,11 @@ pub enum Expr {
     BoolLit(bool, Span),
     StringLit(String, Span),
     Ident(String, Span),
+    /// Qualified path with 2 or more `::`-separated segments (e.g. `ui::update_hud`, `Mode::Idle`, `ui::Mode::Active`).
+    Path {
+        segments: Vec<String>,
+        span: Span,
+    },
     ListNew {
         elem_ty: Option<Type>,
         span: Span,
@@ -371,6 +380,7 @@ impl Expr {
             | Expr::BoolLit(_, s)
             | Expr::StringLit(_, s)
             | Expr::Ident(_, s)
+            | Expr::Path { span: s, .. }
             | Expr::ListNew { span: s, .. }
             | Expr::ArrayLit { span: s, .. }
             | Expr::ArrayRepeat { span: s, .. }
@@ -388,7 +398,7 @@ impl Expr {
     fn is_assignable(&self) -> bool {
         matches!(
             self,
-            Expr::Ident(_, _) | Expr::FieldAccess { .. } | Expr::Index { .. }
+            Expr::Ident(_, _) | Expr::Path { .. } | Expr::FieldAccess { .. } | Expr::Index { .. }
         )
     }
 }
@@ -481,11 +491,41 @@ impl Parser {
                 return Err(self.error_here("expected string path after 'import'"));
             }
         };
+
+        let mut reads: Vec<String> = Vec::new();
+        let mut writes: Vec<String> = Vec::new();
+        let mut has_reads_clause = false;
+        let mut has_writes_clause = false;
+
+        loop {
+            match self.peek_kind() {
+                TokenKind::R => {
+                    if has_reads_clause {
+                        return Err(self.error_here("duplicate 'r' ceiling clause in import"));
+                    }
+                    has_reads_clause = true;
+                    reads = self.parse_contract_list(TokenKind::R)?;
+                }
+                TokenKind::W => {
+                    if has_writes_clause {
+                        return Err(self.error_here("duplicate 'w' ceiling clause in import"));
+                    }
+                    has_writes_clause = true;
+                    writes = self.parse_contract_list(TokenKind::W)?;
+                }
+                _ => break,
+            }
+        }
+
         let end_span = self
-            .expect(&TokenKind::Semicolon, "expected ';' after import path")?
+            .expect(&TokenKind::Semicolon, "expected ';' after import declaration")?
             .span;
         Ok(ImportDecl {
             path,
+            reads,
+            writes,
+            has_reads_clause,
+            has_writes_clause,
             span: start_span.merge(end_span),
         })
     }
@@ -801,9 +841,16 @@ impl Parser {
                 ))
             }
             TokenKind::Ident(name) => {
-                let name = name.clone();
+                let mut full_name = name.clone();
+                let mut end_span = tok.span;
                 self.advance();
-                Ok((Type::Named(name), tok.span))
+                if self.eat(&TokenKind::ColonColon) {
+                    let (ty_seg, seg_span) =
+                        self.expect_ident("expected type name after '::'")?;
+                    full_name = format!("{full_name}::{ty_seg}");
+                    end_span = seg_span;
+                }
+                Ok((Type::Named(full_name), tok.span.merge(end_span)))
             }
             _ => Err(self.error_here(
                 "expected type ('Int', 'Float', 'Bool', 'String', 'Void', 'List<T>', '[T; N]', or type name)",
@@ -828,7 +875,13 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                Ok(ArrayLen::Const(name))
+                if self.eat(&TokenKind::ColonColon) {
+                    let (const_seg, _) =
+                        self.expect_ident("expected const name after '::' in array length")?;
+                    Ok(ArrayLen::Const(format!("{name}::{const_seg}")))
+                } else {
+                    Ok(ArrayLen::Const(name))
+                }
             }
             _ => Err(self.error_here(
                 "expected positive integer literal or const identifier for array length",
@@ -1026,12 +1079,23 @@ impl Parser {
 
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
-            let (enum_name, arm_start) =
-                self.expect_ident("expected enum name in match arm (e.g., Enum::Variant or Enum.Variant)")?;
-            if !self.eat(&TokenKind::ColonColon) && !self.eat(&TokenKind::Dot) {
+            let (first, arm_start) =
+                self.expect_ident("expected enum name in match arm (e.g., Enum::Variant or mod::Enum::Variant)")?;
+            let (enum_name, variant_name) = if self.eat(&TokenKind::ColonColon) {
+                let (second, _) = self.expect_ident("expected variant or enum name after '::'")?;
+                if self.eat(&TokenKind::ColonColon) || self.eat(&TokenKind::Dot) {
+                    let (third, _) =
+                        self.expect_ident("expected variant name after enum name")?;
+                    (format!("{first}::{second}"), third)
+                } else {
+                    (first, second)
+                }
+            } else if self.eat(&TokenKind::Dot) {
+                let (second, _) = self.expect_ident("expected variant name after '.'")?;
+                (first, second)
+            } else {
                 return Err(self.error_here("expected '::' or '.' between enum name and variant"));
-            }
-            let (variant_name, _) = self.expect_ident("expected variant name after '::' or '.'")?;
+            };
 
             let (binding, binding_span) = if self.eat(&TokenKind::LParen) {
                 let (bname, bspan) =
@@ -1363,23 +1427,6 @@ impl Parser {
                         span,
                     };
                 }
-                TokenKind::ColonColon => {
-                    self.advance();
-                    let (variant, variant_span) =
-                        self.expect_ident("expected enum variant name after '::'")?;
-                    if !matches!(expr, Expr::Ident(_, _)) {
-                        return Err(ParseError {
-                            message: "expected enum type name before '::'".to_string(),
-                            span: expr.span(),
-                        });
-                    }
-                    let span = expr.span().merge(variant_span);
-                    expr = Expr::FieldAccess {
-                        object: Box::new(expr),
-                        field: variant,
-                        span,
-                    };
-                }
                 TokenKind::LBracket => {
                     self.advance();
                     let index = self.parse_expr()?;
@@ -1424,6 +1471,14 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
+                let mut segments = vec![name];
+                let mut path_span = tok.span;
+                while self.eat(&TokenKind::ColonColon) {
+                    let (seg, seg_span) = self.expect_ident("expected identifier after '::'")?;
+                    path_span = path_span.merge(seg_span);
+                    segments.push(seg);
+                }
+
                 if self.allow_struct_lit && self.check(&TokenKind::LBrace) {
                     self.advance(); // consume '{'
                     let mut fields = Vec::new();
@@ -1448,12 +1503,17 @@ impl Parser {
                         .expect(&TokenKind::RBrace, "expected '}' to close struct literal")?
                         .span;
                     Ok(Expr::StructLit {
-                        name,
+                        name: segments.join("::"),
                         fields,
-                        span: tok.span.merge(end),
+                        span: path_span.merge(end),
                     })
+                } else if segments.len() == 1 {
+                    Ok(Expr::Ident(segments.pop().unwrap(), path_span))
                 } else {
-                    Ok(Expr::Ident(name, tok.span))
+                    Ok(Expr::Path {
+                        segments,
+                        span: path_span,
+                    })
                 }
             }
             TokenKind::TypeList => {
@@ -2110,5 +2170,38 @@ mod tests {
         // Empty array literal and zero-length array type must be rejected.
         assert!(parse_src("fn main() -> Int r [] w [] { let a = []; return 0; }").is_err());
         assert!(parse_src("fn main() -> Int r [] w [] { let a: [Int; 0] = [1]; return 0; }").is_err());
+    }
+
+    #[test]
+    fn parses_import_ceilings_and_module_prefixed_paths() {
+        let src = r#"
+            import "math.aware";
+            import "systems/ui.aware" r [Health, Position] w [Display];
+
+            fn main() -> Int r [Health, Position] w [Display] {
+                let p: ui::HudPos = ui::HudPos { x: math::BASE_X };
+                let mode: ui::Mode = ui::Mode::Active(p.x);
+                match mode {
+                    ui::Mode::Idle => { return 0; },
+                    ui::Mode::Active(v) => { return ui::update_hud(v); },
+                }
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse import ceilings and prefixed paths");
+        if let Item::Import(imp0) = &prog.items[0] {
+            assert_eq!(imp0.path, "math.aware");
+            assert!(imp0.reads.is_empty() && imp0.writes.is_empty());
+            assert!(!imp0.has_reads_clause && !imp0.has_writes_clause);
+        } else {
+            panic!("expected Import");
+        }
+        if let Item::Import(imp1) = &prog.items[1] {
+            assert_eq!(imp1.path, "systems/ui.aware");
+            assert_eq!(imp1.reads, vec!["Health", "Position"]);
+            assert_eq!(imp1.writes, vec!["Display"]);
+            assert!(imp1.has_reads_clause && imp1.has_writes_clause);
+        } else {
+            panic!("expected Import");
+        }
     }
 }

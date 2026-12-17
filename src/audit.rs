@@ -585,29 +585,36 @@ pub fn audit_project_file(
         }
     }
 
-    // Resolve and merge multi-file imports relative to the entry file.
+    // Resolve, namespace (`filename::`), and merge multi-file imports relative to the entry file.
     let mut loader = ModuleLoader {
         project_root: project_root.as_deref(),
         bridge_lock: bridge_lock.as_ref(),
         visiting: Vec::new(),
-        visited: HashSet::new(),
-        merged_items: Vec::new(),
+        modules: HashMap::new(),
+        load_order: Vec::new(),
+        next_mod_id: 1,
         imported_files: Vec::new(),
         errors: Vec::new(),
     };
-    loader.load_file(&abs_source, program, true);
+    loader.discover_file(&abs_source, program, true);
+    if !loader.errors.is_empty() {
+        return Err(loader.errors);
+    }
+
+    let (merged_items, imported_fn_meta) = loader.rewrite_and_merge();
     if !loader.errors.is_empty() {
         return Err(loader.errors);
     }
 
     let merged_program = Program {
-        items: loader.merged_items,
+        items: merged_items,
     };
-    let warnings = audit_in_memory_with_warnings(
+    let warnings = audit_in_memory_with_meta(
         &rel_source,
         &merged_program,
         bridge_lock.as_ref(),
         &bridge_modules,
+        &imported_fn_meta,
     )?;
 
     Ok(AuditedProject {
@@ -619,23 +626,80 @@ pub fn audit_project_file(
     })
 }
 
+#[derive(Debug, Clone)]
+struct ImportCeilingRecord {
+    importer_rel: String,
+    reads: BTreeSet<String>,
+    writes: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedModule {
+    id: usize,
+    rel_path: String,
+    stem: String,
+    is_entry: bool,
+    program: Program,
+    direct_imports: HashMap<String, PathBuf>,
+    own_fns: HashSet<String>,
+    own_consts: HashSet<String>,
+    own_structs: HashSet<String>,
+    own_enums: HashSet<String>,
+    own_comps: HashSet<String>,
+    ceilings: Vec<ImportCeilingRecord>,
+}
+
+/// Per-imported-function ceiling and origin metadata carried from `ModuleLoader` into Stage 3.
+#[derive(Debug, Clone)]
+struct ImportedFnMeta {
+    mangled_name: String,
+    orig_name: String,
+    source_file: String,
+    allowed_reads: BTreeSet<String>,
+    allowed_writes: BTreeSet<String>,
+    ceiling_sources: Vec<String>,
+    span: Span,
+}
+
 struct ModuleLoader<'a> {
     project_root: Option<&'a Path>,
     bridge_lock: Option<&'a BridgeLock>,
     visiting: Vec<PathBuf>,
-    visited: HashSet<PathBuf>,
-    merged_items: Vec<Item>,
+    modules: HashMap<PathBuf, LoadedModule>,
+    load_order: Vec<PathBuf>,
+    next_mod_id: usize,
     imported_files: Vec<String>,
     errors: Vec<AuditError>,
 }
 
+fn is_valid_module_prefix(stem: &str) -> bool {
+    let mut chars = stem.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn mangle_mod_symbol(mod_id: usize, stem: &str, name: &str) -> String {
+    if mod_id == 0 {
+        name.to_string()
+    } else {
+        format!("m{mod_id}_{stem}__{name}")
+    }
+}
+
 impl<'a> ModuleLoader<'a> {
-    fn load_file(&mut self, abs_path: &Path, prog: &Program, is_entry: bool) {
+    fn discover_file(&mut self, abs_path: &Path, prog: &Program, is_entry: bool) {
         let current_rel = display_rel_path(abs_path, self.project_root);
         let current_in_bridge = is_under_os_bridge(&current_rel);
         let current_dir = abs_path.parent().unwrap_or(Path::new("."));
 
         self.visiting.push(abs_path.to_path_buf());
+
+        let mut direct_imports: HashMap<String, PathBuf> = HashMap::new();
+        let mut prefix_rel_paths: HashMap<String, String> = HashMap::new();
+        let mut child_ceilings: Vec<(PathBuf, ImportCeilingRecord)> = Vec::new();
 
         for item in &prog.items {
             let Item::Import(imp) = item else { continue };
@@ -681,6 +745,53 @@ impl<'a> ModuleLoader<'a> {
                 continue;
             }
 
+            // Derive automatic `filename::` module prefix from file stem.
+            let stem = Path::new(&imp.path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if !is_valid_module_prefix(&stem) {
+                self.errors.push(AuditError {
+                    rule: AuditRule::TypeSafety,
+                    file: current_rel.clone(),
+                    span: Some(imp.span),
+                    message: format!(
+                        "invalid import module prefix '{stem}' derived from '{}': filename stem must be a valid identifier",
+                        imp.path
+                    ),
+                });
+                continue;
+            }
+
+            // Reject colliding prefixes from two different files in the same importing file.
+            if let Some(prev_abs) = direct_imports.get(&stem) {
+                if *prev_abs != target_abs {
+                    let prev_rel = prefix_rel_paths
+                        .get(&stem)
+                        .cloned()
+                        .unwrap_or_else(|| prev_abs.display().to_string());
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: current_rel.clone(),
+                        span: Some(imp.span),
+                        message: format!(
+                            "colliding import module prefix '{stem}': both '{prev_rel}' and '{target_rel}' map to '{stem}::'"
+                        ),
+                    });
+                    continue;
+                }
+            } else {
+                direct_imports.insert(stem.clone(), target_abs.clone());
+                prefix_rel_paths.insert(stem.clone(), target_rel.clone());
+            }
+
+            let ceiling = ImportCeilingRecord {
+                importer_rel: current_rel.clone(),
+                reads: imp.reads.iter().cloned().collect(),
+                writes: imp.writes.iter().cloned().collect(),
+            };
+
             // Cycle detection
             if let Some(cycle_pos) = self.visiting.iter().position(|p| p == &target_abs) {
                 let mut chain: Vec<String> = self.visiting[cycle_pos..]
@@ -697,8 +808,9 @@ impl<'a> ModuleLoader<'a> {
                 continue;
             }
 
-            // Deduplication (diamond imports)
-            if self.visited.contains(&target_abs) {
+            // Deduplication (diamond / repeated imports) while recording every caller's ceiling.
+            if let Some(existing) = self.modules.get_mut(&target_abs) {
+                existing.ceilings.push(ceiling);
                 continue;
             }
 
@@ -742,19 +854,740 @@ impl<'a> ModuleLoader<'a> {
                 }
             };
 
-            self.load_file(&target_abs, &child_prog, false);
+            self.discover_file(&target_abs, &child_prog, false);
+            child_ceilings.push((target_abs, ceiling));
+        }
+
+        for (target_abs, ceiling) in child_ceilings {
+            if let Some(child) = self.modules.get_mut(&target_abs) {
+                child.ceilings.push(ceiling);
+            }
         }
 
         self.visiting.pop();
-        self.visited.insert(abs_path.to_path_buf());
-        if !is_entry && !self.imported_files.contains(&current_rel) {
-            self.imported_files.push(current_rel);
-        }
+
+        let id = if is_entry {
+            0
+        } else {
+            let assigned = self.next_mod_id;
+            self.next_mod_id += 1;
+            assigned
+        };
+        let stem = abs_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mod")
+            .to_string();
+
+        let mut own_fns = HashSet::new();
+        let mut own_consts = HashSet::new();
+        let mut own_structs = HashSet::new();
+        let mut own_enums = HashSet::new();
+        let mut own_comps = HashSet::new();
 
         for item in &prog.items {
-            if !matches!(item, Item::Import(_)) {
-                self.merged_items.push(item.clone());
+            match item {
+                Item::Fn(f) => {
+                    own_fns.insert(f.name.clone());
+                }
+                Item::Const(c) => {
+                    own_consts.insert(c.name.clone());
+                }
+                Item::Struct(s) => {
+                    own_structs.insert(s.name.clone());
+                }
+                Item::Enum(e) => {
+                    own_enums.insert(e.name.clone());
+                }
+                Item::Component(c) | Item::LeaseComponent(c) => {
+                    own_comps.insert(c.name.clone());
+                }
+                Item::Import(_) | Item::ExternFn(_) => {}
             }
+        }
+
+        if !is_entry && !self.imported_files.contains(&current_rel) {
+            self.imported_files.push(current_rel.clone());
+        }
+
+        self.modules.insert(
+            abs_path.to_path_buf(),
+            LoadedModule {
+                id,
+                rel_path: current_rel,
+                stem,
+                is_entry,
+                program: prog.clone(),
+                direct_imports,
+                own_fns,
+                own_consts,
+                own_structs,
+                own_enums,
+                own_comps,
+                ceilings: Vec::new(),
+            },
+        );
+        self.load_order.push(abs_path.to_path_buf());
+    }
+
+    fn rewrite_and_merge(&mut self) -> (Vec<Item>, Vec<ImportedFnMeta>) {
+        let mut merged_items = Vec::new();
+        let mut imported_fn_meta = Vec::new();
+
+        // Collect all global ECS component names across all loaded modules.
+        let mut global_comps: HashSet<String> = HashSet::new();
+        for m in self.modules.values() {
+            global_comps.extend(m.own_comps.iter().cloned());
+        }
+        let bridge_exports: HashSet<String> = self
+            .bridge_lock
+            .map(|l| l.exports.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let order = self.load_order.clone();
+        for mod_path in order {
+            let Some(m) = self.modules.get(&mod_path).cloned() else {
+                continue;
+            };
+
+            // Compute strictest effective ceiling across all import sites for this module.
+            let (allowed_reads, allowed_writes, ceiling_sources) = if m.is_entry {
+                (BTreeSet::new(), BTreeSet::new(), Vec::new())
+            } else {
+                let mut r_iter = m.ceilings.iter().map(|c| &c.reads);
+                let mut w_iter = m.ceilings.iter().map(|c| &c.writes);
+                let inter_r = match r_iter.next() {
+                    Some(first) => {
+                        let mut acc = first.clone();
+                        for next in r_iter {
+                            acc = acc.intersection(next).cloned().collect();
+                        }
+                        acc
+                    }
+                    None => BTreeSet::new(),
+                };
+                let inter_w = match w_iter.next() {
+                    Some(first) => {
+                        let mut acc = first.clone();
+                        for next in w_iter {
+                            acc = acc.intersection(next).cloned().collect();
+                        }
+                        acc
+                    }
+                    None => BTreeSet::new(),
+                };
+                let mut sources: Vec<String> = m
+                    .ceilings
+                    .iter()
+                    .map(|c| c.importer_rel.clone())
+                    .collect();
+                sources.sort();
+                sources.dedup();
+                (inter_r, inter_w, sources)
+            };
+
+            // Build hints for unprefixed uses of imported symbols in this module.
+            let mut unprefixed_hints: HashMap<String, (String, String)> = HashMap::new();
+            for (prefix, target_abs) in &m.direct_imports {
+                if let Some(target) = self.modules.get(target_abs) {
+                    for sym in target
+                        .own_fns
+                        .iter()
+                        .chain(target.own_consts.iter())
+                        .chain(target.own_structs.iter())
+                        .chain(target.own_enums.iter())
+                    {
+                        if !m.own_fns.contains(sym)
+                            && !m.own_consts.contains(sym)
+                            && !m.own_structs.contains(sym)
+                            && !m.own_enums.contains(sym)
+                            && !global_comps.contains(sym)
+                            && !bridge_exports.contains(sym)
+                            && !is_builtin_pure_fn(sym)
+                        {
+                            unprefixed_hints
+                                .entry(sym.clone())
+                                .or_insert_with(|| (prefix.clone(), target.rel_path.clone()));
+                        }
+                    }
+                }
+            }
+
+            let mut rewriter = ModuleRewriter {
+                current: &m,
+                modules: &self.modules,
+                unprefixed_hints: &unprefixed_hints,
+                errors: &mut self.errors,
+            };
+
+            for item in &m.program.items {
+                match item {
+                    Item::Import(_) => {}
+                    Item::Const(c) => {
+                        let mut nc = c.clone();
+                        nc.name = mangle_mod_symbol(m.id, &m.stem, &c.name);
+                        nc.ty = rewriter.rewrite_type(&c.ty, c.span);
+                        nc.value = rewriter.rewrite_expr(&c.value, &[]);
+                        merged_items.push(Item::Const(nc));
+                    }
+                    Item::Component(c) => {
+                        let mut nc = c.clone();
+                        for f in &mut nc.fields {
+                            f.ty = rewriter.rewrite_type(&f.ty, f.span);
+                        }
+                        merged_items.push(Item::Component(nc));
+                    }
+                    Item::LeaseComponent(c) => {
+                        let mut nc = c.clone();
+                        for f in &mut nc.fields {
+                            f.ty = rewriter.rewrite_type(&f.ty, f.span);
+                        }
+                        merged_items.push(Item::LeaseComponent(nc));
+                    }
+                    Item::Struct(s) => {
+                        let mut ns = s.clone();
+                        ns.name = mangle_mod_symbol(m.id, &m.stem, &s.name);
+                        for f in &mut ns.fields {
+                            f.ty = rewriter.rewrite_type(&f.ty, f.span);
+                        }
+                        merged_items.push(Item::Struct(ns));
+                    }
+                    Item::Enum(e) => {
+                        let mut ne = e.clone();
+                        ne.name = mangle_mod_symbol(m.id, &m.stem, &e.name);
+                        for v in &mut ne.variants {
+                            if let Some(pty) = &v.payload {
+                                v.payload = Some(rewriter.rewrite_type(pty, v.span));
+                            }
+                        }
+                        merged_items.push(Item::Enum(ne));
+                    }
+                    Item::ExternFn(e) => {
+                        let mut ne = e.clone();
+                        for p in &mut ne.params {
+                            p.ty = rewriter.rewrite_type(&p.ty, p.span);
+                        }
+                        ne.return_type = rewriter.rewrite_type(&e.return_type, e.span);
+                        merged_items.push(Item::ExternFn(ne));
+                    }
+                    Item::Fn(f) => {
+                        let mangled = mangle_mod_symbol(m.id, &m.stem, &f.name);
+                        let mut nf = f.clone();
+                        nf.name = mangled.clone();
+                        for p in &mut nf.params {
+                            p.ty = rewriter.rewrite_type(&p.ty, p.span);
+                        }
+                        nf.return_type = rewriter.rewrite_type(&f.return_type, f.span);
+                        let mut scopes: Vec<HashSet<String>> =
+                            vec![f.params.iter().map(|p| p.name.clone()).collect()];
+                        nf.body = rewriter.rewrite_block(&f.body, &mut scopes);
+
+                        if !m.is_entry {
+                            imported_fn_meta.push(ImportedFnMeta {
+                                mangled_name: mangled,
+                                orig_name: f.name.clone(),
+                                source_file: m.rel_path.clone(),
+                                allowed_reads: allowed_reads.clone(),
+                                allowed_writes: allowed_writes.clone(),
+                                ceiling_sources: ceiling_sources.clone(),
+                                span: f.span,
+                            });
+                        }
+                        merged_items.push(Item::Fn(nf));
+                    }
+                }
+            }
+        }
+
+        (merged_items, imported_fn_meta)
+    }
+}
+
+struct ModuleRewriter<'a> {
+    current: &'a LoadedModule,
+    modules: &'a HashMap<PathBuf, LoadedModule>,
+    unprefixed_hints: &'a HashMap<String, (String, String)>,
+    errors: &'a mut Vec<AuditError>,
+}
+
+impl<'a> ModuleRewriter<'a> {
+    fn resolve_type_name(&mut self, name: &str, span: Span) -> String {
+        if let Some((prefix, sym)) = name.split_once("::") {
+            if let Some(target_abs) = self.current.direct_imports.get(prefix) {
+                if let Some(target) = self.modules.get(target_abs) {
+                    if target.own_structs.contains(sym) || target.own_enums.contains(sym) {
+                        return mangle_mod_symbol(target.id, &target.stem, sym);
+                    }
+                    if target.own_comps.contains(sym) {
+                        return sym.to_string();
+                    }
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: self.current.rel_path.clone(),
+                        span: Some(span),
+                        message: format!(
+                            "module '{prefix}' ('{}') has no type '{sym}'",
+                            target.rel_path
+                        ),
+                    });
+                    return name.to_string();
+                }
+            }
+            self.errors.push(AuditError {
+                rule: AuditRule::TypeSafety,
+                file: self.current.rel_path.clone(),
+                span: Some(span),
+                message: format!(
+                    "unknown imported module prefix '{prefix}' in type '{name}'"
+                ),
+            });
+            return name.to_string();
+        }
+
+        if self.current.own_structs.contains(name) || self.current.own_enums.contains(name) {
+            return mangle_mod_symbol(self.current.id, &self.current.stem, name);
+        }
+        if let Some((prefix, rel)) = self.unprefixed_hints.get(name) {
+            self.errors.push(AuditError {
+                rule: AuditRule::TypeSafety,
+                file: self.current.rel_path.clone(),
+                span: Some(span),
+                message: format!(
+                    "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
+                ),
+            });
+        }
+        name.to_string()
+    }
+
+    fn resolve_const_len_name(&mut self, name: &str, span: Span) -> String {
+        if let Some((prefix, sym)) = name.split_once("::") {
+            if let Some(target_abs) = self.current.direct_imports.get(prefix) {
+                if let Some(target) = self.modules.get(target_abs) {
+                    if target.own_consts.contains(sym) {
+                        return mangle_mod_symbol(target.id, &target.stem, sym);
+                    }
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: self.current.rel_path.clone(),
+                        span: Some(span),
+                        message: format!(
+                            "module '{prefix}' ('{}') has no const '{sym}'",
+                            target.rel_path
+                        ),
+                    });
+                    return name.to_string();
+                }
+            }
+            self.errors.push(AuditError {
+                rule: AuditRule::TypeSafety,
+                file: self.current.rel_path.clone(),
+                span: Some(span),
+                message: format!(
+                    "unknown imported module prefix '{prefix}' in array length '{name}'"
+                ),
+            });
+            return name.to_string();
+        }
+
+        if self.current.own_consts.contains(name) {
+            return mangle_mod_symbol(self.current.id, &self.current.stem, name);
+        }
+        if let Some((prefix, rel)) = self.unprefixed_hints.get(name) {
+            self.errors.push(AuditError {
+                rule: AuditRule::TypeSafety,
+                file: self.current.rel_path.clone(),
+                span: Some(span),
+                message: format!(
+                    "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
+                ),
+            });
+        }
+        name.to_string()
+    }
+
+    fn rewrite_type(&mut self, ty: &Type, span: Span) -> Type {
+        match ty {
+            Type::Named(n) => Type::Named(self.resolve_type_name(n, span)),
+            Type::List(inner) => Type::List(Box::new(self.rewrite_type(inner, span))),
+            Type::Array(inner, len) => {
+                let new_inner = self.rewrite_type(inner, span);
+                let new_len = match len {
+                    ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+                    ArrayLen::Const(c) => ArrayLen::Const(self.resolve_const_len_name(c, span)),
+                };
+                Type::Array(Box::new(new_inner), new_len)
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn rewrite_block(&mut self, block: &Block, scopes: &mut Vec<HashSet<String>>) -> Block {
+        scopes.push(HashSet::new());
+        let stmts = block
+            .stmts
+            .iter()
+            .map(|s| self.rewrite_stmt(s, scopes))
+            .collect();
+        scopes.pop();
+        Block {
+            stmts,
+            span: block.span,
+        }
+    }
+
+    fn rewrite_stmt(&mut self, stmt: &Stmt, scopes: &mut Vec<HashSet<String>>) -> Stmt {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            } => {
+                let new_ty = ty.as_ref().map(|t| self.rewrite_type(t, *span));
+                let new_val = self.rewrite_expr(value, scopes);
+                if let Some(top) = scopes.last_mut() {
+                    top.insert(name.clone());
+                }
+                Stmt::Let {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: new_ty,
+                    value: new_val,
+                    span: *span,
+                }
+            }
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => Stmt::Assign {
+                target: self.rewrite_expr(target, scopes),
+                op: *op,
+                value: self.rewrite_expr(value, scopes),
+                span: *span,
+            },
+            Stmt::IfAlive {
+                target,
+                then_branch,
+                else_branch,
+                span,
+            } => Stmt::IfAlive {
+                target: self.rewrite_expr(target, scopes),
+                then_branch: self.rewrite_block(then_branch, scopes),
+                else_branch: self.rewrite_block(else_branch, scopes),
+                span: *span,
+            },
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                span,
+            } => Stmt::If {
+                condition: self.rewrite_expr(condition, scopes),
+                then_branch: self.rewrite_block(then_branch, scopes),
+                else_branch: else_branch.as_ref().map(|eb| match eb {
+                    ElseBranch::Block(b) => ElseBranch::Block(self.rewrite_block(b, scopes)),
+                    ElseBranch::If(nested) => {
+                        ElseBranch::If(Box::new(self.rewrite_stmt(nested, scopes)))
+                    }
+                }),
+                span: *span,
+            },
+            Stmt::While {
+                condition,
+                body,
+                span,
+            } => Stmt::While {
+                condition: self.rewrite_expr(condition, scopes),
+                body: self.rewrite_block(body, scopes),
+                span: *span,
+            },
+            Stmt::ForRange {
+                var,
+                var_span,
+                start,
+                end,
+                body,
+                span,
+            } => {
+                let ns = self.rewrite_expr(start, scopes);
+                let ne = self.rewrite_expr(end, scopes);
+                scopes.push(HashSet::from([var.clone()]));
+                let nb = self.rewrite_block(body, scopes);
+                scopes.pop();
+                Stmt::ForRange {
+                    var: var.clone(),
+                    var_span: *var_span,
+                    start: ns,
+                    end: ne,
+                    body: nb,
+                    span: *span,
+                }
+            }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let ns = self.rewrite_expr(scrutinee, scopes);
+                let mut new_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let resolved_enum = self.resolve_type_name(&arm.enum_name, arm.span);
+                    let mut arm_scope = HashSet::new();
+                    if let Some(b) = &arm.binding {
+                        arm_scope.insert(b.clone());
+                    }
+                    scopes.push(arm_scope);
+                    let nb = self.rewrite_block(&arm.body, scopes);
+                    scopes.pop();
+                    new_arms.push(crate::parser::MatchArm {
+                        enum_name: resolved_enum,
+                        variant_name: arm.variant_name.clone(),
+                        binding: arm.binding.clone(),
+                        binding_span: arm.binding_span,
+                        body: nb,
+                        span: arm.span,
+                    });
+                }
+                Stmt::Match {
+                    scrutinee: ns,
+                    arms: new_arms,
+                    span: *span,
+                }
+            }
+            Stmt::TryCatch {
+                policy,
+                components,
+                try_block,
+                catch_binding,
+                catch_block,
+                span,
+            } => {
+                let ntry = self.rewrite_block(try_block, scopes);
+                let ncatch = catch_block.as_ref().map(|cb| {
+                    let mut sc = HashSet::new();
+                    if let Some(b) = catch_binding {
+                        sc.insert(b.clone());
+                    }
+                    scopes.push(sc);
+                    let b = self.rewrite_block(cb, scopes);
+                    scopes.pop();
+                    b
+                });
+                Stmt::TryCatch {
+                    policy: *policy,
+                    components: components.clone(),
+                    try_block: ntry,
+                    catch_binding: catch_binding.clone(),
+                    catch_block: ncatch,
+                    span: *span,
+                }
+            }
+            Stmt::Return { value, span } => Stmt::Return {
+                value: value.as_ref().map(|e| self.rewrite_expr(e, scopes)),
+                span: *span,
+            },
+            Stmt::Fail { message, span } => Stmt::Fail {
+                message: message.as_ref().map(|e| self.rewrite_expr(e, scopes)),
+                span: *span,
+            },
+            Stmt::Break { span } => Stmt::Break { span: *span },
+            Stmt::Continue { span } => Stmt::Continue { span: *span },
+            Stmt::Expr { expr, span } => Stmt::Expr {
+                expr: self.rewrite_expr(expr, scopes),
+                span: *span,
+            },
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &Expr, scopes: &[HashSet<String>]) -> Expr {
+        match expr {
+            Expr::Ident(name, span) => {
+                let is_local = scopes.iter().any(|s| s.contains(name));
+                if !is_local {
+                    if self.current.own_fns.contains(name)
+                        || self.current.own_consts.contains(name)
+                        || self.current.own_enums.contains(name)
+                    {
+                        return Expr::Ident(
+                            mangle_mod_symbol(self.current.id, &self.current.stem, name),
+                            *span,
+                        );
+                    }
+                    if let Some((prefix, rel)) = self.unprefixed_hints.get(name) {
+                        self.errors.push(AuditError {
+                            rule: AuditRule::TypeSafety,
+                            file: self.current.rel_path.clone(),
+                            span: Some(*span),
+                            message: format!(
+                                "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
+                            ),
+                        });
+                    }
+                }
+                Expr::Ident(name.clone(), *span)
+            }
+            Expr::Path { segments, span } => {
+                if let Some(first) = segments.first() {
+                    if let Some(target_abs) = self.current.direct_imports.get(first) {
+                        if let Some(target) = self.modules.get(target_abs) {
+                            if segments.len() == 2 {
+                                let sym = &segments[1];
+                                if target.own_fns.contains(sym) || target.own_consts.contains(sym) {
+                                    return Expr::Ident(
+                                        mangle_mod_symbol(target.id, &target.stem, sym),
+                                        *span,
+                                    );
+                                }
+                                if target.own_comps.contains(sym) {
+                                    return Expr::Ident(sym.clone(), *span);
+                                }
+                                self.errors.push(AuditError {
+                                    rule: AuditRule::TypeSafety,
+                                    file: self.current.rel_path.clone(),
+                                    span: Some(*span),
+                                    message: format!(
+                                        "module '{first}' ('{}') has no function or constant '{sym}'",
+                                        target.rel_path
+                                    ),
+                                });
+                                return expr.clone();
+                            } else if segments.len() == 3 {
+                                let ename = &segments[1];
+                                let variant = &segments[2];
+                                if target.own_enums.contains(ename) {
+                                    return Expr::Path {
+                                        segments: vec![
+                                            mangle_mod_symbol(target.id, &target.stem, ename),
+                                            variant.clone(),
+                                        ],
+                                        span: *span,
+                                    };
+                                }
+                                self.errors.push(AuditError {
+                                    rule: AuditRule::TypeSafety,
+                                    file: self.current.rel_path.clone(),
+                                    span: Some(*span),
+                                    message: format!(
+                                        "module '{first}' ('{}') has no enum '{ename}'",
+                                        target.rel_path
+                                    ),
+                                });
+                                return expr.clone();
+                            }
+                        }
+                    } else if segments.len() == 2 {
+                        if self.current.own_enums.contains(first) {
+                            return Expr::Path {
+                                segments: vec![
+                                    mangle_mod_symbol(self.current.id, &self.current.stem, first),
+                                    segments[1].clone(),
+                                ],
+                                span: *span,
+                            };
+                        }
+                        if let Some((prefix, rel)) = self.unprefixed_hints.get(first) {
+                            self.errors.push(AuditError {
+                                rule: AuditRule::TypeSafety,
+                                file: self.current.rel_path.clone(),
+                                span: Some(*span),
+                                message: format!(
+                                    "imported symbol '{first}' from '{rel}' must be referenced with its module prefix '{prefix}::{first}'"
+                                ),
+                            });
+                        }
+                    }
+                }
+                expr.clone()
+            }
+            Expr::ListNew { elem_ty, span } => Expr::ListNew {
+                elem_ty: elem_ty.as_ref().map(|t| self.rewrite_type(t, *span)),
+                span: *span,
+            },
+            Expr::ArrayLit { elements, span } => Expr::ArrayLit {
+                elements: elements
+                    .iter()
+                    .map(|e| self.rewrite_expr(e, scopes))
+                    .collect(),
+                span: *span,
+            },
+            Expr::ArrayRepeat { value, len, span } => Expr::ArrayRepeat {
+                value: Box::new(self.rewrite_expr(value, scopes)),
+                len: match len {
+                    ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+                    ArrayLen::Const(c) => ArrayLen::Const(self.resolve_const_len_name(c, *span)),
+                },
+                span: *span,
+            },
+            Expr::StructLit { name, fields, span } => Expr::StructLit {
+                name: self.resolve_type_name(name, *span),
+                fields: fields
+                    .iter()
+                    .map(|(fname, val, fspan)| {
+                        (fname.clone(), self.rewrite_expr(val, scopes), *fspan)
+                    })
+                    .collect(),
+                span: *span,
+            },
+            Expr::Alive { target, span } => Expr::Alive {
+                target: Box::new(self.rewrite_expr(target, scopes)),
+                span: *span,
+            },
+            Expr::Unary { op, operand, span } => Expr::Unary {
+                op: *op,
+                operand: Box::new(self.rewrite_expr(operand, scopes)),
+                span: *span,
+            },
+            Expr::Cast {
+                expr,
+                target_ty,
+                span,
+            } => Expr::Cast {
+                expr: Box::new(self.rewrite_expr(expr, scopes)),
+                target_ty: self.rewrite_type(target_ty, *span),
+                span: *span,
+            },
+            Expr::Binary {
+                left,
+                op,
+                right,
+                span,
+            } => Expr::Binary {
+                left: Box::new(self.rewrite_expr(left, scopes)),
+                op: *op,
+                right: Box::new(self.rewrite_expr(right, scopes)),
+                span: *span,
+            },
+            Expr::Call { callee, args, span } => Expr::Call {
+                callee: Box::new(self.rewrite_expr(callee, scopes)),
+                args: args.iter().map(|a| self.rewrite_expr(a, scopes)).collect(),
+                span: *span,
+            },
+            Expr::FieldAccess {
+                object,
+                field,
+                span,
+            } => Expr::FieldAccess {
+                object: Box::new(self.rewrite_expr(object, scopes)),
+                field: field.clone(),
+                span: *span,
+            },
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => Expr::Index {
+                object: Box::new(self.rewrite_expr(object, scopes)),
+                index: Box::new(self.rewrite_expr(index, scopes)),
+                span: *span,
+            },
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _) => expr.clone(),
         }
     }
 }
@@ -783,14 +1616,31 @@ fn display_rel_path(abs_path: &Path, project_root: Option<&Path>) -> String {
 }
 
 /// Runs the full 6-rule Stage 3 audit in memory and returns non-blocking warnings on success.
+#[cfg(test)]
 pub fn audit_in_memory_with_warnings(
     source_path: &str,
     program: &Program,
     bridge_lock: Option<&BridgeLock>,
     bridge_modules: &[(String, Program)],
 ) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
+    audit_in_memory_with_meta(source_path, program, bridge_lock, bridge_modules, &[])
+}
+
+fn audit_in_memory_with_meta(
+    source_path: &str,
+    program: &Program,
+    bridge_lock: Option<&BridgeLock>,
+    bridge_modules: &[(String, Program)],
+    imported_fn_meta: &[ImportedFnMeta],
+) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
     let norm_path = normalize_rel_path(source_path);
-    let mut auditor = Auditor::new(norm_path, program, bridge_lock, bridge_modules);
+    let mut auditor = Auditor::new(
+        norm_path,
+        program,
+        bridge_lock,
+        bridge_modules,
+        imported_fn_meta,
+    );
     auditor.run();
     if auditor.errors.is_empty() {
         Ok(auditor.warnings)
@@ -886,6 +1736,7 @@ struct Auditor<'a> {
     extra_fn_return_types: HashMap<String, Type>,
     bridge_fn_names: HashSet<String>,
     bridge_exports: HashMap<String, BridgeExport>,
+    imported_fn_meta: HashMap<String, ImportedFnMeta>,
 
     /// Per-function direct reads/writes and calls collected during analysis.
     direct_reads: HashMap<String, Vec<(String, Span)>>,
@@ -917,6 +1768,7 @@ impl<'a> Auditor<'a> {
         program: &'a Program,
         bridge_lock: Option<&'a BridgeLock>,
         bridge_modules: &'a [(String, Program)],
+        imported_meta: &[ImportedFnMeta],
     ) -> Self {
         let is_approved_bridge_file = bridge_lock
             .map(|lock| lock.is_locked_file(&source_path))
@@ -1055,6 +1907,10 @@ impl<'a> Auditor<'a> {
             extra_fn_return_types,
             bridge_fn_names,
             bridge_exports,
+            imported_fn_meta: imported_meta
+                .iter()
+                .map(|m| (m.mangled_name.clone(), m.clone()))
+                .collect(),
             direct_reads: HashMap::new(),
             direct_writes: HashMap::new(),
             direct_calls: HashMap::new(),
@@ -1083,6 +1939,9 @@ impl<'a> Auditor<'a> {
         // Rule 3: Explicit reads / writes Contracts
         self.check_rule3_contracts();
 
+        // Import caller-enforced r/w ceiling checks
+        self.check_import_ceilings();
+
         // Rule 5: Component-Scoped try / catch
         self.check_rule5_try_catch();
 
@@ -1103,6 +1962,69 @@ impl<'a> Auditor<'a> {
 
         // Non-blocking compiler warnings (e.g., try rollback inside loops)
         self.check_performance_warnings();
+    }
+
+    fn check_import_ceilings(&mut self) {
+        let mut metas: Vec<ImportedFnMeta> = self.imported_fn_meta.values().cloned().collect();
+        metas.sort_by(|a, b| {
+            a.source_file
+                .cmp(&b.source_file)
+                .then_with(|| a.orig_name.cmp(&b.orig_name))
+        });
+
+        for meta in metas {
+            let Some(&f) = self.fn_decls.get(&meta.mangled_name) else {
+                continue;
+            };
+            let mut used_reads: BTreeSet<String> = f.reads.iter().cloned().collect();
+            if let Some(eff_r) = self.effective_reads.get(&meta.mangled_name) {
+                used_reads.extend(eff_r.iter().cloned());
+            }
+            let mut used_writes: BTreeSet<String> = f.writes.iter().cloned().collect();
+            if let Some(eff_w) = self.effective_writes.get(&meta.mangled_name) {
+                used_writes.extend(eff_w.iter().cloned());
+            }
+
+            let cap_r_str: Vec<&str> = meta.allowed_reads.iter().map(String::as_str).collect();
+            let cap_w_str: Vec<&str> = meta.allowed_writes.iter().map(String::as_str).collect();
+            let sources = meta.ceiling_sources.join(", ");
+
+            for comp in used_reads {
+                if !meta.allowed_reads.contains(&comp) {
+                    self.push_error(
+                        AuditRule::ReadsWritesContract,
+                        meta.source_file.clone(),
+                        Some(meta.span),
+                        format!(
+                            "imported file '{}' function '{}' reads '{}', which exceeds the import ceiling r [{}] (enforced by: {})",
+                            meta.source_file,
+                            meta.orig_name,
+                            comp,
+                            cap_r_str.join(", "),
+                            sources
+                        ),
+                    );
+                }
+            }
+
+            for comp in used_writes {
+                if !meta.allowed_writes.contains(&comp) {
+                    self.push_error(
+                        AuditRule::ReadsWritesContract,
+                        meta.source_file.clone(),
+                        Some(meta.span),
+                        format!(
+                            "imported file '{}' function '{}' writes '{}', which exceeds the import ceiling w [{}] (enforced by: {})",
+                            meta.source_file,
+                            meta.orig_name,
+                            comp,
+                            cap_w_str.join(", "),
+                            sources
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     fn make_type_env(&self, f: &FnDecl) -> TypeEnv {
@@ -1433,6 +2355,7 @@ impl<'a> Auditor<'a> {
             | Expr::BoolLit(_, _)
             | Expr::StringLit(_, _)
             | Expr::ListNew { .. }
+            | Expr::Path { .. }
             | Expr::Ident(_, _) => {}
         }
     }
@@ -2779,6 +3702,7 @@ impl<'a> Auditor<'a> {
             | Expr::BoolLit(_, _)
             | Expr::StringLit(_, _)
             | Expr::ListNew { .. }
+            | Expr::Path { .. }
             | Expr::Ident(_, _) => {}
         }
     }
@@ -3212,6 +4136,7 @@ impl<'a> Auditor<'a> {
             | Expr::BoolLit(_, _)
             | Expr::StringLit(_, _)
             | Expr::ListNew { .. }
+            | Expr::Path { .. }
             | Expr::Ident(_, _) => {}
         }
     }
@@ -3792,6 +4717,71 @@ impl<'a> Auditor<'a> {
                 for arg in args {
                     self.check_list_types_expr(arg, env);
                 }
+                if let Expr::Path { segments, .. } = callee.as_ref() {
+                    if segments.len() == 2 {
+                        let enum_name = &segments[0];
+                        let field = &segments[1];
+                        if let Some(&decl) = self.enums.get(enum_name) {
+                            if let Some(variant) = decl.variants.iter().find(|v| v.name == *field) {
+                                match &variant.payload {
+                                    Some(expected_ty) => {
+                                        if args.len() != 1 {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(*span),
+                                                format!(
+                                                    "enum variant '{enum_name}::{field}' expects 1 payload argument ('{expected_ty}'), found {}",
+                                                    args.len()
+                                                ),
+                                            );
+                                        } else if let Some(actual_ty) = env.infer_expr_type(&args[0])
+                                        {
+                                            if !env.types_eq(&actual_ty, expected_ty) {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(args[0].span()),
+                                                    format!(
+                                                        "type mismatch in '{enum_name}::{field}(...)': expected '{expected_ty}', found '{actual_ty}'"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "unit variant '{enum_name}::{field}' takes no payload arguments"
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!("unknown enum variant '{enum_name}::{field}'"),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!(
+                            "unknown module or enum path '{}'",
+                            segments.join("::")
+                        ),
+                    );
+                    return;
+                }
                 if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
                     // Check enum payload constructor: `EnumName.Variant(val)`
                     if let Expr::Ident(enum_name, _) = object.as_ref() {
@@ -4258,6 +5248,40 @@ impl<'a> Auditor<'a> {
                 } else {
                     self.check_list_types_expr(callee, env);
                 }
+            }
+            Expr::Path { segments, span } => {
+                if segments.len() == 2 {
+                    let enum_name = &segments[0];
+                    let field = &segments[1];
+                    if let Some(&decl) = self.enums.get(enum_name) {
+                        if let Some(variant) = decl.variants.iter().find(|v| v.name == *field) {
+                            if let Some(pty) = &variant.payload {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "enum variant '{enum_name}::{field}' requires a payload of type '{pty}'"
+                                    ),
+                                );
+                            }
+                        } else {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!("unknown enum variant '{enum_name}::{field}'"),
+                            );
+                        }
+                        return;
+                    }
+                }
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    format!("unknown module or enum path '{}'", segments.join("::")),
+                );
             }
             Expr::FieldAccess {
                 object,
@@ -5312,6 +6336,17 @@ impl TypeEnv {
             Expr::BoolLit(_, _) | Expr::Alive { .. } => Some(Type::Bool),
             Expr::StringLit(_, _) => Some(Type::String),
             Expr::Ident(name, _) => self.lookup(name).map(|t| self.resolve_type(t)),
+            Expr::Path { segments, .. } => {
+                if segments.len() == 2
+                    && self
+                        .enum_variants
+                        .contains_key(&(segments[0].clone(), segments[1].clone()))
+                {
+                    Some(Type::Named(segments[0].clone()))
+                } else {
+                    None
+                }
+            }
             Expr::ListNew { elem_ty, .. } => {
                 elem_ty
                     .as_ref()
@@ -5416,6 +6451,17 @@ impl TypeEnv {
                     }
                     _ => self.fn_return_types.get(name).map(|t| self.resolve_type(t)),
                 },
+                Expr::Path { segments, .. } => {
+                    if segments.len() == 2
+                        && self
+                            .enum_variants
+                            .contains_key(&(segments[0].clone(), segments[1].clone()))
+                    {
+                        Some(Type::Named(segments[0].clone()))
+                    } else {
+                        None
+                    }
+                }
                 Expr::FieldAccess { object, field, .. } => {
                     if let Expr::Ident(name, _) = object.as_ref() {
                         if self
@@ -6317,6 +7363,7 @@ impl<'a> LivenessTracker<'a> {
             | Expr::FloatLit(_, _)
             | Expr::BoolLit(_, _)
             | Expr::StringLit(_, _)
+            | Expr::Path { .. }
             | Expr::ListNew { .. } => {}
         }
     }
@@ -6775,6 +7822,7 @@ fn collect_raw_calls_in_expr(expr: &Expr, calls: &mut Vec<(String, Span)>) {
         | Expr::BoolLit(_, _)
         | Expr::StringLit(_, _)
         | Expr::ListNew { .. }
+        | Expr::Path { .. }
         | Expr::Ident(_, _) => {}
     }
 }
@@ -7982,7 +9030,7 @@ mod tests {
             r#"
                 import "leaf.aware";
                 fn left_fn(x: Int) -> Int r [] w [] {
-                    return base_val(x) * 2;
+                    return leaf::base_val(x) * 2;
                 }
             "#,
         )
@@ -7992,7 +9040,7 @@ mod tests {
             r#"
                 import "leaf.aware";
                 fn right_fn(x: Int) -> Int r [] w [] {
-                    return base_val(x) + 3;
+                    return leaf::base_val(x) + 3;
                 }
             "#,
         )
@@ -8002,7 +9050,7 @@ mod tests {
             import "left.aware";
             import "right.aware";
             fn main() -> Int r [] w [] {
-                return left_fn(2) + right_fn(2);
+                return left::left_fn(2) + right::right_fn(2);
             }
         "#;
         fs::write(&main_path, main_src).unwrap();
@@ -8571,5 +9619,183 @@ mod tests {
                 .any(|e| e.message.contains("cannot compare enum")),
             "expected mismatched enum comparison error, got: {errs:?}"
         );
+    }
+
+    #[test]
+    fn namespaced_imports_enforce_prefixes_ceilings_collisions_and_strictest_diamond() {
+        let dir = std::env::temp_dir().join(format!("awarec_ns_imp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+
+        // 1. Valid pure + bounded r/w imports with prefixed fn/const/struct/enum calls
+        fs::write(
+            dir.join("math.aware"),
+            r#"
+                const OFFSET: Int = 10;
+                struct Pair { a: Int, b: Int }
+                fn helper(p: Pair) -> Int r [] w [] {
+                    return p.a + p.b + OFFSET;
+                }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("combat.aware"),
+            r#"
+                enum HitKind { Normal, Crit(Int) }
+                fn helper(id: Int, kind: HitKind) -> Int r [Health] w [Health] {
+                    match kind {
+                        HitKind::Normal => { Health[id].hp -= 5; },
+                        HitKind::Crit(dmg) => { Health[id].hp -= dmg; },
+                    }
+                    return Health[id].hp;
+                }
+            "#,
+        )
+        .unwrap();
+        let ok_main = dir.join("ok_main.aware");
+        let ok_src = r#"
+            import "math.aware";
+            import "combat.aware" r [Health] w [Health];
+
+            comp Health { hp: Int }
+
+            fn helper() -> Int r [] w [] { return 1; }
+
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 50;
+                let p: math::Pair = math::Pair { a: 2, b: 3 };
+                let dmg = math::helper(p) + helper();
+                return combat::helper(0, combat::HitKind::Crit(dmg));
+            }
+        "#;
+        fs::write(&ok_main, ok_src).unwrap();
+        audit_project_file(&ok_main, &parse(ok_src))
+            .expect("pure + bounded imports with filename:: prefixes should pass Stage 3");
+
+        // 2. Reject unprefixed call to imported symbol
+        let unprefixed_main = dir.join("unprefixed_main.aware");
+        let unprefixed_src = r#"
+            import "math.aware";
+            fn main() -> Int r [] w [] {
+                let p = math::Pair { a: 1, b: 2 };
+                return helper(p);
+            }
+        "#;
+        fs::write(&unprefixed_main, unprefixed_src).unwrap();
+        let errs = audit_project_file(&unprefixed_main, &parse(unprefixed_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("must be referenced with its module prefix 'math::helper'")
+            }),
+            "expected unprefixed import error, got: {errs:?}"
+        );
+
+        // 3. Reject ceiling violation (pure import calling a function that writes Health)
+        let bad_pure_main = dir.join("bad_pure.aware");
+        let bad_pure_src = r#"
+            import "combat.aware";
+            comp Health { hp: Int }
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 20;
+                return combat::helper(0, combat::HitKind::Normal);
+            }
+        "#;
+        fs::write(&bad_pure_main, bad_pure_src).unwrap();
+        let errs = audit_project_file(&bad_pure_main, &parse(bad_pure_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("combat.aware")
+                    && e.message.contains("helper")
+                    && e.message.contains("Health")
+                    && e.message.contains("exceeds the import ceiling")
+            }),
+            "expected pure import ceiling violation error, got: {errs:?}"
+        );
+
+        // 4. Reject colliding prefixes (a/utils.aware and b/utils.aware in same file)
+        fs::write(
+            dir.join("a").join("utils.aware"),
+            "fn val() -> Int r [] w [] { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b").join("utils.aware"),
+            "fn val() -> Int r [] w [] { return 2; }",
+        )
+        .unwrap();
+        let collide_main = dir.join("collide.aware");
+        let collide_src = r#"
+            import "a/utils.aware";
+            import "b/utils.aware";
+            fn main() -> Int r [] w [] {
+                return utils::val();
+            }
+        "#;
+        fs::write(&collide_main, collide_src).unwrap();
+        let errs = audit_project_file(&collide_main, &parse(collide_src)).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("colliding import module prefix 'utils'")),
+            "expected prefix collision error, got: {errs:?}"
+        );
+
+        // 5. Diamond import with differing ceilings: strictest ceiling (intersection) must be enforced
+        fs::write(
+            dir.join("shared_hp.aware"),
+            r#"
+                fn damage_hp(id: Int) -> Int r [Health] w [Health] {
+                    Health[id].hp -= 1;
+                    return Health[id].hp;
+                }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("wide_importer.aware"),
+            r#"
+                import "shared_hp.aware" r [Health] w [Health];
+                fn do_wide(id: Int) -> Int r [Health] w [Health] {
+                    return shared_hp::damage_hp(id);
+                }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("strict_importer.aware"),
+            r#"
+                import "shared_hp.aware" r [Health] w [];
+                fn do_strict(id: Int) -> Int r [Health] w [Health] {
+                    return shared_hp::damage_hp(id);
+                }
+            "#,
+        )
+        .unwrap();
+        let diamond_main = dir.join("diamond_cap.aware");
+        let diamond_src = r#"
+            import "wide_importer.aware" r [Health] w [Health];
+            import "strict_importer.aware" r [Health] w [Health];
+            comp Health { hp: Int }
+            fn main() -> Int r [Health] w [Health] {
+                Health[0].hp = 10;
+                return wide_importer::do_wide(0) + strict_importer::do_strict(0);
+            }
+        "#;
+        fs::write(&diamond_main, diamond_src).unwrap();
+        let errs = audit_project_file(&diamond_main, &parse(diamond_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("shared_hp.aware")
+                    && e.message.contains("damage_hp")
+                    && e.message.contains("writes 'Health'")
+                    && e.message.contains("exceeds the import ceiling w []")
+            }),
+            "expected strictest diamond ceiling rejection on write 'Health', got: {errs:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

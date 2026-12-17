@@ -274,6 +274,7 @@ fn expr_calls_any(expr: &Expr, symbols: &HashSet<String>) -> bool {
         | Expr::BoolLit(_, _)
         | Expr::StringLit(_, _)
         | Expr::Ident(_, _)
+        | Expr::Path { .. }
         | Expr::ListNew { .. } => false,
     }
 }
@@ -1758,6 +1759,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             | Expr::BoolLit(_, _)
             | Expr::StringLit(_, _)
             | Expr::Ident(_, _)
+            | Expr::Path { .. }
             | Expr::ListNew { elem_ty: None, .. } => {}
         }
     }
@@ -3017,6 +3019,21 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     Ok(format!("aware_v_{name}"))
                 }
             }
+            Expr::Path { segments, .. } => {
+                if segments.len() == 2 && self.enum_names.contains(&segments[0]) {
+                    Ok(format!(
+                        "((AwareEnum_{0}){{ .tag = AWARE_TAG_{0}_{1} }})",
+                        segments[0], segments[1]
+                    ))
+                } else {
+                    Err(CodegenError {
+                        message: format!(
+                            "unresolved qualified path '{}' in Stage 4 codegen",
+                            segments.join("::")
+                        ),
+                    })
+                }
+            }
             Expr::ListNew { elem_ty, .. } => match elem_ty {
                 Some(inner) => Ok(format!(
                     "aware_list_{}_new()",
@@ -3142,6 +3159,17 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 Ok(format!("({l} {sym} {r})"))
             }
             Expr::Call { callee, args, span } => {
+                // Enum payload constructors via `Enum::Variant(val)`
+                if let Expr::Path { segments, .. } = callee.as_ref() {
+                    if segments.len() == 2 && self.enum_names.contains(&segments[0]) {
+                        let name = &segments[0];
+                        let field = &segments[1];
+                        let val = self.emit_expr(&args[0])?;
+                        return Ok(format!(
+                            "((AwareEnum_{name}){{ .tag = AWARE_TAG_{name}_{field}, .payload = {{ .v_{field} = {val} }} }})"
+                        ));
+                    }
+                }
                 // Lease runtime intrinsics & enum payload constructors
                 if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
                     if let Expr::Ident(name, _) = object.as_ref() {
@@ -3571,6 +3599,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Expr::BoolLit(_, _) | Expr::Alive { .. } => Some(Type::Bool),
             Expr::StringLit(_, _) => Some(Type::String),
             Expr::Ident(name, _) => self.lookup_var_type(name).map(|t| self.resolve_type(t)),
+            Expr::Path { segments, .. } => {
+                if segments.len() == 2 && self.enum_names.contains(&segments[0]) {
+                    Some(Type::Named(segments[0].clone()))
+                } else {
+                    None
+                }
+            }
             Expr::ListNew { elem_ty, .. } => {
                 elem_ty
                     .as_ref()
@@ -3632,6 +3667,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     }
                     _ => self.fn_return_types.get(name).map(|t| self.resolve_type(t)),
                 },
+                Expr::Path { segments, .. } => {
+                    if segments.len() == 2 && self.enum_names.contains(&segments[0]) {
+                        Some(Type::Named(segments[0].clone()))
+                    } else {
+                        None
+                    }
+                }
                 Expr::FieldAccess { object, field, .. } => {
                     if let Expr::Ident(name, _) = object.as_ref() {
                         if self.enum_names.contains(name) {
@@ -4017,6 +4059,7 @@ fn collect_list_types_in_expr(
         | Expr::BoolLit(_, _)
         | Expr::StringLit(_, _)
         | Expr::Ident(_, _)
+        | Expr::Path { .. }
         | Expr::ListNew { elem_ty: None, .. } => {}
     }
 }
@@ -5402,6 +5445,108 @@ mod tests {
         assert!(
             stdout.contains("[aware] arr_bit_enum: 83"),
             "expected arr_bit_enum: 83, got:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_multifile_namespaced_imports_with_ceilings() {
+        let dir = env::temp_dir().join(format!("awarec_ns_codegen_e2e_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::create_dir_all(dir.join("systems")).unwrap();
+
+        fs::write(
+            dir.join("os_bridge").join("io.aware"),
+            r#"
+                extern fn aware_rt_log(tag: String, code: Int) -> Int;
+                fn os_log(tag: String, code: Int) -> Int {
+                    let rc: Int = aware_rt_log(tag, code);
+                    return rc;
+                }
+            "#,
+        )
+        .unwrap();
+        crate::audit::generate_bridge_lock(&dir).expect("bridge.lock should generate");
+
+        // Pure module `math.aware` defines `compute` and `Vec2`
+        fs::write(
+            dir.join("math.aware"),
+            r#"
+                const SCALE: Int = 2;
+                struct Vec2 { x: Int, y: Int }
+                fn compute(v: Vec2) -> Int r [] w [] {
+                    return (v.x + v.y) * SCALE;
+                }
+            "#,
+        )
+        .unwrap();
+
+        // Bounded module `systems/hud.aware` ALSO defines `compute` and `Vec2` (same names — zero collision!)
+        fs::write(
+            dir.join("systems").join("hud.aware"),
+            r#"
+                struct Vec2 { u: Int, v: Int }
+                enum Status { Ready, Boost(Int) }
+                fn compute(pos: Vec2, st: Status) -> Int r [Health] w [Health] {
+                    let bonus = pos.u + pos.v;
+                    match st {
+                        Status::Ready => { Health[0].hp += bonus; },
+                        Status::Boost(extra) => { Health[0].hp += bonus + extra; },
+                    }
+                    return Health[0].hp;
+                }
+            "#,
+        )
+        .unwrap();
+
+        let main_path = dir.join("main.aware");
+        let main_src = r#"
+            import "math.aware";
+            import "systems/hud.aware" r [Health] w [Health];
+
+            comp Health { hp: Int }
+
+            fn compute() -> Int r [] w [] { return 5; }
+
+            fn main() -> Int r [Health] w [Health, OsConsole] {
+                Health[0].hp = 10;
+                let mv = math::Vec2 { x: 3, y: 4 };
+                let hv = hud::Vec2 { u: 1, v: 2 };
+                // math::compute(3,4) = 14, local compute() = 5, hud::compute adds 1+2+19 = 22 -> Health[0].hp = 32
+                let boost = math::compute(mv) + compute();
+                let final_hp = hud::compute(hv, hud::Status::Boost(boost));
+                os_log("ns_import_hp", final_hp);
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, main_src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(main_src))
+            .expect("multi-file namespaced project should pass Stage 3");
+        let c_code = generate_c(
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("aware_fn_m1_math__compute"));
+        assert!(c_code.contains("aware_fn_m2_hud__compute"));
+        assert!(c_code.contains("aware_fn_compute"));
+
+        let bin_path = dir.join("ns_app");
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(run_out.status.success());
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("[aware] ns_import_hp: 32"),
+            "expected ns_import_hp: 32, got:\n{stdout}"
         );
     }
 }

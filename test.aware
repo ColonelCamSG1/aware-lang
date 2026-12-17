@@ -59,7 +59,7 @@ fn step_projectile(proj: Projectile, count: Int, dt: Float) -> Bool r [Position,
             Position[i].y = Position[i].y + proj.vy * dt;
             i += 1;
         }
-        proj.vx = apply_drag(proj.vx, 0.98);
+        proj.vx = game_math::apply_drag(proj.vx, 0.98);
         hit = proj.damage > 0;
         os_log("projectile_live_damage", proj.damage);
     } else {
@@ -173,7 +173,7 @@ fn main() -> Int r [Position, Health, Projectile, OsFs, OsProc] w [Position, Hea
 
     // Award a +10 bonus using helper imported from game_math.aware
     if (event_scores.len() > 0) {
-        event_scores.set(0, compute_bonus_score(event_scores.get(0), 10));
+        event_scores.set(0, game_math::compute_bonus_score(event_scores.get(0), 10));
     }
 
     // Iterate dynamic List<Int> to sum event scores and inspect surviving entity IDs
