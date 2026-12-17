@@ -37,6 +37,18 @@ void aware_sdl_display_draw_line(
     int64_t green,
     int64_t blue
 );
+void aware_sdl_display_begin_lines(void);
+void aware_sdl_display_push_line(
+    int64_t x1,
+    int64_t y1,
+    int64_t x2,
+    int64_t y2,
+    int64_t red,
+    int64_t green,
+    int64_t blue,
+    int64_t alpha
+);
+void aware_sdl_display_flush_lines(void);
 void aware_sdl_display_draw_filled_triangle(
     int64_t x1,
     int64_t y1,

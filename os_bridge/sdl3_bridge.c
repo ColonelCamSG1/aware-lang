@@ -22,12 +22,27 @@
 #endif
 #define AWARE_SDL_TRI_BATCH_MAX_VERTS (AWARE_SDL_TRI_BATCH_MAX_TRIS * 3)
 
+#ifndef AWARE_SDL_LINE_BATCH_MAX_SEGS
+#define AWARE_SDL_LINE_BATCH_MAX_SEGS 16384
+#endif
+#define AWARE_SDL_LINE_BATCH_MAX_PTS (AWARE_SDL_LINE_BATCH_MAX_SEGS * 2)
+
 static SDL_Window *g_window = NULL;
 static SDL_Renderer *g_renderer = NULL;
 static SDL_Texture *g_textures[AWARE_SDL_MAX_TEXTURES];
 static SDL_Vertex g_tri_batch_verts[AWARE_SDL_TRI_BATCH_MAX_VERTS];
 static int g_tri_batch_count = 0;
 static SDL_BlendMode g_tri_batch_mode = SDL_BLENDMODE_NONE;
+static SDL_FPoint g_line_batch_pts[AWARE_SDL_LINE_BATCH_MAX_PTS];
+static int g_line_run_starts[AWARE_SDL_LINE_BATCH_MAX_SEGS];
+static int g_line_run_lens[AWARE_SDL_LINE_BATCH_MAX_SEGS];
+static int g_line_batch_pts_count = 0;
+static int g_line_run_count = 0;
+static Uint8 g_line_batch_r = 0u;
+static Uint8 g_line_batch_g = 0u;
+static Uint8 g_line_batch_b = 0u;
+static Uint8 g_line_batch_a = 255u;
+static SDL_BlendMode g_line_batch_mode = SDL_BLENDMODE_NONE;
 static SDL_AudioStream *g_beep_stream = NULL;
 static SDL_AudioStream *g_wav_stream = NULL;
 static bool g_quit_requested = false;
@@ -106,6 +121,27 @@ static void flush_tri_batch_internal(void) {
     g_tri_batch_count = 0;
 }
 
+static void flush_line_batch_internal(void) {
+    if (g_renderer == NULL || g_line_run_count <= 0) {
+        g_line_batch_pts_count = 0;
+        g_line_run_count = 0;
+        return;
+    }
+    set_blend_mode_cached(g_line_batch_mode);
+    SDL_SetRenderDrawColor(
+        g_renderer,
+        g_line_batch_r,
+        g_line_batch_g,
+        g_line_batch_b,
+        g_line_batch_a
+    );
+    for (int i = 0; i < g_line_run_count; ++i) {
+        SDL_RenderLines(g_renderer, &g_line_batch_pts[g_line_run_starts[i]], g_line_run_lens[i]);
+    }
+    g_line_batch_pts_count = 0;
+    g_line_run_count = 0;
+}
+
 static void destroy_all_textures(void) {
     for (int i = 0; i < AWARE_SDL_MAX_TEXTURES; ++i) {
         if (g_textures[i] != NULL) {
@@ -158,6 +194,9 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
     g_blend_mode = SDL_BLENDMODE_NONE;
     g_tri_batch_count = 0;
     g_tri_batch_mode = SDL_BLENDMODE_NONE;
+    g_line_batch_pts_count = 0;
+    g_line_run_count = 0;
+    g_line_batch_mode = SDL_BLENDMODE_NONE;
     g_quit_requested = false;
     g_last_delta_ns = SDL_GetTicksNS();
     g_has_delta_stamp = false;
@@ -169,6 +208,8 @@ void aware_sdl_display_clear(int64_t red, int64_t green, int64_t blue) {
         return;
     }
     g_tri_batch_count = 0;
+    g_line_batch_pts_count = 0;
+    g_line_run_count = 0;
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderClear(g_renderer);
 }
@@ -210,6 +251,87 @@ void aware_sdl_display_draw_line(
     set_blend_mode_cached(SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderLine(g_renderer, (float)x1, (float)y1, (float)x2, (float)y2);
+}
+
+void aware_sdl_display_begin_lines(void) {
+    g_line_batch_pts_count = 0;
+    g_line_run_count = 0;
+}
+
+void aware_sdl_display_push_line(
+    int64_t x1,
+    int64_t y1,
+    int64_t x2,
+    int64_t y2,
+    int64_t red,
+    int64_t green,
+    int64_t blue,
+    int64_t alpha
+) {
+    if (g_renderer == NULL) {
+        return;
+    }
+    Uint8 r_u8 = clamp_u8(red);
+    Uint8 g_u8 = clamp_u8(green);
+    Uint8 b_u8 = clamp_u8(blue);
+    Uint8 a_u8 = clamp_u8(alpha);
+    SDL_BlendMode mode = (a_u8 < 255u) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE;
+
+    float fx1 = (float)x1;
+    float fy1 = (float)y1;
+    float fx2 = (float)x2;
+    float fy2 = (float)y2;
+
+    bool state_changed = (g_line_run_count > 0) &&
+        (g_line_batch_mode != mode ||
+         g_line_batch_r != r_u8 ||
+         g_line_batch_g != g_u8 ||
+         g_line_batch_b != b_u8 ||
+         g_line_batch_a != a_u8);
+
+    bool can_extend = (!state_changed) &&
+        (g_line_run_count > 0) &&
+        (g_line_batch_pts_count > 0) &&
+        (g_line_batch_pts[g_line_batch_pts_count - 1].x == fx1) &&
+        (g_line_batch_pts[g_line_batch_pts_count - 1].y == fy1);
+
+    int pts_needed = can_extend ? 1 : 2;
+    int runs_needed = can_extend ? 0 : 1;
+
+    if (state_changed ||
+        (g_line_batch_pts_count + pts_needed > AWARE_SDL_LINE_BATCH_MAX_PTS) ||
+        (g_line_run_count + runs_needed > AWARE_SDL_LINE_BATCH_MAX_SEGS)) {
+        flush_line_batch_internal();
+        can_extend = false;
+    }
+
+    if (g_line_run_count == 0) {
+        g_line_batch_r = r_u8;
+        g_line_batch_g = g_u8;
+        g_line_batch_b = b_u8;
+        g_line_batch_a = a_u8;
+        g_line_batch_mode = mode;
+    }
+
+    if (can_extend) {
+        g_line_batch_pts[g_line_batch_pts_count].x = fx2;
+        g_line_batch_pts[g_line_batch_pts_count].y = fy2;
+        g_line_batch_pts_count += 1;
+        g_line_run_lens[g_line_run_count - 1] += 1;
+    } else {
+        g_line_run_starts[g_line_run_count] = g_line_batch_pts_count;
+        g_line_run_lens[g_line_run_count] = 2;
+        g_line_run_count += 1;
+        g_line_batch_pts[g_line_batch_pts_count].x = fx1;
+        g_line_batch_pts[g_line_batch_pts_count].y = fy1;
+        g_line_batch_pts[g_line_batch_pts_count + 1].x = fx2;
+        g_line_batch_pts[g_line_batch_pts_count + 1].y = fy2;
+        g_line_batch_pts_count += 2;
+    }
+}
+
+void aware_sdl_display_flush_lines(void) {
+    flush_line_batch_internal();
 }
 
 void aware_sdl_display_draw_filled_triangle(
@@ -423,6 +545,9 @@ void aware_sdl_display_present(void) {
     if (g_tri_batch_count > 0) {
         flush_tri_batch_internal();
     }
+    if (g_line_run_count > 0) {
+        flush_line_batch_internal();
+    }
     SDL_RenderPresent(g_renderer);
     if (!g_vsync_enabled && !g_headless_uncapped) {
         SDL_Delay(16u);
@@ -456,6 +581,9 @@ void aware_sdl_display_close(void) {
     g_blend_mode = SDL_BLENDMODE_NONE;
     g_tri_batch_count = 0;
     g_tri_batch_mode = SDL_BLENDMODE_NONE;
+    g_line_batch_pts_count = 0;
+    g_line_run_count = 0;
+    g_line_batch_mode = SDL_BLENDMODE_NONE;
     g_last_delta_ns = 0u;
     g_has_delta_stamp = false;
     SDL_Quit();

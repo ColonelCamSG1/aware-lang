@@ -508,9 +508,11 @@ pub fn check_sdl3_available(
         }
     }
 
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let pid = process::id();
-    let probe_c = env::temp_dir().join(format!("awarec_sdl3_probe_{pid}.c"));
-    let probe_out = env::temp_dir().join(format!("awarec_sdl3_probe_{pid}.out"));
+    let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe_c = env::temp_dir().join(format!("awarec_sdl3_probe_{pid}_{seq}.c"));
+    let probe_out = env::temp_dir().join(format!("awarec_sdl3_probe_{pid}_{seq}.out"));
     let probe_src = "#include <SDL3/SDL.h>\nint main(void) { (void)SDL_GetVersion(); return 0; }\n";
     fs::write(&probe_c, probe_src).map_err(|err| CodegenError {
         message: format!("failed to write SDL3 dependency probe: {err}"),
@@ -3026,6 +3028,157 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 "    aware_file_write_bytes(path, list.data, list.len, file, line);"
             );
             let _ = writeln!(self.out, "}}\n");
+            self.out.push_str(
+                r#"static inline AwareList_Int aware_file_read_bytes(AwareString path, const char *file, int line) {
+    char stack_path[1024];
+    char *heap_path = NULL;
+    char *cpath = stack_path;
+    if (path.len >= sizeof(stack_path)) {
+        heap_path = (char *)malloc(path.len + 1u);
+        if (heap_path == NULL) {
+            fprintf(
+                stderr,
+                "aware file_read_bytes allocation failed at %s:%d: out of memory requesting %zu bytes for path\n",
+                file,
+                line,
+                path.len + 1u
+            );
+            fflush(stderr);
+            exit(1);
+        }
+        cpath = heap_path;
+    }
+    if (path.len > 0u) {
+        memcpy(cpath, path.ptr, path.len);
+    }
+    cpath[path.len] = '\0';
+
+    FILE *fp = fopen(cpath, "rb");
+    if (fp == NULL) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read_bytes error at %s:%d: failed to open '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        free(heap_path);
+        exit(1);
+    }
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read_bytes error at %s:%d: failed to seek '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        fclose(fp);
+        free(heap_path);
+        exit(1);
+    }
+    long sz = ftell(fp);
+    if (sz < 0L) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read_bytes error at %s:%d: failed to determine size of '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        fclose(fp);
+        free(heap_path);
+        exit(1);
+    }
+    if (fseek(fp, 0L, SEEK_SET) != 0) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read_bytes error at %s:%d: failed to rewind '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        fclose(fp);
+        free(heap_path);
+        exit(1);
+    }
+    size_t byte_len = (size_t)sz;
+    AwareList_Int out = aware_list_Int_new();
+    if (byte_len > 0u) {
+        unsigned char *raw = (unsigned char *)malloc(byte_len);
+        if (raw == NULL) {
+            fprintf(
+                stderr,
+                "aware file_read_bytes allocation failed at %s:%d: out of memory requesting %zu bytes\n",
+                file,
+                line,
+                byte_len
+            );
+            fflush(stderr);
+            fclose(fp);
+            free(heap_path);
+            exit(1);
+        }
+        size_t nread = fread(raw, 1u, byte_len, fp);
+        if (nread != byte_len && ferror(fp)) {
+            int err = errno;
+            fprintf(
+                stderr,
+                "aware file_read_bytes error at %s:%d: failed to read '%s': %s\n",
+                file,
+                line,
+                cpath,
+                strerror(err)
+            );
+            fflush(stderr);
+            free(raw);
+            fclose(fp);
+            free(heap_path);
+            exit(1);
+        }
+        if (nread > 0u) {
+            out.data = (int64_t *)malloc(nread * sizeof(int64_t));
+            if (out.data == NULL) {
+                fprintf(
+                    stderr,
+                    "aware file_read_bytes allocation failed at %s:%d: out of memory requesting %zu bytes\n",
+                    file,
+                    line,
+                    nread * sizeof(int64_t)
+                );
+                fflush(stderr);
+                free(raw);
+                fclose(fp);
+                free(heap_path);
+                exit(1);
+            }
+            for (size_t i = 0u; i < nread; ++i) {
+                out.data[i] = (int64_t)raw[i];
+            }
+            out.len = nread;
+            out.cap = nread;
+        }
+        free(raw);
+    }
+    fclose(fp);
+    free(heap_path);
+    return out;
+}
+
+"#,
+            );
         }
     }
 
@@ -4423,6 +4576,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             span.line
                         ));
                     }
+                    if name == "file_read_bytes" {
+                        let a0 = self.emit_expr_as_aware_string(&args[0])?;
+                        return Ok(format!(
+                            "aware_file_read_bytes({a0}, {src_file_c}, {})",
+                            span.line
+                        ));
+                    }
                     if name == "file_write" {
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
                         let a1 = self.emit_expr_as_aware_string(&args[1])?;
@@ -5137,6 +5297,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     "int_to_str" | "float_to_str" | "float_to_str_fixed" | "file_read" => {
                         Some(Type::String)
                     }
+                    "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
                     "str_to_int" => Some(Type::Int),
                     "file_write" | "file_write_bytes" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
@@ -5534,6 +5695,16 @@ fn collect_list_types_in_expr(
             collect_list_types_in_expr(right, const_int_values, seen, out);
         }
         Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if name == "file_read_bytes" {
+                    register_list_type(
+                        &Type::List(Box::new(Type::Int)),
+                        const_int_values,
+                        seen,
+                        out,
+                    );
+                }
+            }
             collect_list_types_in_expr(callee, const_int_values, seen, out);
             for arg in args {
                 collect_list_types_in_expr(arg, const_int_values, seen, out);
@@ -8746,6 +8917,346 @@ mod tests {
         assert!(
             run_out.status.success(),
             "headless SDL3 batched triangle binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_disjoint_field_in_inout_zero_warnings() {
+        let src = r#"
+            struct ScreenTri {
+                id: Int,
+                depth: Float,
+            }
+
+            struct Frame {
+                order: [Int; 4],
+                tris: [ScreenTri; 4],
+            }
+
+            fn sort_tri_indices(inout order: [Int], in tris: [ScreenTri], count: Int) -> Void r [] w [] {
+                for i in 0..count {
+                    for j in (i + 1)..count {
+                        let a = order[i];
+                        let b = order[j];
+                        if (tris[b].depth > tris[a].depth) {
+                            order[i] = b;
+                            order[j] = a;
+                        }
+                    }
+                }
+            }
+
+            fn main() -> Int r [] w [OsConsole] {
+                let mut f = Frame {
+                    order: [0, 1, 2, 3],
+                    tris: [
+                        ScreenTri { id: 10, depth: 2.5 },
+                        ScreenTri { id: 20, depth: 9.0 },
+                        ScreenTri { id: 30, depth: 1.0 },
+                        ScreenTri { id: 40, depth: 5.5 },
+                    ],
+                };
+                sort_tri_indices(f.order, f.tris, 4);
+                os_log("first_id", f.tris[f.order[0]].id);
+                os_log("second_id", f.tris[f.order[1]].id);
+                os_log("third_id", f.tris[f.order[2]].id);
+                os_log("fourth_id", f.tris[f.order[3]].id);
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("disjoint.aware", &program, Some(&lock), &bridge)
+            .expect("disjoint field in/inout program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "disjoint.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_disjoint_{}",
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            extra_link_flags: vec!["-Werror".to_string()],
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("disjoint field in/inout C11 must compile with zero warnings (-Werror)");
+
+        let run_out = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] first_id: 20"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] second_id: 40"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] third_id: 10"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] fourth_id: 30"), "got:\n{stdout}");
+    }
+
+    #[test]
+    fn compiles_and_executes_file_read_bytes_roundtrip_and_missing_file_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_file_read_bytes_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin_file = dir.join("sample.wav");
+        let missing_file = dir.join("does_not_exist.bin");
+
+        let src = format!(
+            r#"
+            fn main() -> Int r [OsFs] w [OsFs, OsConsole] {{
+                // Mini binary header + embedded 0x00 and 0xFF bytes
+                let payload = [82, 73, 70, 70, 0, 0, 255, 128, 0, 42, 255];
+                file_write_bytes("{bin_file}", payload);
+                let raw = file_read_bytes("{bin_file}");
+                os_log("len", raw.len());
+                os_log("b0", raw.get(0));
+                os_log("b4", raw.get(4));
+                os_log("b5", raw.get(5));
+                os_log("b6", raw.get(6));
+                os_log("b7", raw.get(7));
+                os_log("b8", raw.get(8));
+                os_log("b9", raw.get(9));
+                os_log("b10", raw.get(10));
+                return 0;
+            }}
+        "#,
+            bin_file = bin_file.display()
+        );
+
+        let program = parse(&src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("read_bytes.aware", &program, Some(&lock), &bridge)
+            .expect("file_read_bytes round-trip program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "read_bytes.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let exe_path = dir.join("read_bytes_ok");
+        let opts = BuildOptions {
+            extra_link_flags: vec!["-Werror".to_string()],
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &exe_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("file_read_bytes C11 must compile with zero warnings (-Werror)");
+
+        let run_out = Command::new(&exe_path).output().unwrap();
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] len: 11"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b0: 82"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b4: 0"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b5: 0"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b6: 255"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b7: 128"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b8: 0"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b9: 42"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] b10: 255"), "got:\n{stdout}");
+
+        // Verify loud failure with accurate file:line on missing file
+        let miss_src = format!(
+            r#"
+            fn main() -> Int r [OsFs] w [] {{
+                let raw = file_read_bytes("{missing}");
+                return raw.len();
+            }}
+        "#,
+            missing = missing_file.display()
+        );
+        let miss_prog = parse(&miss_src);
+        audit_in_memory("missing_bytes.aware", &miss_prog, None, &[])
+            .expect("missing-file test program should pass Stage 3");
+        let miss_c = generate_c_with_file(
+            "missing_bytes.aware",
+            &miss_prog,
+            &[],
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("missing-file codegen should succeed");
+        let miss_exe = dir.join("read_bytes_missing");
+        compile_c_to_binary_with_options(
+            &miss_c,
+            &miss_exe,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("missing-file C11 must compile cleanly");
+
+        let miss_out = Command::new(&miss_exe).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !miss_out.status.success(),
+            "file_read_bytes on missing file must exit non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&miss_out.stderr);
+        assert!(
+            stderr.contains("aware file_read_bytes error")
+                && stderr.contains("missing_bytes.aware:")
+                && stderr.contains("does_not_exist.bin"),
+            "expected loud file_read_bytes error with file:line and path, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn sdl3_batched_lines_compile_cleanly_and_run_headless() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = match find_c_compiler(TargetPlatform::LinuxX86_64) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[project_root.join("os_bridge")],
+            &["-lSDL3".to_string()],
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_sdl3_line_batch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(
+            dir.join("os_bridge/io.aware"),
+            include_str!("../os_bridge/io.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/fs.aware"),
+            include_str!("../os_bridge/fs.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.h"),
+            include_str!("../os_bridge/sdl3_bridge.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.c"),
+            include_str!("../os_bridge/sdl3_bridge.c"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        let main_path = dir.join("main.aware");
+        let src = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [Input] w [Display] {
+                let ok = display_open("Line Batch Test", 320, 200);
+                if (ok == 0) {
+                    return 1;
+                }
+                for frame in 0..5 {
+                    let quit = input_poll();
+                    if (quit == 1) {
+                        break;
+                    }
+                    display_clear(8, 10, 14);
+                    display_begin_lines();
+                    // Connected polyline strip (coalesced into one SDL_RenderLines call)
+                    display_push_line(10, 10, 100, 10, 255, 220, 80, 255);
+                    display_push_line(100, 10, 100, 80, 255, 220, 80, 255);
+                    display_push_line(100, 80, 10, 10, 255, 220, 80, 255);
+                    // Disconnected same-color segments + alpha-blended color transition
+                    for i in 0..24 {
+                        let y = 90 + (i * 4) + frame;
+                        display_push_line(10, y, 300, y, 80, 200, 255, 160);
+                    }
+                    display_flush_lines();
+                    // Verify legacy single-line API remains backwards compatible.
+                    display_draw_line(0, 0, 319, 199, 255, 255, 255);
+                    display_present();
+                }
+                display_close();
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(src))
+            .expect("SDL3 batched line program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "main.aware",
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("SDL3 batched line codegen should succeed");
+
+        let bin_path = dir.join("line_batch_test");
+        let opts = BuildOptions {
+            extra_c_sources: vec![dir.join("os_bridge/sdl3_bridge.c")],
+            extra_include_dirs: vec![dir.join("os_bridge")],
+            extra_link_flags: vec!["-lSDL3".to_string(), "-Werror".to_string()],
+            requires_sdl3: true,
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("SDL3 batched line build must compile cleanly against -lSDL3 with -Werror");
+
+        let run_out = Command::new(&bin_path)
+            .env("SDL_VIDEODRIVER", "dummy")
+            .output()
+            .expect("failed to execute headless SDL3 batched line binary");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            run_out.status.success(),
+            "headless SDL3 batched line binary failed: stderr={}",
             String::from_utf8_lossy(&run_out.stderr)
         );
     }

@@ -1752,6 +1752,7 @@ fn is_builtin_pure_fn(name: &str) -> bool {
             | "float_to_str_fixed"
             | "str_to_int"
             | "file_read"
+            | "file_read_bytes"
             | "file_write"
             | "file_write_bytes"
             | "sqrt"
@@ -2513,9 +2514,13 @@ impl<'a> Auditor<'a> {
                 .insert(name.clone(), exp.writes.iter().cloned().collect());
         }
 
-        // Seed built-in OS filesystem contracts for `file_read` (r [OsFs]) and `file_write` / `file_write_bytes` (w [OsFs]).
+        // Seed built-in OS filesystem contracts for `file_read` / `file_read_bytes` (r [OsFs]) and `file_write` / `file_write_bytes` (w [OsFs]).
         self.effective_reads
             .entry("file_read".to_string())
+            .or_default()
+            .insert("OsFs".to_string());
+        self.effective_reads
+            .entry("file_read_bytes".to_string())
             .or_default()
             .insert("OsFs".to_string());
         self.effective_writes
@@ -5655,14 +5660,14 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
-                        "file_read" => {
+                        "file_read" | "file_read_bytes" => {
                             if args.len() != 1 {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
                                     Some(*span),
                                     format!(
-                                        "'file_read' expects 1 argument (path: String), found {}",
+                                        "'{fn_name}' expects 1 argument (path: String), found {}",
                                         args.len()
                                     ),
                                 );
@@ -5673,7 +5678,7 @@ impl<'a> Auditor<'a> {
                                         self.source_path.clone(),
                                         Some(args[0].span()),
                                         format!(
-                                            "type mismatch in 'file_read(...)': expected 'String' or 'Str<N>', found '{t}'"
+                                            "type mismatch in '{fn_name}(...)': expected 'String' or 'Str<N>', found '{t}'"
                                         ),
                                     );
                                 }
@@ -6918,43 +6923,49 @@ impl<'a> Auditor<'a> {
                 if let Expr::Ident(callee_name, _) = callee.as_ref() {
                     if let Some(callee_decl) = self.fn_decls.get(callee_name).copied() {
                         let callee_disp = self.display_fn_name(callee_name);
-                        let mut seen_in: HashSet<String> = HashSet::new();
-                        let mut seen_inout: HashSet<String> = HashSet::new();
+                        let mut seen_in: Vec<PlacePath> = Vec::new();
+                        let mut seen_inout: Vec<PlacePath> = Vec::new();
 
                         for (param, arg) in callee_decl.params.iter().zip(args.iter()) {
                             match param.mode {
                                 ParamMode::Value => {}
                                 ParamMode::In => {
-                                    if is_local_place_expr(arg) {
-                                        if let Some(root) = root_ident_name(arg) {
-                                            if locals.iter().rev().any(|s| s.contains_key(root)) {
-                                                if seen_inout.contains(root) {
-                                                    self.push_error(
-                                                        AuditRule::TypeSafety,
-                                                        self.source_path.clone(),
-                                                        Some(arg.span()),
-                                                        format!(
-                                                            "aliasing error in call to '{callee_disp}': variable '{root}' cannot be passed as both 'in' and 'inout' in the same call"
-                                                        ),
-                                                    );
-                                                }
-                                                seen_in.insert(root.to_string());
+                                    if let Some(path) =
+                                        extract_place_path(arg, &self.const_int_values)
+                                    {
+                                        if locals
+                                            .iter()
+                                            .rev()
+                                            .any(|s| s.contains_key(&path.root))
+                                        {
+                                            if let Some(prev) = seen_inout
+                                                .iter()
+                                                .find(|p| place_paths_overlap(p, &path))
+                                            {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    format!(
+                                                        "aliasing error in call to '{callee_disp}': '{}' overlaps '{}' and cannot be passed as both 'in' and 'inout' in the same call",
+                                                        path.display(),
+                                                        prev.display()
+                                                    ),
+                                                );
                                             }
+                                            seen_in.push(path);
                                         }
                                     }
                                 }
                                 ParamMode::InOut => {
-                                    let place_root = if is_local_place_expr(arg) {
-                                        root_ident_name(arg)
-                                    } else {
-                                        None
-                                    };
-                                    let binding = place_root.and_then(|root| {
+                                    let place_path =
+                                        extract_place_path(arg, &self.const_int_values);
+                                    let binding = place_path.as_ref().and_then(|path| {
                                         locals
                                             .iter()
                                             .rev()
-                                            .find_map(|s| s.get(root))
-                                            .map(|b| (root, b.clone()))
+                                            .find_map(|s| s.get(&path.root))
+                                            .map(|b| (path.clone(), b.clone()))
                                     });
                                     match binding {
                                         None => {
@@ -6968,7 +6979,8 @@ impl<'a> Auditor<'a> {
                                                 ),
                                             );
                                         }
-                                        Some((root, b)) => {
+                                        Some((path, b)) => {
+                                            let root = &path.root;
                                             if !b.mutable {
                                                 let msg = if b.param_mode == ParamMode::In {
                                                     format!(
@@ -6993,26 +7005,36 @@ impl<'a> Auditor<'a> {
                                                     msg,
                                                 );
                                             }
-                                            if seen_inout.contains(root) {
+                                            if let Some(prev) = seen_inout
+                                                .iter()
+                                                .find(|p| place_paths_overlap(p, &path))
+                                            {
                                                 self.push_error(
                                                     AuditRule::TypeSafety,
                                                     self.source_path.clone(),
                                                     Some(arg.span()),
                                                     format!(
-                                                        "aliasing error in call to '{callee_disp}': variable '{root}' cannot be passed to multiple 'inout' parameters in the same call"
+                                                        "aliasing error in call to '{callee_disp}': '{}' overlaps '{}' and cannot be passed to multiple 'inout' parameters in the same call",
+                                                        path.display(),
+                                                        prev.display()
                                                     ),
                                                 );
-                                            } else if seen_in.contains(root) {
+                                            } else if let Some(prev) = seen_in
+                                                .iter()
+                                                .find(|p| place_paths_overlap(p, &path))
+                                            {
                                                 self.push_error(
                                                     AuditRule::TypeSafety,
                                                     self.source_path.clone(),
                                                     Some(arg.span()),
                                                     format!(
-                                                        "aliasing error in call to '{callee_disp}': variable '{root}' cannot be passed as both 'in' and 'inout' in the same call"
+                                                        "aliasing error in call to '{callee_disp}': '{}' overlaps '{}' and cannot be passed as both 'in' and 'inout' in the same call",
+                                                        path.display(),
+                                                        prev.display()
                                                     ),
                                                 );
                                             }
-                                            seen_inout.insert(root.to_string());
+                                            seen_inout.push(path);
                                         }
                                     }
                                 }
@@ -7976,14 +7998,101 @@ struct LocalBinding {
     ty: Option<Type>,
 }
 
-fn is_local_place_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Ident(_, _) => true,
-        Expr::FieldAccess { object, .. } | Expr::Index { object, .. } => {
-            is_local_place_expr(object)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlaceStep {
+    Field(String),
+    ConstIndex(i64),
+    DynamicIndex,
+}
+
+#[derive(Debug, Clone)]
+struct PlacePath {
+    root: String,
+    steps: Vec<PlaceStep>,
+}
+
+impl PlacePath {
+    fn display(&self) -> String {
+        let mut out = self.root.clone();
+        for step in &self.steps {
+            match step {
+                PlaceStep::Field(f) => {
+                    out.push('.');
+                    out.push_str(f);
+                }
+                PlaceStep::ConstIndex(i) => {
+                    out.push('[');
+                    out.push_str(&i.to_string());
+                    out.push(']');
+                }
+                PlaceStep::DynamicIndex => {
+                    out.push_str("[...]");
+                }
+            }
         }
-        _ => false,
+        out
     }
+}
+
+fn extract_place_path(
+    expr: &Expr,
+    const_int_values: &HashMap<String, i64>,
+) -> Option<PlacePath> {
+    match expr {
+        Expr::Ident(name, _) => Some(PlacePath {
+            root: name.clone(),
+            steps: Vec::new(),
+        }),
+        Expr::FieldAccess { object, field, .. } => {
+            let mut p = extract_place_path(object, const_int_values)?;
+            p.steps.push(PlaceStep::Field(field.clone()));
+            Some(p)
+        }
+        Expr::Index { object, index, .. } => {
+            let mut p = extract_place_path(object, const_int_values)?;
+            let step = match index.as_ref() {
+                Expr::IntLit(v, _) => PlaceStep::ConstIndex(*v),
+                Expr::Ident(c, _) => match const_int_values.get(c) {
+                    Some(&v) => PlaceStep::ConstIndex(v),
+                    None => PlaceStep::DynamicIndex,
+                },
+                _ => PlaceStep::DynamicIndex,
+            };
+            p.steps.push(step);
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if two local place paths may refer to overlapping memory.
+/// Disjoint struct fields (e.g. `f.order` vs `f.tris`) and distinct constant
+/// indices (e.g. `arr[0]` vs `arr[1]`) return `false`; identical paths,
+/// parent/child prefixes (`f` vs `f.a`), and dynamic indices (`arr[i]` vs
+/// `arr[j]`) conservatively return `true`.
+fn place_paths_overlap(a: &PlacePath, b: &PlacePath) -> bool {
+    if a.root != b.root {
+        return false;
+    }
+    for (sa, sb) in a.steps.iter().zip(b.steps.iter()) {
+        match (sa, sb) {
+            (PlaceStep::Field(fa), PlaceStep::Field(fb)) => {
+                if fa != fb {
+                    return false;
+                }
+            }
+            (PlaceStep::ConstIndex(ia), PlaceStep::ConstIndex(ib)) => {
+                if ia != ib {
+                    return false;
+                }
+            }
+            (PlaceStep::DynamicIndex, _) | (_, PlaceStep::DynamicIndex) => {
+                return true;
+            }
+            _ => return true,
+        }
+    }
+    true
 }
 
 fn collect_user_type_deps(
@@ -8280,6 +8389,7 @@ impl TypeEnv {
                     "int_to_str" | "float_to_str" | "float_to_str_fixed" | "file_read" => {
                         Some(Type::String)
                     }
+                    "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
                     "str_to_int" => Some(Type::Int),
                     "file_write" | "file_write_bytes" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
@@ -12890,5 +13000,167 @@ mod tests {
             }),
             "expected slice element type mismatch error, got: {errs:?}"
         );
+    }
+
+    #[test]
+    fn disjoint_field_aliasing_and_file_read_bytes_audit_rules() {
+        // 1. Valid: disjoint struct fields (`f.order` as inout, `f.tris` as in) and
+        //    distinct constant array indices (`arr[0]` as inout, `arr[1]` as in).
+        let valid_disjoint = r#"
+            struct ScreenTri {
+                depth: Float,
+            }
+
+            struct Frame {
+                order: [Int; 4],
+                tris: [ScreenTri; 4],
+            }
+
+            fn sort_tri_indices(inout order: [Int], in tris: [ScreenTri], count: Int) -> Void r [] w [] {
+                for i in 0..count {
+                    for j in (i + 1)..count {
+                        let a = order[i];
+                        let b = order[j];
+                        if (tris[b].depth > tris[a].depth) {
+                            order[i] = b;
+                            order[j] = a;
+                        }
+                    }
+                }
+            }
+
+            fn copy_depth(inout dst: ScreenTri, in src: ScreenTri) -> Void r [] w [] {
+                dst.depth = src.depth;
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut f = Frame {
+                    order: [0, 1, 2, 3],
+                    tris: [
+                        ScreenTri { depth: 1.0 },
+                        ScreenTri { depth: 4.0 },
+                        ScreenTri { depth: 2.0 },
+                        ScreenTri { depth: 3.0 },
+                    ],
+                };
+                sort_tri_indices(f.order, f.tris, 4);
+                copy_depth(f.tris[0], f.tris[1]);
+                return f.order[0] + (f.tris[0].depth as Int);
+            }
+        "#;
+        audit_in_memory("game/disjoint_ok.aware", &parse(valid_disjoint), None, &[])
+            .expect("disjoint struct fields and distinct const indices should pass Stage 3");
+
+        // 2. Reject overlapping paths: same field twice (`f.a, f.a`), parent + child (`f, f.a`),
+        //    and dynamic array indices (`arr[i], arr[j]`).
+        let overlapping_cases = r#"
+            struct Pair {
+                a: [Int; 2],
+                b: [Int; 2],
+            }
+
+            fn touch_two(inout x: [Int], in y: [Int]) -> Void r [] w [] {
+                x[0] += y[0];
+            }
+
+            fn touch_whole_and_field(inout p: Pair, in a: [Int]) -> Void r [] w [] {
+                p.b[0] += a[0];
+            }
+
+            struct Cell {
+                v: Int,
+            }
+
+            fn add_cells(inout dst: Cell, in src: Cell) -> Void r [] w [] {
+                dst.v += src.v;
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut p = Pair { a: [1, 2], b: [3, 4] };
+                touch_two(p.a, p.a);
+                touch_whole_and_field(p, p.a);
+                let mut cells = [Cell { v: 1 }, Cell { v: 2 }];
+                let i = 0;
+                let j = 1;
+                add_cells(cells[i], cells[j]);
+                return p.a[0] + p.b[0] + cells[0].v;
+            }
+        "#;
+        let errs = audit_in_memory(
+            "game/disjoint_bad.aware",
+            &parse(overlapping_cases),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("aliasing error in call to 'touch_two'")
+                    && e.message.contains("p.a")
+            }),
+            "expected same-field aliasing error for p.a/p.a, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("aliasing error in call to 'touch_whole_and_field'")
+                    && e.message.contains("overlaps")
+            }),
+            "expected parent/child aliasing error for p/p.a, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("aliasing error in call to 'add_cells'")
+                    && e.message.contains("cells[...]")
+            }),
+            "expected conservative dynamic-index aliasing error for cells[i]/cells[j], got: {errs:?}"
+        );
+
+        // 3. `file_read_bytes` enforces `r [OsFs]` and String/Str<N> path type
+        let missing_osfs = r#"
+            fn main() -> Int r [] w [] {
+                let raw = file_read_bytes("sound.wav");
+                return raw.len();
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/read_bytes_no_osfs.aware", &parse(missing_osfs), None, &[])
+                .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.rule == AuditRule::ReadsWritesContract && e.message.contains("OsFs")),
+            "expected r [OsFs] contract error for file_read_bytes, got: {errs:?}"
+        );
+
+        let bad_arg = r#"
+            fn main() -> Int r [OsFs] w [] {
+                let raw = file_read_bytes(123);
+                return raw.len();
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/read_bytes_bad_arg.aware", &parse(bad_arg), None, &[])
+                .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("type mismatch in 'file_read_bytes(...)'")
+            }),
+            "expected type mismatch error for file_read_bytes(123), got: {errs:?}"
+        );
+
+        let valid_read_bytes = r#"
+            fn main() -> Int r [OsFs] w [] {
+                let raw = file_read_bytes("sound.wav");
+                return raw.len() + raw.get(0);
+            }
+        "#;
+        audit_in_memory(
+            "game/read_bytes_ok.aware",
+            &parse(valid_read_bytes),
+            None,
+            &[],
+        )
+        .expect("file_read_bytes with r [OsFs] should pass Stage 3");
     }
 }

@@ -7,12 +7,13 @@
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
 file os_bridge/io.aware sha256=d8d0bb0c4d9ed78901263c1b194f3bf9e92cd4f210f99c6517c6d06a0d267d66
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
-file os_bridge/sdl3.aware sha256=c69ec7b199fdd7f93921d02a8b84271c0ab1efef931fa37629e71dd577286b4b
+file os_bridge/sdl3.aware sha256=0a75eb5cc9356ef9a511a2c9f3ad0ee08b9763076fae127a9b60cf7d307d9033
 
 export audio_beep from os_bridge/sdl3.aware r=[] w=[Audio]
 export audio_play_wav from os_bridge/sdl3.aware r=[] w=[Audio]
 export cli_argc from os_bridge/proc.aware r=[OsProc] w=[]
 export cli_argv from os_bridge/proc.aware r=[OsProc] w=[]
+export display_begin_lines from os_bridge/sdl3.aware r=[] w=[Display]
 export display_begin_triangles from os_bridge/sdl3.aware r=[] w=[Display]
 export display_clear from os_bridge/sdl3.aware r=[] w=[Display]
 export display_close from os_bridge/sdl3.aware r=[] w=[Display]
@@ -21,11 +22,13 @@ export display_draw_line from os_bridge/sdl3.aware r=[] w=[Display]
 export display_draw_rect from os_bridge/sdl3.aware r=[] w=[Display]
 export display_draw_text from os_bridge/sdl3.aware r=[] w=[Display]
 export display_draw_texture from os_bridge/sdl3.aware r=[] w=[Display]
+export display_flush_lines from os_bridge/sdl3.aware r=[] w=[Display]
 export display_flush_triangles from os_bridge/sdl3.aware r=[] w=[Display]
 export display_free_texture from os_bridge/sdl3.aware r=[] w=[Display]
 export display_load_bmp from os_bridge/sdl3.aware r=[] w=[Display]
 export display_open from os_bridge/sdl3.aware r=[] w=[Display]
 export display_present from os_bridge/sdl3.aware r=[] w=[Display]
+export display_push_line from os_bridge/sdl3.aware r=[] w=[Display]
 export display_push_triangle from os_bridge/sdl3.aware r=[] w=[Display]
 export fs_exists from os_bridge/fs.aware r=[OsFs] w=[]
 export fs_read from os_bridge/fs.aware r=[OsFs] w=[]
