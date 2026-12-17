@@ -87,6 +87,24 @@ for i in 0..count {
 ```
 Both `start` and `end` must evaluate to `Int`. `break` and `continue` are valid only inside `while` or `for` loops (standalone usage outside a loop is a **hard compile error**).
 
+### Parallel Loops (`parallel_for i in start..end`)
+Pure, race-free multi-core compute loops partition `start..end` across a lazily initialized, persistent `pthread` worker pool (sized via `sysconf(_SC_NPROCESSORS_ONLN)` with deterministic `atexit` teardown and fork-join synchronization before returning):
+```aware
+fn transform(in src: [Float], inout dst: [Float], scale: Float, count: Int) -> Void r [] w [] {
+    parallel_for i in 0..count {
+        let v = src[i] * scale;
+        dst[i] = sqrt(v * v + 1.0);
+    }
+}
+```
+- **Small-Loop Fast Path (`< 256`):** Ranges with `end - start < 256` execute directly on the calling thread with zero worker wake-up or synchronization overhead (and do not even initialize the pool). Larger ranges partition contiguously across worker threads plus the calling thread.
+- **Auto-Linked `-pthread`:** `awarec` automatically emits the persistent worker pool and links `-pthread` on Linux whenever a program uses `parallel_for` (no manual linker flags needed).
+- **Compile-Time Purity & Race-Freedom Rules (Hard Compile Errors):**
+  - **Strict Purity (`r [] w []`):** The body may only perform pure computation (`sqrt`, `sin`, `cos`, `abs`, `min`, `max`, `clamp`, and pure `r [] w []` helpers). Calling functions requiring capabilities (`Display`, `OsFs`, `OsConsole`, `Input`, `Audio`, `Time`, `OsProc`, or any `comp`), accessing `comp`/`lease comp` tables, using `brief`/`loan`/`try`/`fail`/`if alive`, allocating/mutating `List<T>` (`.push`, `.set`, `.clear`, `List.new()`), or performing temporary string allocations inside `parallel_for` are **hard compile errors**.
+  - **Index-Only Outer Writes:** Captured mutable outer arrays/slices (or mutable array fields of outer structs) may **only** be written at the exact loop index `i` (`out[i] = ...`, `out[i].field = ...`, `frame.tris[i] = ...`, or passing `out[i]` to an `inout` pure helper). Mutating outer scalars (`total += x`), writing to non-`i` indices (`out[j] = ...`, `out[i + 1] = ...`), or reading a written array at a non-`i` index (`out[i] = out[i + 1]`) are **hard compile errors**.
+  - **Read-Only Outer Captures:** Outer scalars, structs, and non-written arrays/slices may be read freely (large structs and fixed arrays are captured as `const T *` with zero copies).
+  - **No Control-Flow Escapes or Nesting:** `return`, top-level `break`/`continue`, and nested `parallel_for` inside another `parallel_for` are **hard compile errors** (inner sequential `for`/`while` loops with their own `break`/`continue` are allowed).
+
 ### Top-Level Constants (`const`)
 Immutable compile-time constants may be declared at top level for `Int`, `Float`, `Bool`, and `String` literal values:
 ```aware
@@ -501,6 +519,7 @@ stmt           := let_stmt
                 | if_stmt
                 | while_stmt
                 | for_stmt
+                | parallel_for_stmt
                 | break_stmt
                 | continue_stmt
                 | match_stmt
@@ -516,6 +535,7 @@ if_alive_stmt  := "if" "alive" "(" expr ")" block "else" block ;
 if_stmt        := "if" expr block ( "else" ( if_alive_stmt | if_stmt | block ) )? ;
 while_stmt     := "while" expr block ;
 for_stmt       := "for" IDENT "in" expr ".." expr block ;
+parallel_for_stmt := "parallel_for" IDENT "in" expr ".." expr block ;
 break_stmt     := "break" ";" ;
 continue_stmt  := "continue" ";" ;
 match_stmt     := "match" expr "{" match_arm* "}" ;

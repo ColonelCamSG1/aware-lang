@@ -256,6 +256,15 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    /// Pure, race-free parallel range loop: `parallel_for i in start..end { ... }`.
+    ParallelFor {
+        var: String,
+        var_span: Span,
+        start: Expr,
+        end: Expr,
+        body: Block,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -995,6 +1004,7 @@ impl Parser {
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::For => self.parse_for_stmt(),
+            TokenKind::ParallelFor => self.parse_parallel_for_stmt(),
             TokenKind::Break => {
                 let s = self.advance().span;
                 let e = self
@@ -1132,6 +1142,28 @@ impl Parser {
         let body = self.parse_block()?;
         let end_span = body.span;
         Ok(Stmt::ForRange {
+            var,
+            var_span,
+            start: range_start,
+            end: range_end,
+            body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_parallel_for_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let start_span = self
+            .expect(&TokenKind::ParallelFor, "expected 'parallel_for'")?
+            .span;
+        let (var, var_span) =
+            self.expect_ident("expected loop variable identifier after 'parallel_for'")?;
+        self.expect(&TokenKind::In, "expected 'in' after loop variable")?;
+        let range_start = self.parse_expr_no_struct_lit()?;
+        self.expect(&TokenKind::DotDot, "expected '..' in parallel_for range")?;
+        let range_end = self.parse_expr_no_struct_lit()?;
+        let body = self.parse_block()?;
+        let end_span = body.span;
+        Ok(Stmt::ParallelFor {
             var,
             var_span,
             start: range_start,
@@ -2526,6 +2558,27 @@ mod tests {
                     f.params[1].ty,
                     Type::Slice(Box::new(Type::Named("Vec2".to_string())))
                 );
+            }
+            _ => panic!("expected Fn"),
+        }
+    }
+
+    #[test]
+    fn parses_parallel_for_statement() {
+        let src = r#"
+            fn work(in src: [Float], inout dst: [Float], n: Int) -> Void r [] w [] {
+                parallel_for i in 0..n {
+                    dst[i] = src[i] * 2.0;
+                }
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse parallel_for");
+        match &prog.items[0] {
+            Item::Fn(f) => {
+                assert!(matches!(
+                    &f.body.stmts[0],
+                    Stmt::ParallelFor { var, .. } if var == "i"
+                ));
             }
             _ => panic!("expected Fn"),
         }

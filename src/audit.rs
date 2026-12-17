@@ -1356,6 +1356,28 @@ impl<'a> ModuleRewriter<'a> {
                     span: *span,
                 }
             }
+            Stmt::ParallelFor {
+                var,
+                var_span,
+                start,
+                end,
+                body,
+                span,
+            } => {
+                let ns = self.rewrite_expr(start, scopes);
+                let ne = self.rewrite_expr(end, scopes);
+                scopes.push(HashSet::from([var.clone()]));
+                let nb = self.rewrite_block(body, scopes);
+                scopes.pop();
+                Stmt::ParallelFor {
+                    var: var.clone(),
+                    var_span: *var_span,
+                    start: ns,
+                    end: ne,
+                    body: nb,
+                    span: *span,
+                }
+            }
             Stmt::Match {
                 scrutinee,
                 arms,
@@ -2030,6 +2052,9 @@ impl<'a> Auditor<'a> {
         // Top-level const validation, mutability checks, and break/continue loop checks
         self.check_consts_and_loop_control();
 
+        // Pure, race-free `parallel_for` checks
+        self.check_parallel_for_safety();
+
         // Rule 2: Unread Variables & Dead-End Writes
         self.check_rule2_unread_and_dead_writes();
 
@@ -2282,6 +2307,13 @@ impl<'a> Auditor<'a> {
                 self.scan_block_accesses(body, env, reads, writes, calls);
             }
             Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            }
+            | Stmt::ParallelFor {
                 var,
                 start,
                 end,
@@ -3013,7 +3045,7 @@ impl<'a> Auditor<'a> {
             Stmt::While { body, .. } => {
                 self.check_try_in_block(fn_name, enclosing_reads, enclosing_writes, body, env);
             }
-            Stmt::ForRange { var, body, .. } => {
+            Stmt::ForRange { var, body, .. } | Stmt::ParallelFor { var, body, .. } => {
                 env.push_scope();
                 env.insert(var.clone(), Type::Int);
                 for s in &body.stmts {
@@ -3392,6 +3424,13 @@ impl<'a> Auditor<'a> {
                 );
             }
             Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            }
+            | Stmt::ParallelFor {
                 var,
                 start,
                 end,
@@ -3947,7 +3986,7 @@ impl<'a> Auditor<'a> {
                 a || b
             }
             Stmt::While { body, .. } => self.block_has_recovery_or_fail(scoped_comps, body, env),
-            Stmt::ForRange { var, body, .. } => {
+            Stmt::ForRange { var, body, .. } | Stmt::ParallelFor { var, body, .. } => {
                 env.push_scope();
                 env.insert(var.clone(), Type::Int);
                 let res = self.block_has_recovery_or_fail(scoped_comps, body, env);
@@ -4113,6 +4152,13 @@ impl<'a> Auditor<'a> {
                 self.check_alive_block(body, env, guarded);
             }
             Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            }
+            | Stmt::ParallelFor {
                 var,
                 start,
                 end,
@@ -4893,7 +4939,19 @@ impl<'a> Auditor<'a> {
                 end,
                 body,
                 ..
+            }
+            | Stmt::ParallelFor {
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
+                let loop_kw = if matches!(stmt, Stmt::ParallelFor { .. }) {
+                    "parallel_for"
+                } else {
+                    "for"
+                };
                 self.check_list_types_expr(start, env);
                 self.check_list_types_expr(end, env);
                 if let Some(st) = env.infer_expr_type(start) {
@@ -4903,7 +4961,7 @@ impl<'a> Auditor<'a> {
                             self.source_path.clone(),
                             Some(start.span()),
                             format!(
-                                "'for' range start expression must have type 'Int', found '{st}'"
+                                "'{loop_kw}' range start expression must have type 'Int', found '{st}'"
                             ),
                         );
                     }
@@ -4915,7 +4973,7 @@ impl<'a> Auditor<'a> {
                             self.source_path.clone(),
                             Some(end.span()),
                             format!(
-                                "'for' range end expression must have type 'Int', found '{et}'"
+                                "'{loop_kw}' range end expression must have type 'Int', found '{et}'"
                             ),
                         );
                     }
@@ -6744,6 +6802,13 @@ impl<'a> Auditor<'a> {
                 end,
                 body,
                 ..
+            }
+            | Stmt::ParallelFor {
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
                 self.check_ref_calls_in_expr(start, locals, env);
                 self.check_ref_calls_in_expr(end, locals, env);
@@ -7114,7 +7179,9 @@ impl<'a> Auditor<'a> {
 
     fn check_perf_warnings_in_stmt(&mut self, stmt: &Stmt, loop_depth: usize) {
         match stmt {
-            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ParallelFor { body, .. } => {
                 self.check_perf_warnings_in_block(body, loop_depth + 1);
             }
             Stmt::IfAlive {
@@ -7178,6 +7245,1572 @@ impl<'a> Auditor<'a> {
             | Stmt::Return { .. }
             | Stmt::Fail { .. }
             | Stmt::Expr { .. } => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pure, Race-Free `parallel_for` Audit Pass
+    // ------------------------------------------------------------------------
+
+    fn check_parallel_for_safety(&mut self) {
+        let fns: Vec<&'a FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        for f in fns {
+            self.current_file = self.fn_source_file(&f.name);
+            let mut env = self.make_type_env(f);
+            let mut outer_scopes: Vec<HashSet<String>> = vec![f
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect()];
+            self.scan_parallel_for_block(&f.body, &mut outer_scopes, &mut env);
+        }
+        self.current_file = self.source_path.clone();
+    }
+
+    fn scan_parallel_for_block(
+        &mut self,
+        block: &Block,
+        outer_scopes: &mut Vec<HashSet<String>>,
+        env: &mut TypeEnv,
+    ) {
+        outer_scopes.push(HashSet::new());
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.scan_parallel_for_stmt(stmt, outer_scopes, env);
+        }
+        env.pop_scope();
+        outer_scopes.pop();
+    }
+
+    fn scan_parallel_for_stmt(
+        &mut self,
+        stmt: &Stmt,
+        outer_scopes: &mut Vec<HashSet<String>>,
+        env: &mut TypeEnv,
+    ) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                if let Some(top) = outer_scopes.last_mut() {
+                    top.insert(name.clone());
+                }
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.scan_parallel_for_block(then_branch, outer_scopes, env);
+                self.scan_parallel_for_block(else_branch, outer_scopes, env);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.scan_parallel_for_block(then_branch, outer_scopes, env);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.scan_parallel_for_block(b, outer_scopes, env),
+                        ElseBranch::If(nested) => {
+                            self.scan_parallel_for_stmt(nested, outer_scopes, env);
+                        }
+                    }
+                }
+            }
+            Stmt::While { body, .. } => {
+                self.scan_parallel_for_block(body, outer_scopes, env);
+            }
+            Stmt::ForRange { var, body, .. } => {
+                outer_scopes.push(HashSet::from([var.clone()]));
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.scan_parallel_for_stmt(s, outer_scopes, env);
+                }
+                env.pop_scope();
+                outer_scopes.pop();
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    let mut scope = HashSet::new();
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(pty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), pty.clone());
+                        }
+                        scope.insert(binding.clone());
+                    }
+                    outer_scopes.push(scope);
+                    for s in &arm.body.stmts {
+                        self.scan_parallel_for_stmt(s, outer_scopes, env);
+                    }
+                    outer_scopes.pop();
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.scan_parallel_for_block(try_block, outer_scopes, env);
+                if let Some(cb) = catch_block {
+                    let mut scope = HashSet::new();
+                    env.push_scope();
+                    if let Some(binding) = catch_binding {
+                        env.insert(binding.clone(), Type::String);
+                        scope.insert(binding.clone());
+                    }
+                    outer_scopes.push(scope);
+                    for s in &cb.stmts {
+                        self.scan_parallel_for_stmt(s, outer_scopes, env);
+                    }
+                    outer_scopes.pop();
+                    env.pop_scope();
+                }
+            }
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+                self.scan_parallel_for_block(body, outer_scopes, env);
+            }
+            Stmt::ParallelFor { var, body, .. } => {
+                let mut outer_vars: HashSet<String> = HashSet::new();
+                for sc in outer_scopes.iter() {
+                    outer_vars.extend(sc.iter().cloned());
+                }
+                let mut inner_scopes: Vec<HashSet<String>> = vec![HashSet::from([var.clone()])];
+                let mut written_bases: Vec<PlacePath> = Vec::new();
+
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.audit_par_stmt_purity_and_writes(
+                        s,
+                        var,
+                        0,
+                        &outer_vars,
+                        &mut inner_scopes,
+                        &mut written_bases,
+                        env,
+                    );
+                }
+                if !written_bases.is_empty() {
+                    let mut read_inner_scopes: Vec<HashSet<String>> =
+                        vec![HashSet::from([var.clone()])];
+                    for s in &body.stmts {
+                        self.audit_par_stmt_read_aliasing(
+                            s,
+                            var,
+                            &outer_vars,
+                            &mut read_inner_scopes,
+                            &written_bases,
+                            env,
+                        );
+                    }
+                }
+                env.pop_scope();
+            }
+            Stmt::Assign { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Expr { .. } => {}
+        }
+    }
+
+    fn is_outer_unshadowed(
+        name: &str,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &[HashSet<String>],
+    ) -> bool {
+        outer_vars.contains(name) && !inner_scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn fn_has_parallel_unsafe_ops(
+        &self,
+        fn_name: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Option<&'static str> {
+        if !visiting.insert(fn_name.to_string()) {
+            return None;
+        }
+        let Some(&decl) = self.fn_decls.get(fn_name) else {
+            visiting.remove(fn_name);
+            return None;
+        };
+        let mut env = self.make_type_env(decl);
+        let res = self.block_has_parallel_unsafe_ops(&decl.body, &mut env, visiting);
+        visiting.remove(fn_name);
+        res
+    }
+
+    fn block_has_parallel_unsafe_ops(
+        &self,
+        block: &Block,
+        env: &mut TypeEnv,
+        visiting: &mut HashSet<String>,
+    ) -> Option<&'static str> {
+        env.push_scope();
+        for stmt in &block.stmts {
+            if let Some(reason) = self.stmt_has_parallel_unsafe_ops(stmt, env, visiting) {
+                env.pop_scope();
+                return Some(reason);
+            }
+        }
+        env.pop_scope();
+        None
+    }
+
+    fn stmt_has_parallel_unsafe_ops(
+        &self,
+        stmt: &Stmt,
+        env: &mut TypeEnv,
+        visiting: &mut HashSet<String>,
+    ) -> Option<&'static str> {
+        match stmt {
+            Stmt::Brief { .. } => Some("'brief' arena block"),
+            Stmt::Loan { .. } => Some("'loan' heap block"),
+            Stmt::TryCatch { .. } => Some("'try' frame"),
+            Stmt::Fail { .. } => Some("'fail' statement"),
+            Stmt::ParallelFor { .. } => Some("nested 'parallel_for'"),
+            Stmt::IfAlive { .. } => Some("'if alive' lease guard"),
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                if let Some(r) = self.expr_has_parallel_unsafe_ops(value, env, visiting) {
+                    return Some(r);
+                }
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                None
+            }
+            Stmt::Assign { target, value, .. } => self
+                .expr_has_parallel_unsafe_ops(target, env, visiting)
+                .or_else(|| self.expr_has_parallel_unsafe_ops(value, env, visiting)),
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => self
+                .expr_has_parallel_unsafe_ops(condition, env, visiting)
+                .or_else(|| self.block_has_parallel_unsafe_ops(then_branch, env, visiting))
+                .or_else(|| {
+                    else_branch.as_ref().and_then(|eb| match eb {
+                        ElseBranch::Block(b) => self.block_has_parallel_unsafe_ops(b, env, visiting),
+                        ElseBranch::If(nested) => {
+                            self.stmt_has_parallel_unsafe_ops(nested, env, visiting)
+                        }
+                    })
+                }),
+            Stmt::While {
+                condition, body, ..
+            } => self
+                .expr_has_parallel_unsafe_ops(condition, env, visiting)
+                .or_else(|| self.block_has_parallel_unsafe_ops(body, env, visiting)),
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                if let Some(r) = self
+                    .expr_has_parallel_unsafe_ops(start, env, visiting)
+                    .or_else(|| self.expr_has_parallel_unsafe_ops(end, env, visiting))
+                {
+                    return Some(r);
+                }
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                let res = self.block_has_parallel_unsafe_ops(body, env, visiting);
+                env.pop_scope();
+                res
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                if let Some(r) = self.expr_has_parallel_unsafe_ops(scrutinee, env, visiting) {
+                    return Some(r);
+                }
+                for arm in arms {
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(pty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), pty.clone());
+                        }
+                    }
+                    let res = self.block_has_parallel_unsafe_ops(&arm.body, env, visiting);
+                    env.pop_scope();
+                    if res.is_some() {
+                        return res;
+                    }
+                }
+                None
+            }
+            Stmt::Return { value, .. } => value
+                .as_ref()
+                .and_then(|e| self.expr_has_parallel_unsafe_ops(e, env, visiting)),
+            Stmt::Expr { expr, .. } => self.expr_has_parallel_unsafe_ops(expr, env, visiting),
+            Stmt::Break { .. } | Stmt::Continue { .. } => None,
+        }
+    }
+
+    fn expr_has_parallel_unsafe_ops(
+        &self,
+        expr: &Expr,
+        env: &TypeEnv,
+        visiting: &mut HashSet<String>,
+    ) -> Option<&'static str> {
+        match expr {
+            Expr::ListNew { .. } => Some("'List.new()' heap allocation"),
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                if *op == BinaryOp::Add
+                    && (matches!(
+                        env.infer_expr_type(left),
+                        Some(Type::String | Type::FixedStr(_))
+                    ) || matches!(
+                        env.infer_expr_type(right),
+                        Some(Type::String | Type::FixedStr(_))
+                    ))
+                {
+                    return Some("temporary string concatenation");
+                }
+                self.expr_has_parallel_unsafe_ops(left, env, visiting)
+                    .or_else(|| self.expr_has_parallel_unsafe_ops(right, env, visiting))
+            }
+            Expr::Call { callee, args, .. } => {
+                for a in args {
+                    if let Some(r) = self.expr_has_parallel_unsafe_ops(a, env, visiting) {
+                        return Some(r);
+                    }
+                }
+                match callee.as_ref() {
+                    Expr::Ident(fn_name, _) => {
+                        if matches!(
+                            fn_name.as_str(),
+                            "int_to_str" | "float_to_str" | "float_to_str_fixed"
+                        ) {
+                            return Some("temporary string formatting");
+                        }
+                        if self.fn_decls.contains_key(fn_name) {
+                            return self.fn_has_parallel_unsafe_ops(fn_name, visiting);
+                        }
+                        None
+                    }
+                    Expr::FieldAccess { object, field, .. } => {
+                        if let Some(r) = self.expr_has_parallel_unsafe_ops(object, env, visiting) {
+                            return Some(r);
+                        }
+                        match env.infer_expr_type(object) {
+                            Some(Type::List(_))
+                                if matches!(field.as_str(), "push" | "set" | "clear") =>
+                            {
+                                Some("heap 'List' mutation")
+                            }
+                            Some(Type::String | Type::FixedStr(_))
+                                if matches!(field.as_str(), "slice" | "char_at") =>
+                            {
+                                Some("temporary string slicing")
+                            }
+                            _ => None,
+                        }
+                    }
+                    other => self.expr_has_parallel_unsafe_ops(other, env, visiting),
+                }
+            }
+            Expr::ArrayLit { elements, .. } => elements
+                .iter()
+                .find_map(|e| self.expr_has_parallel_unsafe_ops(e, env, visiting)),
+            Expr::ArrayRepeat { value, .. }
+            | Expr::StrFrom { value, .. }
+            | Expr::Unary { operand: value, .. }
+            | Expr::Cast { expr: value, .. }
+            | Expr::Alive { target: value, .. }
+            | Expr::FieldAccess { object: value, .. } => {
+                self.expr_has_parallel_unsafe_ops(value, env, visiting)
+            }
+            Expr::Index { object, index, .. } => self
+                .expr_has_parallel_unsafe_ops(object, env, visiting)
+                .or_else(|| self.expr_has_parallel_unsafe_ops(index, env, visiting)),
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .find_map(|(_, e, _)| self.expr_has_parallel_unsafe_ops(e, env, visiting)),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_par_stmt_purity_and_writes(
+        &mut self,
+        stmt: &Stmt,
+        loop_var: &str,
+        inner_seq_loop_depth: usize,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &mut Vec<HashSet<String>>,
+        written_bases: &mut Vec<PlacePath>,
+        env: &mut TypeEnv,
+    ) {
+        match stmt {
+            Stmt::ParallelFor { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "nested 'parallel_for' is not allowed inside another 'parallel_for'",
+                );
+            }
+            Stmt::Return { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'return' is not allowed inside a 'parallel_for' body",
+                );
+            }
+            Stmt::Break { span } => {
+                if inner_seq_loop_depth == 0 {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        "'break' is not allowed inside a 'parallel_for' body",
+                    );
+                }
+            }
+            Stmt::Continue { span } => {
+                if inner_seq_loop_depth == 0 {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        "'continue' is not allowed inside a 'parallel_for' body",
+                    );
+                }
+            }
+            Stmt::Brief { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'brief' arena blocks are not allowed inside 'parallel_for'",
+                );
+            }
+            Stmt::Loan { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'loan' heap blocks are not allowed inside 'parallel_for'",
+                );
+            }
+            Stmt::TryCatch { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'try' blocks are not allowed inside 'parallel_for'",
+                );
+            }
+            Stmt::Fail { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'fail' is not allowed inside 'parallel_for'",
+                );
+            }
+            Stmt::IfAlive { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'if alive(...)' lease guards are not allowed inside 'parallel_for' (worker body must be pure r [] w [])",
+                );
+            }
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.audit_par_expr_purity(
+                    value,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                if let Some(top) = inner_scopes.last_mut() {
+                    top.insert(name.clone());
+                }
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                self.audit_par_expr_purity(
+                    value,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                if let Some(root) = root_ident_name(target) {
+                    if self.components.contains(root) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(*span),
+                            format!(
+                                "component write to '{root}' is not allowed inside 'parallel_for' (worker body must be pure r [] w [])"
+                            ),
+                        );
+                    } else if Self::is_outer_unshadowed(root, outer_vars, inner_scopes) {
+                        match extract_parallel_indexed_base(
+                            target,
+                            loop_var,
+                            &self.const_int_values,
+                        ) {
+                            Ok(base_path) => {
+                                written_bases.push(base_path);
+                            }
+                            Err(msg) => {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    msg,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.audit_par_target_subexprs(
+                    target,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.audit_par_expr_purity(
+                    condition,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                inner_scopes.push(HashSet::new());
+                env.push_scope();
+                for s in &then_branch.stmts {
+                    self.audit_par_stmt_purity_and_writes(
+                        s,
+                        loop_var,
+                        inner_seq_loop_depth,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                env.pop_scope();
+                inner_scopes.pop();
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            inner_scopes.push(HashSet::new());
+                            env.push_scope();
+                            for s in &b.stmts {
+                                self.audit_par_stmt_purity_and_writes(
+                                    s,
+                                    loop_var,
+                                    inner_seq_loop_depth,
+                                    outer_vars,
+                                    inner_scopes,
+                                    written_bases,
+                                    env,
+                                );
+                            }
+                            env.pop_scope();
+                            inner_scopes.pop();
+                        }
+                        ElseBranch::If(nested) => {
+                            self.audit_par_stmt_purity_and_writes(
+                                nested,
+                                loop_var,
+                                inner_seq_loop_depth,
+                                outer_vars,
+                                inner_scopes,
+                                written_bases,
+                                env,
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.audit_par_expr_purity(
+                    condition,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                inner_scopes.push(HashSet::new());
+                env.push_scope();
+                for s in &body.stmts {
+                    self.audit_par_stmt_purity_and_writes(
+                        s,
+                        loop_var,
+                        inner_seq_loop_depth + 1,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                env.pop_scope();
+                inner_scopes.pop();
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.audit_par_expr_purity(
+                    start,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_purity(
+                    end,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                inner_scopes.push(HashSet::from([var.clone()]));
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.audit_par_stmt_purity_and_writes(
+                        s,
+                        loop_var,
+                        inner_seq_loop_depth + 1,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                env.pop_scope();
+                inner_scopes.pop();
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.audit_par_expr_purity(
+                    scrutinee,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                for arm in arms {
+                    let mut scope = HashSet::new();
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(pty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), pty.clone());
+                        }
+                        scope.insert(binding.clone());
+                    }
+                    inner_scopes.push(scope);
+                    for s in &arm.body.stmts {
+                        self.audit_par_stmt_purity_and_writes(
+                            s,
+                            loop_var,
+                            inner_seq_loop_depth,
+                            outer_vars,
+                            inner_scopes,
+                            written_bases,
+                            env,
+                        );
+                    }
+                    inner_scopes.pop();
+                    env.pop_scope();
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.audit_par_expr_purity(
+                    expr,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+        }
+    }
+
+    fn audit_par_target_subexprs(
+        &mut self,
+        target: &Expr,
+        loop_var: &str,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &[HashSet<String>],
+        written_bases: &mut Vec<PlacePath>,
+        env: &TypeEnv,
+    ) {
+        match target {
+            Expr::FieldAccess { object, .. } => {
+                self.audit_par_target_subexprs(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Index { object, index, .. } => {
+                self.audit_par_target_subexprs(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_purity(
+                    index,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn audit_par_expr_purity(
+        &mut self,
+        expr: &Expr,
+        loop_var: &str,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &[HashSet<String>],
+        written_bases: &mut Vec<PlacePath>,
+        env: &TypeEnv,
+    ) {
+        match expr {
+            Expr::ListNew { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "heap 'List.new()' allocation is not allowed inside 'parallel_for'",
+                );
+            }
+            Expr::FieldAccess { object, span, .. } => {
+                if let Some((comp, _)) = self.resolve_expr_component(expr, env) {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        format!(
+                            "component access '{comp}' is not allowed inside 'parallel_for' (worker body must be pure r [] w [])"
+                        ),
+                    );
+                }
+                self.audit_par_expr_purity(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Binary {
+                left,
+                op,
+                right,
+                span,
+            } => {
+                if *op == BinaryOp::Add
+                    && (matches!(
+                        env.infer_expr_type(left),
+                        Some(Type::String | Type::FixedStr(_))
+                    ) || matches!(
+                        env.infer_expr_type(right),
+                        Some(Type::String | Type::FixedStr(_))
+                    ))
+                {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        self.source_path.clone(),
+                        Some(*span),
+                        "temporary string concatenation '+' is not allowed inside 'parallel_for'",
+                    );
+                }
+                self.audit_par_expr_purity(
+                    left,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_purity(
+                    right,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Call { callee, args, span } => {
+                for a in args {
+                    self.audit_par_expr_purity(
+                        a,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                match callee.as_ref() {
+                    Expr::Ident(fn_name, _) => {
+                        if matches!(
+                            fn_name.as_str(),
+                            "int_to_str" | "float_to_str" | "float_to_str_fixed"
+                        ) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "temporary string formatter '{fn_name}(...)' is not allowed inside 'parallel_for'"
+                                ),
+                            );
+                            return;
+                        }
+                        let reads_non_empty = self
+                            .effective_reads
+                            .get(fn_name)
+                            .is_some_and(|s| !s.is_empty());
+                        let writes_non_empty = self
+                            .effective_writes
+                            .get(fn_name)
+                            .is_some_and(|s| !s.is_empty());
+                        if reads_non_empty || writes_non_empty || self.extern_decls.contains(fn_name)
+                        {
+                            let disp = self.display_fn_name(fn_name);
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "impure call to '{disp}' is not allowed inside 'parallel_for' (worker body must be pure r [] w [])"
+                                ),
+                            );
+                        } else if let Some(&decl) = self.fn_decls.get(fn_name) {
+                            let mut visiting = HashSet::new();
+                            if let Some(reason) =
+                                self.fn_has_parallel_unsafe_ops(fn_name, &mut visiting)
+                            {
+                                let disp = self.display_fn_name(fn_name);
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "call to '{disp}' is not allowed inside 'parallel_for' because it uses {reason}"
+                                    ),
+                                );
+                            }
+                            for (param, arg) in decl.params.iter().zip(args.iter()) {
+                                if param.mode == ParamMode::InOut {
+                                    if let Some(root) = root_ident_name(arg) {
+                                        if Self::is_outer_unshadowed(root, outer_vars, inner_scopes)
+                                        {
+                                            match extract_parallel_indexed_base(
+                                                arg,
+                                                loop_var,
+                                                &self.const_int_values,
+                                            ) {
+                                                Ok(base_path) => written_bases.push(base_path),
+                                                Err(msg) => {
+                                                    self.push_error(
+                                                        AuditRule::TypeSafety,
+                                                        self.source_path.clone(),
+                                                        Some(arg.span()),
+                                                        msg,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expr::FieldAccess { object, field, .. } => {
+                        if let Expr::Ident(name, _) = object.as_ref() {
+                            if self.components.contains(name) {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "component call '{name}.{field}(...)' is not allowed inside 'parallel_for'"
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                        self.audit_par_expr_purity(
+                            object,
+                            loop_var,
+                            outer_vars,
+                            inner_scopes,
+                            written_bases,
+                            env,
+                        );
+                        match env.infer_expr_type(object) {
+                            Some(Type::List(_))
+                                if matches!(field.as_str(), "push" | "set" | "clear") =>
+                            {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "heap 'List' mutation '.{field}()' is not allowed inside 'parallel_for'"
+                                    ),
+                                );
+                            }
+                            Some(Type::String | Type::FixedStr(_))
+                                if matches!(field.as_str(), "slice" | "char_at") =>
+                            {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "temporary string method '.{field}()' is not allowed inside 'parallel_for'"
+                                    ),
+                                );
+                            }
+                            Some(Type::FixedStr(_)) if field == "copy" => {
+                                if let Some(root) = root_ident_name(object) {
+                                    if Self::is_outer_unshadowed(root, outer_vars, inner_scopes) {
+                                        match extract_parallel_indexed_base(
+                                            object,
+                                            loop_var,
+                                            &self.const_int_values,
+                                        ) {
+                                            Ok(base_path) => written_bases.push(base_path),
+                                            Err(msg) => {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(*span),
+                                                    msg,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    other => {
+                        self.audit_par_expr_purity(
+                            other,
+                            loop_var,
+                            outer_vars,
+                            inner_scopes,
+                            written_bases,
+                            env,
+                        );
+                    }
+                }
+            }
+            Expr::ArrayLit { elements, .. } => {
+                for e in elements {
+                    self.audit_par_expr_purity(
+                        e,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+            }
+            Expr::ArrayRepeat { value, .. }
+            | Expr::StrFrom { value, .. }
+            | Expr::Unary { operand: value, .. }
+            | Expr::Cast { expr: value, .. }
+            | Expr::Alive { target: value, .. } => {
+                self.audit_par_expr_purity(
+                    value,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Index { object, index, .. } => {
+                self.audit_par_expr_purity(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_purity(
+                    index,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e, _) in fields {
+                    self.audit_par_expr_purity(
+                        e,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_par_stmt_read_aliasing(
+        &mut self,
+        stmt: &Stmt,
+        loop_var: &str,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &mut Vec<HashSet<String>>,
+        written_bases: &[PlacePath],
+        env: &mut TypeEnv,
+    ) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.audit_par_expr_read_aliasing(
+                    value,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+                if let Some(top) = inner_scopes.last_mut() {
+                    top.insert(name.clone());
+                }
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                self.audit_par_expr_read_aliasing(
+                    value,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                if *op != AssignOp::Assign {
+                    self.audit_par_expr_read_aliasing(
+                        target,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                } else {
+                    self.audit_par_target_index_reads(
+                        target,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.audit_par_expr_read_aliasing(
+                    condition,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                inner_scopes.push(HashSet::new());
+                env.push_scope();
+                for s in &then_branch.stmts {
+                    self.audit_par_stmt_read_aliasing(
+                        s,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                env.pop_scope();
+                inner_scopes.pop();
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            inner_scopes.push(HashSet::new());
+                            env.push_scope();
+                            for s in &b.stmts {
+                                self.audit_par_stmt_read_aliasing(
+                                    s,
+                                    loop_var,
+                                    outer_vars,
+                                    inner_scopes,
+                                    written_bases,
+                                    env,
+                                );
+                            }
+                            env.pop_scope();
+                            inner_scopes.pop();
+                        }
+                        ElseBranch::If(nested) => {
+                            self.audit_par_stmt_read_aliasing(
+                                nested,
+                                loop_var,
+                                outer_vars,
+                                inner_scopes,
+                                written_bases,
+                                env,
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.audit_par_expr_read_aliasing(
+                    condition,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                inner_scopes.push(HashSet::new());
+                env.push_scope();
+                for s in &body.stmts {
+                    self.audit_par_stmt_read_aliasing(
+                        s,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                env.pop_scope();
+                inner_scopes.pop();
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.audit_par_expr_read_aliasing(
+                    start,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_read_aliasing(
+                    end,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                inner_scopes.push(HashSet::from([var.clone()]));
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.audit_par_stmt_read_aliasing(
+                        s,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                env.pop_scope();
+                inner_scopes.pop();
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.audit_par_expr_read_aliasing(
+                    scrutinee,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                for arm in arms {
+                    let mut scope = HashSet::new();
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(pty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), pty.clone());
+                        }
+                        scope.insert(binding.clone());
+                    }
+                    inner_scopes.push(scope);
+                    for s in &arm.body.stmts {
+                        self.audit_par_stmt_read_aliasing(
+                            s,
+                            loop_var,
+                            outer_vars,
+                            inner_scopes,
+                            written_bases,
+                            env,
+                        );
+                    }
+                    inner_scopes.pop();
+                    env.pop_scope();
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.audit_par_expr_read_aliasing(
+                    expr,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn audit_par_target_index_reads(
+        &mut self,
+        target: &Expr,
+        loop_var: &str,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &[HashSet<String>],
+        written_bases: &[PlacePath],
+        env: &TypeEnv,
+    ) {
+        match target {
+            Expr::FieldAccess { object, .. } => {
+                self.audit_par_target_index_reads(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Index { object, index, .. } => {
+                self.audit_par_target_index_reads(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_read_aliasing(
+                    index,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn audit_par_expr_read_aliasing(
+        &mut self,
+        expr: &Expr,
+        loop_var: &str,
+        outer_vars: &HashSet<String>,
+        inner_scopes: &[HashSet<String>],
+        written_bases: &[PlacePath],
+        env: &TypeEnv,
+    ) {
+        // `.len()` on an array/slice reads only immutable length metadata, never elements.
+        if let Expr::Call { callee, args, .. } = expr {
+            if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
+                if field == "len"
+                    && args.is_empty()
+                    && matches!(
+                        env.infer_expr_type(object),
+                        Some(Type::Array(_, _) | Type::Slice(_))
+                    )
+                {
+                    return;
+                }
+            }
+        }
+
+        if let Some(path) = extract_place_path(expr, &self.const_int_values) {
+            if Self::is_outer_unshadowed(&path.root, outer_vars, inner_scopes) {
+                if let Some(wb) = written_bases.iter().find(|wb| place_paths_overlap(&path, wb)) {
+                    // Safe only when indexed at the exact loop variable `loop_var`.
+                    let is_safe_same_idx =
+                        extract_parallel_indexed_base(expr, loop_var, &self.const_int_values)
+                            .is_ok_and(|read_base| place_paths_overlap(&read_base, wb));
+                    if !is_safe_same_idx {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            self.source_path.clone(),
+                            Some(expr.span()),
+                            format!(
+                                "data race in 'parallel_for': '{}' overlaps written array/slice '{}' and cannot be read at a non-'{}' index or passed whole",
+                                path.display(),
+                                wb.display(),
+                                loop_var
+                            ),
+                        );
+                    }
+                    self.audit_par_target_index_reads(
+                        expr,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                    return;
+                }
+            }
+            self.audit_par_target_index_reads(
+                expr,
+                loop_var,
+                outer_vars,
+                inner_scopes,
+                written_bases,
+                env,
+            );
+            return;
+        }
+
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::FieldAccess { object, .. } = callee.as_ref() {
+                    self.audit_par_expr_read_aliasing(
+                        object,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+                for a in args {
+                    self.audit_par_expr_read_aliasing(
+                        a,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+            }
+            Expr::ArrayLit { elements, .. } => {
+                for e in elements {
+                    self.audit_par_expr_read_aliasing(
+                        e,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+            }
+            Expr::ArrayRepeat { value, .. }
+            | Expr::StrFrom { value, .. }
+            | Expr::Unary { operand: value, .. }
+            | Expr::Cast { expr: value, .. }
+            | Expr::Alive { target: value, .. }
+            | Expr::FieldAccess { object: value, .. } => {
+                self.audit_par_expr_read_aliasing(
+                    value,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Binary { left, right, .. } => {
+                self.audit_par_expr_read_aliasing(
+                    left,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_read_aliasing(
+                    right,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::Index { object, index, .. } => {
+                self.audit_par_expr_read_aliasing(
+                    object,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+                self.audit_par_expr_read_aliasing(
+                    index,
+                    loop_var,
+                    outer_vars,
+                    inner_scopes,
+                    written_bases,
+                    env,
+                );
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e, _) in fields {
+                    self.audit_par_expr_read_aliasing(
+                        e,
+                        loop_var,
+                        outer_vars,
+                        inner_scopes,
+                        written_bases,
+                        env,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -7485,6 +9118,14 @@ impl<'a> Auditor<'a> {
                 loop_spans.pop();
             }
             Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                span,
+                ..
+            }
+            | Stmt::ParallelFor {
                 var,
                 start,
                 end,
@@ -8093,6 +9734,58 @@ fn place_paths_overlap(a: &PlacePath, b: &PlacePath) -> bool {
         }
     }
     true
+}
+
+/// Validates that an outer place expression inside `parallel_for <loop_var>` is
+/// indexed at the exact loop variable `loop_var` (e.g. `out[i]`, `out[i].x`,
+/// `f.order[i]`) and returns the `PlacePath` of the indexed array/slice base.
+fn extract_parallel_indexed_base(
+    expr: &Expr,
+    loop_var: &str,
+    const_int_values: &HashMap<String, i64>,
+) -> Result<PlacePath, String> {
+    let mut spine: Vec<&Expr> = Vec::new();
+    let mut cur = expr;
+    loop {
+        spine.push(cur);
+        match cur {
+            Expr::Ident(_, _) => break,
+            Expr::FieldAccess { object, .. } | Expr::Index { object, .. } => {
+                cur = object;
+            }
+            _ => {
+                return Err(format!(
+                    "cannot mutate non-indexable outer target inside 'parallel_for'; writes must target 'arr[{loop_var}]'"
+                ));
+            }
+        }
+    }
+    spine.reverse(); // root -> leaf
+    let root_name = root_ident_name(expr).unwrap_or("target");
+
+    for node in spine {
+        if let Expr::Index { object, index, .. } = node {
+            let base_path = extract_place_path(object, const_int_values).ok_or_else(|| {
+                format!(
+                    "cannot write outer target '{root_name}' inside 'parallel_for'; writes must target 'arr[{loop_var}]'"
+                )
+            })?;
+            if matches!(index.as_ref(), Expr::Ident(id, _) if id == loop_var) {
+                return Ok(base_path);
+            }
+            return Err(format!(
+                "cannot write outer array/slice '{}' at non-loop index inside 'parallel_for'; writes must use the exact loop index '{loop_var}'",
+                base_path.display()
+            ));
+        }
+    }
+
+    let full_disp = extract_place_path(expr, const_int_values)
+        .map(|p| p.display())
+        .unwrap_or_else(|| root_name.to_string());
+    Err(format!(
+        "cannot mutate outer variable '{full_disp}' inside 'parallel_for'; only index-local writes 'arr[{loop_var}] = ...' on mutable arrays/slices are allowed"
+    ))
 }
 
 fn collect_user_type_deps(
@@ -9022,6 +10715,14 @@ impl<'a> LivenessTracker<'a> {
                 end,
                 body,
                 ..
+            }
+            | Stmt::ParallelFor {
+                var,
+                var_span,
+                start,
+                end,
+                body,
+                ..
             } => {
                 self.analyze_expr(start, state);
                 self.analyze_expr(end, state);
@@ -9858,6 +11559,9 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
             collect_raw_calls_in_block(body, calls);
         }
         Stmt::ForRange {
+            start, end, body, ..
+        }
+        | Stmt::ParallelFor {
             start, end, body, ..
         } => {
             collect_raw_calls_in_expr(start, calls);
@@ -13162,5 +14866,216 @@ mod tests {
             &[],
         )
         .expect("file_read_bytes with r [OsFs] should pass Stage 3");
+    }
+
+    #[test]
+    fn parallel_for_enforces_purity_index_writes_aliasing_and_no_nesting() {
+        // 1. Valid pure `parallel_for`: index-only writes, read-only outer scalar & array,
+        //    pure helper calls, struct field writes at [i], and disjoint struct fields.
+        let valid_src = r#"
+            struct Pair {
+                a: Float,
+                b: Float,
+            }
+
+            fn pure_kernel(x: Float, scale: Float) -> Float r [] w [] {
+                return sqrt(x * x + scale * scale) + sin(x);
+            }
+
+            fn run_parallel(in src: [Float], inout dst: [Pair], scale: Float, n: Int) -> Void r [] w [] {
+                parallel_for i in 0..n {
+                    let v = pure_kernel(src[i], scale);
+                    dst[i].a = v;
+                    dst[i].b = v * 0.5;
+                }
+            }
+
+            fn main() -> Int r [] w [] {
+                let src = [1.0, 2.0, 3.0, 4.0];
+                let mut dst = [Pair { a: 0.0, b: 0.0 }; 4];
+                run_parallel(src, dst, 2.5, 4);
+                return (dst[0].a + dst[3].b) as Int;
+            }
+        "#;
+        audit_in_memory("game/par_ok.aware", &parse(valid_src), None, &[])
+            .expect("pure race-free parallel_for should pass Stage 3");
+
+        // 2a. Reject calling an OsFs / OsConsole function inside parallel_for
+        let impure_osfs = r#"
+            fn main() -> Int r [OsFs] w [OsFs] {
+                let mut out = [0; 4];
+                parallel_for i in 0..4 {
+                    let raw = file_read_bytes("a.bin");
+                    out[i] = raw.len();
+                }
+                return out[0];
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/par_bad_osfs.aware", &parse(impure_osfs), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("impure call to 'file_read_bytes' is not allowed inside 'parallel_for'")
+            }),
+            "expected impure OsFs call rejection inside parallel_for, got: {errs:?}"
+        );
+
+        let (lock, bridge) = sample_bridge();
+        let impure_bridge = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                let mut out = [0; 4];
+                parallel_for i in 0..4 {
+                    os_log("i", i);
+                    out[i] = i;
+                }
+                return out[0];
+            }
+        "#;
+        let errs = audit_in_memory(
+            "game/par_bad_bridge.aware",
+            &parse(impure_bridge),
+            Some(&lock),
+            &bridge,
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("impure call to 'os_log' is not allowed inside 'parallel_for'")
+            }),
+            "expected impure bridge call rejection inside parallel_for, got: {errs:?}"
+        );
+
+        // 2b. Reject mutating an outer scalar variable inside parallel_for
+        let mutate_scalar = r#"
+            fn main() -> Int r [] w [] {
+                let src = [1, 2, 3, 4];
+                let mut total = 0;
+                parallel_for i in 0..4 {
+                    total += src[i];
+                }
+                return total;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/par_bad_scalar.aware", &parse(mutate_scalar), None, &[])
+                .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("cannot mutate outer variable 'total' inside 'parallel_for'")
+            }),
+            "expected outer scalar mutation rejection inside parallel_for, got: {errs:?}"
+        );
+
+        // 2c. Reject writing to non-`i` indices (`out[j]` and `out[i + 1]`)
+        let bad_indices = r#"
+            fn main() -> Int r [] w [] {
+                let mut out = [0; 8];
+                let j = 2;
+                parallel_for i in 0..4 {
+                    out[j] = i;
+                    out[i + 1] = i;
+                }
+                return out[0];
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/par_bad_idx.aware", &parse(bad_indices), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .filter(|e| {
+                    e.message
+                        .contains("at non-loop index inside 'parallel_for'")
+                })
+                .count()
+                >= 2,
+            "expected non-loop index write rejections for out[j] and out[i + 1], got: {errs:?}"
+        );
+
+        // 2d. Reject read/write aliasing on written array at non-`i` index (`out[i] = out[i + 1]`)
+        let rw_race = r#"
+            fn main() -> Int r [] w [] {
+                let mut out = [1, 2, 3, 4, 5];
+                parallel_for i in 0..4 {
+                    out[i] = out[i + 1];
+                }
+                return out[0];
+            }
+        "#;
+        let errs = audit_in_memory("game/par_bad_race.aware", &parse(rw_race), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("data race in 'parallel_for'")
+                    && e.message.contains("overlaps written array/slice 'out'")
+            }),
+            "expected read/write data-race rejection for out[i + 1], got: {errs:?}"
+        );
+
+        // 2e. Reject nested `parallel_for`, `brief`, `loan`, `List.push`, `return`, `break`
+        let bad_nested = r#"
+            fn main() -> Int r [] w [] {
+                let mut out = [0; 4];
+                parallel_for i in 0..4 {
+                    parallel_for j in 0..4 {
+                        out[i] = j;
+                    }
+                    if (i == 2) {
+                        break;
+                    }
+                    if (i == 3) {
+                        return 1;
+                    }
+                }
+                return out[0];
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/par_bad_nested.aware", &parse(bad_nested), None, &[])
+                .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("nested 'parallel_for' is not allowed")),
+            "expected nested parallel_for error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("'break' is not allowed inside a 'parallel_for'")),
+            "expected break inside parallel_for error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("'return' is not allowed inside a 'parallel_for'")),
+            "expected return inside parallel_for error, got: {errs:?}"
+        );
+
+        let bad_alloc = r#"
+            fn main() -> Int r [] w [] {
+                let mut out = [0; 4];
+                let mut xs: List<Int> = List.new();
+                parallel_for i in 0..4 {
+                    brief {
+                        let s = "v" + int_to_str(i);
+                        out[i] = s.len();
+                    }
+                    xs.push(i);
+                }
+                return out[0] + xs.len();
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/par_bad_alloc.aware", &parse(bad_alloc), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("'brief' arena blocks are not allowed inside 'parallel_for'")),
+            "expected brief inside parallel_for error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("heap 'List' mutation '.push()' is not allowed inside 'parallel_for'")),
+            "expected List.push inside parallel_for error, got: {errs:?}"
+        );
     }
 }

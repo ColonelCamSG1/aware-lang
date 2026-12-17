@@ -579,7 +579,8 @@ fn usage_text() -> &'static str {
         "  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]\n",
         "\n",
         "Notes:\n",
-        "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed)."
+        "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
+        "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )
 }
 
