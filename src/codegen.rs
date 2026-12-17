@@ -641,11 +641,13 @@ struct CGenerator<'a> {
     fn_param_modes: HashMap<String, Vec<ParamMode>>,
     list_elem_types: Vec<Type>,
     array_types: Vec<(Type, usize)>,
+    slice_elem_types: Vec<Type>,
     fixed_str_caps: Vec<usize>,
 
     /// Per-function state during body emission.
     var_scopes: Vec<HashMap<String, Type>>,
     ref_params: HashMap<String, ParamMode>,
+    slice_params: HashMap<String, ParamMode>,
     current_fn_return_type: Type,
     active_try_frames: Vec<ActiveTryFrame>,
     loop_try_depth_stack: Vec<usize>,
@@ -901,9 +903,11 @@ impl<'a> CGenerator<'a> {
             fn_param_modes,
             list_elem_types,
             array_types: Vec::new(),
+            slice_elem_types: Vec::new(),
             fixed_str_caps: Vec::new(),
             var_scopes: Vec::new(),
             ref_params: HashMap::new(),
+            slice_params: HashMap::new(),
             current_fn_return_type: Type::Void,
             active_try_frames: Vec::new(),
             loop_try_depth_stack: Vec::new(),
@@ -936,6 +940,7 @@ impl<'a> CGenerator<'a> {
         self.emit_primitive_arrays_and_lists(&mut emitted_arrays, &mut emitted_lists);
         self.emit_user_structs_and_enums(&mut emitted_arrays, &mut emitted_lists);
         self.emit_remaining_arrays_and_lists(&mut emitted_arrays, &mut emitted_lists);
+        self.emit_slice_types();
         self.emit_soa_components();
         self.emit_lease_pools();
         self.emit_os_bridge_externs();
@@ -1513,6 +1518,23 @@ static inline size_t aware_arr_idx(int64_t idx, size_t len, int line) {
             line,
             idx,
             (uint64_t)len
+        );
+        aware_fail(aware_str(err_buf));
+    }
+    return (size_t)idx;
+}
+
+static inline size_t aware_slice_idx(int64_t idx, int64_t len, const char *file, int line) {
+    if (idx < 0LL || idx >= len) {
+        static char err_buf[256];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "slice index out of bounds at %s:%d (index=%" PRId64 ", len=%" PRId64 ")",
+            file,
+            line,
+            idx,
+            len
         );
         aware_fail(aware_str(err_buf));
     }
@@ -2223,6 +2245,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 Box::new(self.resolve_type(inner)),
                 ArrayLen::Lit(self.resolve_array_len(len)),
             ),
+            Type::Slice(inner) => Type::Slice(Box::new(self.resolve_type(inner))),
             other => other.clone(),
         }
     }
@@ -2230,7 +2253,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
     fn type_references_user_def(&self, ty: &Type) -> bool {
         match ty {
             Type::Named(n) => self.struct_names.contains(n) || self.enum_names.contains(n),
-            Type::List(inner) | Type::Array(inner, _) => self.type_references_user_def(inner),
+            Type::List(inner) | Type::Array(inner, _) | Type::Slice(inner) => {
+                self.type_references_user_def(inner)
+            }
             _ => false,
         }
     }
@@ -2266,6 +2291,17 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 );
                 if seen.insert(key) {
                     self.array_types.push((resolved_inner, n));
+                }
+            }
+            Type::Slice(inner) => {
+                self.register_array_type_in_ty(inner, seen);
+                let resolved_inner = self.resolve_type(inner);
+                let key = format!(
+                    "slice_{}",
+                    c_type_suffix(&resolved_inner, &self.const_int_values)
+                );
+                if seen.insert(key) {
+                    self.slice_elem_types.push(resolved_inner);
                 }
             }
             Type::List(inner) => self.register_array_type_in_ty(inner, seen),
@@ -2869,6 +2905,25 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         }
     }
 
+    fn emit_slice_types(&mut self) {
+        if self.slice_elem_types.is_empty() {
+            return;
+        }
+        let slices = self.slice_elem_types.clone();
+        for elem_ty in slices {
+            let suffix = c_type_suffix(&elem_ty, &self.const_int_values);
+            let c_elem = self.c_type(&elem_ty);
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    const {c_elem} *ptr;");
+            let _ = writeln!(self.out, "    int64_t len;");
+            let _ = writeln!(self.out, "}} AwareConstSlice_{suffix};\n");
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    {c_elem} *ptr;");
+            let _ = writeln!(self.out, "    int64_t len;");
+            let _ = writeln!(self.out, "}} AwareSlice_{suffix};\n");
+        }
+    }
+
     fn emit_single_list_runtime(&mut self, elem_ty: &Type) {
         let suffix = c_type_suffix(elem_ty, &self.const_int_values);
         let c_elem = self.c_type(elem_ty);
@@ -3215,6 +3270,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             .unwrap_or_else(|| self.source_file.clone());
         self.var_scopes.clear();
         self.ref_params.clear();
+        self.slice_params.clear();
         self.current_fn_return_type = self.resolve_type(&f.return_type);
         self.active_try_frames.clear();
         self.loop_try_depth_stack.clear();
@@ -3224,9 +3280,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         self.loop_loan_depth_stack.clear();
         let mut root = HashMap::new();
         for p in &f.params {
-            root.insert(p.name.clone(), self.resolve_type(&p.ty));
+            let resolved_pty = self.resolve_type(&p.ty);
+            root.insert(p.name.clone(), resolved_pty.clone());
             if p.mode != ParamMode::Value {
-                self.ref_params.insert(p.name.clone(), p.mode);
+                if matches!(&resolved_pty, Type::Slice(_)) {
+                    self.slice_params.insert(p.name.clone(), p.mode);
+                } else {
+                    self.ref_params.insert(p.name.clone(), p.mode);
+                }
             }
         }
         self.var_scopes.push(root);
@@ -3239,6 +3300,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
         self.var_scopes.clear();
         self.ref_params.clear();
+        self.slice_params.clear();
         self.out.push_str("}\n\n");
         Ok(())
     }
@@ -4261,6 +4323,16 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                 _ => {}
                             }
                         }
+                        if matches!(obj_ty, Type::Slice(_)) && field == "len" {
+                            let recv = self.emit_expr(object)?;
+                            return Ok(format!("(({recv}).len)"));
+                        }
+                        if let Type::Array(_, len) = &obj_ty {
+                            if field == "len" {
+                                let n = self.resolve_array_len(len);
+                                return Ok(format!("{n}LL"));
+                            }
+                        }
                         if matches!(obj_ty, Type::String | Type::FixedStr(_)) {
                             let recv = self.emit_expr_as_aware_string(object)?;
                             let src_file_c = self.current_source_file_c();
@@ -4370,6 +4442,12 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                     span.line
                                 ));
                             }
+                            Some(Type::Slice(inner)) if matches!(inner.as_ref(), Type::Int) => {
+                                return Ok(format!(
+                                    "aware_file_write_bytes({a0}, ({a1}).ptr, (size_t)(({a1}).len), {src_file_c}, {})",
+                                    span.line
+                                ));
+                            }
                             Some(Type::List(inner)) if matches!(inner.as_ref(), Type::Int) => {
                                 return Ok(format!(
                                     "aware_file_write_bytes_list({a0}, {a1}, {src_file_c}, {})",
@@ -4404,6 +4482,79 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                         )?);
                                     }
                                     ParamMode::In | ParamMode::InOut => {
+                                        if let Type::Slice(slice_elem) = &resolved_pty {
+                                            let suffix =
+                                                c_type_suffix(slice_elem, &self.const_int_values);
+                                            let slice_c_ty = if mode == ParamMode::In {
+                                                format!("AwareConstSlice_{suffix}")
+                                            } else {
+                                                format!("AwareSlice_{suffix}")
+                                            };
+                                            let arg_ty = self
+                                                .infer_expr_type(arg)
+                                                .map(|t| self.resolve_type(&t));
+                                            match arg_ty {
+                                                Some(Type::Slice(_)) => {
+                                                    let val = self.emit_expr(arg)?;
+                                                    let arg_is_const = match arg {
+                                                        Expr::Ident(aname, _) => {
+                                                            self.slice_param_mode(aname)
+                                                                == Some(ParamMode::In)
+                                                        }
+                                                        _ => false,
+                                                    };
+                                                    if mode == ParamMode::In && !arg_is_const {
+                                                        arg_strs.push(format!(
+                                                            "(({slice_c_ty}){{ .ptr = ({val}).ptr, .len = ({val}).len }})"
+                                                        ));
+                                                    } else {
+                                                        arg_strs.push(val);
+                                                    }
+                                                }
+                                                Some(Type::Array(elem_ty, arr_len)) => {
+                                                    let n = self.resolve_array_len(&arr_len);
+                                                    if let Expr::Ident(aname, _) = arg {
+                                                        if self.param_ref_mode(aname).is_some() {
+                                                            arg_strs.push(format!(
+                                                                "(({slice_c_ty}){{ .ptr = aware_v_{aname}->data, .len = {n}LL }})"
+                                                            ));
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if matches!(
+                                                        arg,
+                                                        Expr::Ident(_, _)
+                                                            | Expr::FieldAccess { .. }
+                                                            | Expr::Index { .. }
+                                                    ) {
+                                                        let lval = self.emit_expr(arg)?;
+                                                        arg_strs.push(format!(
+                                                            "(({slice_c_ty}){{ .ptr = ({lval}).data, .len = {n}LL }})"
+                                                        ));
+                                                    } else {
+                                                        let arr_ty = Type::Array(elem_ty, arr_len);
+                                                        let c_arr_ty = self.c_type(&arr_ty);
+                                                        let rval = self.emit_expr_as_type(
+                                                            arg,
+                                                            &arr_ty,
+                                                            &format!("{name}(arg{idx})"),
+                                                            arg.span().line,
+                                                        )?;
+                                                        arg_strs.push(format!(
+                                                            "(({slice_c_ty}){{ .ptr = ((const {c_arr_ty}[]){{ {rval} }}[0]).data, .len = {n}LL }})"
+                                                        ));
+                                                    }
+                                                }
+                                                other => {
+                                                    return Err(CodegenError {
+                                                        message: format!(
+                                                            "cannot pass argument of type {other:?} to slice parameter '{resolved_pty}'"
+                                                        ),
+                                                    });
+                                                }
+                                            }
+                                            continue;
+                                        }
                                         if let Expr::Ident(aname, _) = arg {
                                             if self.param_ref_mode(aname).is_some() {
                                                 arg_strs.push(format!("aware_v_{aname}"));
@@ -4597,6 +4748,12 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     let n = self.resolve_array_len(&len);
                     Ok(format!(
                         "({obj}).data[aware_arr_idx({idx}, {n}u, {})]",
+                        span.line
+                    ))
+                } else if matches!(self.infer_expr_type(object), Some(Type::Slice(_))) {
+                    let src_file_c = self.current_source_file_c();
+                    Ok(format!(
+                        "({obj}).ptr[aware_slice_idx({idx}, ({obj}).len, {src_file_c}, {})]",
                         span.line
                     ))
                 } else {
@@ -4793,6 +4950,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 c_type_suffix(inner, &self.const_int_values),
                 self.resolve_array_len(len)
             ),
+            Type::Slice(inner) => format!(
+                "AwareSlice_{}",
+                c_type_suffix(inner, &self.const_int_values)
+            ),
             Type::Named(name) => {
                 if self.lease_names.contains(name) {
                     format!("AwareLeaseHandle_{name}")
@@ -4826,6 +4987,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 c_type_suffix(inner, &self.const_int_values),
                 self.resolve_array_len(len)
             ),
+            Type::Slice(inner) => format!(
+                "((AwareSlice_{}){{ .ptr = NULL, .len = 0LL }})",
+                c_type_suffix(inner, &self.const_int_values)
+            ),
             Type::Named(name) => {
                 if self.lease_names.contains(name) {
                     format!("(AwareLeaseHandle_{name}){{ .slot = 0u, .gen = 0u }}")
@@ -4849,16 +5014,35 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         self.ref_params.get(name).copied()
     }
 
+    fn slice_param_mode(&self, name: &str) -> Option<ParamMode> {
+        for scope in self.var_scopes.iter().skip(1) {
+            if scope.contains_key(name) {
+                return None;
+            }
+        }
+        self.slice_params.get(name).copied()
+    }
+
     fn format_c_params(&self, params: &[crate::parser::Param]) -> String {
         if params.is_empty() {
             return "void".to_string();
         }
         params
             .iter()
-            .map(|p| match p.mode {
-                ParamMode::Value => format!("{} aware_v_{}", self.c_type(&p.ty), p.name),
-                ParamMode::In => format!("const {} *aware_v_{}", self.c_type(&p.ty), p.name),
-                ParamMode::InOut => format!("{} *aware_v_{}", self.c_type(&p.ty), p.name),
+            .map(|p| match (p.mode, self.resolve_type(&p.ty)) {
+                (ParamMode::In, Type::Slice(inner)) => format!(
+                    "AwareConstSlice_{} aware_v_{}",
+                    c_type_suffix(&inner, &self.const_int_values),
+                    p.name
+                ),
+                (ParamMode::InOut, Type::Slice(inner)) => format!(
+                    "AwareSlice_{} aware_v_{}",
+                    c_type_suffix(&inner, &self.const_int_values),
+                    p.name
+                ),
+                (ParamMode::Value, _) => format!("{} aware_v_{}", self.c_type(&p.ty), p.name),
+                (ParamMode::In, _) => format!("const {} *aware_v_{}", self.c_type(&p.ty), p.name),
+                (ParamMode::InOut, _) => format!("{} *aware_v_{}", self.c_type(&p.ty), p.name),
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -5000,6 +5184,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
                         },
+                        Some(Type::Slice(_) | Type::Array(_, _)) => match field.as_str() {
+                            "len" => Some(Type::Int),
+                            _ => None,
+                        },
                         _ => None,
                     }
                 }
@@ -5049,7 +5237,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 None
             }
             Expr::Index { object, .. } => match self.infer_expr_type(object) {
-                Some(Type::Array(elem_ty, _)) => Some(self.resolve_type(&elem_ty)),
+                Some(Type::Array(elem_ty, _) | Type::Slice(elem_ty)) => {
+                    Some(self.resolve_type(&elem_ty))
+                }
                 _ => None,
             },
         }
@@ -5140,6 +5330,7 @@ fn c_type_suffix(ty: &Type, const_int_values: &HashMap<String, i64>) -> String {
             c_type_suffix(inner, const_int_values),
             resolve_array_len_map(len, const_int_values)
         ),
+        Type::Slice(inner) => format!("Slice_{}", c_type_suffix(inner, const_int_values)),
     }
 }
 
@@ -5157,7 +5348,7 @@ fn register_list_type(
                 out.push((**inner).clone());
             }
         }
-        Type::Array(inner, _) => {
+        Type::Array(inner, _) | Type::Slice(inner) => {
             register_list_type(inner, const_int_values, seen, out);
         }
         _ => {}
@@ -8250,6 +8441,312 @@ mod tests {
             tri_body.contains("set_blend_mode_cached(")
                 && !tri_body.contains("SDL_SetRenderDrawBlendMode("),
             "display_draw_filled_triangle must use cached blend mode helper:\n{tri_body}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_length_generic_slices_zero_warnings() {
+        let src = r#"
+            struct Vec2 {
+                x: Float,
+                y: Float,
+            }
+
+            fn sort_ints(inout xs: [Int]) -> Void r [] w [] {
+                for i in 0..xs.len() {
+                    for j in (i + 1)..xs.len() {
+                        if (xs[j] < xs[i]) {
+                            let tmp = xs[i];
+                            xs[i] = xs[j];
+                            xs[j] = tmp;
+                        }
+                    }
+                }
+            }
+
+            fn sum_ints(in xs: [Int]) -> Int r [] w [] {
+                let mut total = 0;
+                for i in 0..xs.len() {
+                    total += xs[i];
+                }
+                return total;
+            }
+
+            fn sort_and_total(inout xs: [Int]) -> Int r [] w [] {
+                sort_ints(xs);
+                return sum_ints(xs);
+            }
+
+            fn translate_pts(inout pts: [Vec2], dx: Float) -> Void r [] w [] {
+                for i in 0..pts.len() {
+                    pts[i].x += dx;
+                }
+            }
+
+            fn main() -> Int r [] w [OsConsole] {
+                let mut small = [40, 10, 30, 20];
+                let mut big = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+                let s_sum = sort_and_total(small);
+                let b_sum = sort_and_total(big);
+                let lit_sum = sum_ints([5, 10, 15]);
+                let mut pts = [Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 3.0, y: 4.0 }];
+                translate_pts(pts, 10.0);
+                os_log("small_first", small[0]);
+                os_log("small_last", small[3]);
+                os_log("small_sum", s_sum);
+                os_log("big_first", big[0]);
+                os_log("big_last", big[15]);
+                os_log("big_sum", b_sum);
+                os_log("lit_sum", lit_sum);
+                os_log("pt0_x", pts[0].x as Int);
+                os_log("pt0_y", pts[0].y as Int);
+                os_log("pt1_x", pts[1].x as Int);
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("slices.aware", &program, Some(&lock), &bridge)
+            .expect("length-generic slice program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "slices.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        assert!(
+            c_code.contains("typedef struct {\n    const int64_t *ptr;\n    int64_t len;\n} AwareConstSlice_Int;"),
+            "expected AwareConstSlice_Int fat pointer struct, got:\n{c_code}"
+        );
+        assert!(
+            c_code.contains("typedef struct {\n    int64_t *ptr;\n    int64_t len;\n} AwareSlice_Int;"),
+            "expected AwareSlice_Int fat pointer struct, got:\n{c_code}"
+        );
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_slices_{}",
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            extra_link_flags: vec!["-Werror".to_string()],
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("slice C11 codegen must compile with zero warnings (-Werror)");
+
+        let run_out = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] small_first: 10"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] small_last: 40"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] small_sum: 100"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] big_first: 1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] big_last: 16"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] big_sum: 136"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] lit_sum: 30"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] pt0_x: 11"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] pt0_y: 2"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] pt1_x: 13"), "got:\n{stdout}");
+    }
+
+    #[test]
+    fn slice_out_of_bounds_traps_loudly_at_runtime() {
+        let src = r#"
+            fn peek_at(in xs: [Int], idx: Int) -> Int r [] w [] {
+                return xs[idx];
+            }
+
+            fn main() -> Int r [] w [] {
+                let arr = [10, 20, 30, 40];
+                return peek_at(arr, 4);
+            }
+        "#;
+
+        let program = parse(src);
+        audit_in_memory("slice_oob.aware", &program, None, &[])
+            .expect("slice OOB runtime test program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "slice_oob.aware",
+            &program,
+            &[],
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_slice_oob_{}",
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            extra_link_flags: vec!["-Werror".to_string()],
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("slice OOB C11 codegen must compile cleanly");
+
+        let run_out = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            !run_out.status.success(),
+            "out-of-bounds slice index must exit non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stderr.contains("slice index out of bounds")
+                && stderr.contains("slice_oob.aware:")
+                && stderr.contains("index=4")
+                && stderr.contains("len=4"),
+            "expected loud slice OOB diagnostic with file:line, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn sdl3_batched_triangles_compile_cleanly_and_run_headless() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = match find_c_compiler(TargetPlatform::LinuxX86_64) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[project_root.join("os_bridge")],
+            &["-lSDL3".to_string()],
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_sdl3_tri_batch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(
+            dir.join("os_bridge/io.aware"),
+            include_str!("../os_bridge/io.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/fs.aware"),
+            include_str!("../os_bridge/fs.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.h"),
+            include_str!("../os_bridge/sdl3_bridge.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.c"),
+            include_str!("../os_bridge/sdl3_bridge.c"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        let main_path = dir.join("main.aware");
+        let src = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [Input] w [Display] {
+                let ok = display_open("Triangle Batch Test", 320, 200);
+                if (ok == 0) {
+                    return 1;
+                }
+                for frame in 0..5 {
+                    let quit = input_poll();
+                    if (quit == 1) {
+                        break;
+                    }
+                    display_clear(10, 12, 18);
+                    display_begin_triangles();
+                    for i in 0..64 {
+                        let x = (i * 4) + frame;
+                        display_push_triangle(x, 20, x + 20, 80, x - 10, 80, 220, 120, 60, 255);
+                    }
+                    for j in 0..16 {
+                        let x = j * 16;
+                        display_push_triangle(x, 100, x + 30, 160, x, 160, 60, 180, 255, 140);
+                    }
+                    display_flush_triangles();
+                    // Verify legacy single-triangle API remains backwards compatible.
+                    display_draw_filled_triangle(10, 10, 30, 10, 20, 30, 255, 255, 255, 255);
+                    display_present();
+                }
+                display_close();
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(src))
+            .expect("SDL3 batched triangle program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "main.aware",
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("SDL3 batched triangle codegen should succeed");
+
+        let bin_path = dir.join("tri_batch_test");
+        let opts = BuildOptions {
+            extra_c_sources: vec![dir.join("os_bridge/sdl3_bridge.c")],
+            extra_include_dirs: vec![dir.join("os_bridge")],
+            extra_link_flags: vec!["-lSDL3".to_string(), "-Werror".to_string()],
+            requires_sdl3: true,
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("SDL3 batched triangle build must compile cleanly against -lSDL3 with -Werror");
+
+        let run_out = Command::new(&bin_path)
+            .env("SDL_VIDEODRIVER", "dummy")
+            .output()
+            .expect("failed to execute headless SDL3 batched triangle binary");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            run_out.status.success(),
+            "headless SDL3 batched triangle binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
         );
     }
 }

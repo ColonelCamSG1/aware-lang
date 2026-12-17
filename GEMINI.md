@@ -209,7 +209,31 @@ fn build_frame(in mesh: Mesh, inout frame: FrameBuf) -> Void r [] w [] {
 ```
 
 - **Zero-Copy C11 Lowering:** `in name: T` emits `const T *` and `inout name: T` emits `T *` in C11. Callers pass arguments with normal call syntax (`build_frame(mesh, frame)`); `awarec` takes the address automatically (or forwards existing `in`/`inout` pointers directly) with zero copies.
-- **Eligible Types & Zero Contract Overhead:** `in` and `inout` apply to value `struct`s and fixed-size `[T; N]` arrays (using them on primitives is a **hard compile error**). Passing local data by `in`/`inout` requires **no** extra `r [...]` or `w [...]` contracts.
+- **Length-Generic Slice Parameters (`in [T]` / `inout [T]`):** Functions that operate on arrays of arbitrary length accept unsized slices `in [T]` (read-only) or `inout [T]` (mutable), matching any fixed-size `[T; N]` array or existing slice of element type `T` at the call site:
+  ```aware
+  fn sort_ints(inout xs: [Int]) -> Void r [] w [] {
+      for i in 0..xs.len() {
+          for j in (i + 1)..xs.len() {
+              if (xs[j] < xs[i]) {
+                  let tmp = xs[i];
+                  xs[i] = xs[j];
+                  xs[j] = tmp;
+              }
+          }
+      }
+  }
+
+  fn sum_ints(in xs: [Int]) -> Int r [] w [] {
+      let mut total = 0;
+      for i in 0..xs.len() {
+          total += xs[i];
+      }
+      return total;
+  }
+  ```
+  - **Fat-Pointer C11 Lowering & Bounds Checks:** `in [T]` lowers to `typedef struct { const T *ptr; int64_t len; } AwareConstSlice_<T>;` and `inout [T]` lowers to `typedef struct { T *ptr; int64_t len; } AwareSlice_<T>;`. Slices support `.len() -> Int` and runtime bounds-checked indexing (`xs[i]`), trapping loudly to `stderr` with `file:line`, index, and length on negative or out-of-bounds access.
+  - **Parameter-Only Views:** Unsized slice types `[T]` are valid only on `in` and `inout` function parameters (forgetting `in`/`inout`, nesting unsized slices like `[[Int]]`, returning `[T]`, storing `[T]` in `comp`/`struct`/`enum`, or binding a slice directly to a `let` variable are **hard compile errors**).
+- **Eligible Types & Zero Contract Overhead:** `in` and `inout` apply to value `struct`s, fixed-size `[T; N]` arrays, and unsized `[T]` slices (using them on primitives is a **hard compile error**). Passing local data by `in`/`inout` requires **no** extra `r [...]` or `w [...]` contracts.
 - **Compile-Time Mutability & Aliasing Rules:**
   - Mutating an `in` parameter (assigning to it, mutating a field/element, or passing it to an `inout` parameter) is a **hard compile error**.
   - Passing an argument to an `inout` parameter requires a mutable local binding (`let mut`) or another `inout` parameter; passing an immutable binding, `in` parameter, or temporary expression is a **hard compile error**.
@@ -351,7 +375,7 @@ Backed by the zero-boilerplate C11 wrapper (`os_bridge/sdl3_bridge.h`, `os_bridg
 
 | Contract | Bridge Functions | Description |
 | :--- | :--- | :--- |
-| **`w [Display]`** | `display_open(title, width, height) -> Int`, `display_clear(red, green, blue)`, `display_draw_rect(x, y, width, height, red, green, blue)`, `display_draw_line(x1, y1, x2, y2, red, green, blue)`, `display_draw_filled_triangle(x1, y1, x2, y2, x3, y3, red, green, blue, alpha)`, `display_load_bmp(path) -> Int`, `display_draw_texture(id, x, y, width, height)`, `display_free_texture(id)`, `display_draw_text(text, x, y, red, green, blue)`, `display_present()`, `display_close()` | Window + hardware-accelerated 2D renderer lifecycle, filled rectangles, lines (`SDL_RenderLine`), stack-allocated filled triangles (`SDL_RenderGeometry`, zero heap alloc, alpha-blended when `alpha < 255`), fixed-table integer-handle BMP textures (`-1` on load failure, auto-freed on `display_close()`), built-in debug text rendering (`SDL_RenderDebugText`), and VSync presentation (uncapped when `SDL_VIDEODRIVER=dummy` or `AWARE_UNCAPPED=1` for headless soak tests). |
+| **`w [Display]`** | `display_open(title, width, height) -> Int`, `display_clear(red, green, blue)`, `display_draw_rect(x, y, width, height, red, green, blue)`, `display_draw_line(x1, y1, x2, y2, red, green, blue)`, `display_draw_filled_triangle(x1, y1, x2, y2, x3, y3, red, green, blue, alpha)`, `display_begin_triangles()`, `display_push_triangle(x1, y1, x2, y2, x3, y3, red, green, blue, alpha)`, `display_flush_triangles()`, `display_load_bmp(path) -> Int`, `display_draw_texture(id, x, y, width, height)`, `display_free_texture(id)`, `display_draw_text(text, x, y, red, green, blue)`, `display_present()`, `display_close()` | Window + hardware-accelerated 2D renderer lifecycle, filled rectangles, lines (`SDL_RenderLine`), single filled triangles (`display_draw_filled_triangle`), **batched triangle submission** (`display_begin_triangles` / `display_push_triangle` / `display_flush_triangles` backed by a static vertex buffer with zero per-frame heap allocations, submitting queued triangles in a single `SDL_RenderGeometry` draw call per blend mode while preserving draw order), fixed-table integer-handle BMP textures (`-1` on load failure, auto-freed on `display_close()`), built-in debug text rendering (`SDL_RenderDebugText`), and VSync presentation (uncapped when `SDL_VIDEODRIVER=dummy` or `AWARE_UNCAPPED=1` for headless soak tests). |
 | **`r [Input]`** | `input_poll() -> Int`, `input_key_down(scancode) -> Int`, `input_mouse_x() -> Int`, `input_mouse_y() -> Int`, `input_mouse_down(button) -> Int` | Event polling (`1` on quit/close), SDL3 scancode keyboard queries, and mouse coordinates/buttons (`1`=left, `2`=middle, `3`=right). |
 | **`w [Audio]`** | `audio_beep(freq, duration_ms) -> Int`, `audio_play_wav(path) -> Int` | SDL3 audio stream tone synthesis and WAV playback. |
 | **`r [Time]`** | `time_ticks_ms() -> Int`, `time_delta() -> Float`, `time_sleep_ms(ms)` | Monotonic millisecond ticks (`SDL_GetTicks`), clamped frame delta seconds (`time_delta()`), and millisecond sleep (`SDL_Delay`). |
@@ -467,7 +491,7 @@ param_list     := param ( "," param )* ","? ;
 param          := ( "in" | "inout" )? IDENT ":" type ;
 ident_list     := IDENT ( "," IDENT )* ","? ;
 
-type           := "Int" | "Float" | "Bool" | "String" | "Str" "<" ( INT | qualified_ident ) ">" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | qualified_ident ) "]" | qualified_ident ;
+type           := "Int" | "Float" | "Bool" | "String" | "Str" "<" ( INT | qualified_ident ) ">" | "Void" | "List" "<" type ">" | "[" type ( ";" ( INT | qualified_ident ) )? "]" | qualified_ident ;
 qualified_ident := IDENT ( "::" IDENT )? ;
 
 block          := "{" stmt* "}" ;

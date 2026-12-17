@@ -17,10 +17,17 @@
 #endif
 
 #define AWARE_SDL_MAX_TEXTURES 256
+#ifndef AWARE_SDL_TRI_BATCH_MAX_TRIS
+#define AWARE_SDL_TRI_BATCH_MAX_TRIS 16384
+#endif
+#define AWARE_SDL_TRI_BATCH_MAX_VERTS (AWARE_SDL_TRI_BATCH_MAX_TRIS * 3)
 
 static SDL_Window *g_window = NULL;
 static SDL_Renderer *g_renderer = NULL;
 static SDL_Texture *g_textures[AWARE_SDL_MAX_TEXTURES];
+static SDL_Vertex g_tri_batch_verts[AWARE_SDL_TRI_BATCH_MAX_VERTS];
+static int g_tri_batch_count = 0;
+static SDL_BlendMode g_tri_batch_mode = SDL_BLENDMODE_NONE;
 static SDL_AudioStream *g_beep_stream = NULL;
 static SDL_AudioStream *g_wav_stream = NULL;
 static bool g_quit_requested = false;
@@ -89,6 +96,16 @@ static void set_blend_mode_cached(SDL_BlendMode mode) {
     }
 }
 
+static void flush_tri_batch_internal(void) {
+    if (g_renderer == NULL || g_tri_batch_count <= 0) {
+        g_tri_batch_count = 0;
+        return;
+    }
+    set_blend_mode_cached(g_tri_batch_mode);
+    SDL_RenderGeometry(g_renderer, NULL, g_tri_batch_verts, g_tri_batch_count, NULL, 0);
+    g_tri_batch_count = 0;
+}
+
 static void destroy_all_textures(void) {
     for (int i = 0; i < AWARE_SDL_MAX_TEXTURES; ++i) {
         if (g_textures[i] != NULL) {
@@ -139,6 +156,8 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
     }
     SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
     g_blend_mode = SDL_BLENDMODE_NONE;
+    g_tri_batch_count = 0;
+    g_tri_batch_mode = SDL_BLENDMODE_NONE;
     g_quit_requested = false;
     g_last_delta_ns = SDL_GetTicksNS();
     g_has_delta_stamp = false;
@@ -149,6 +168,7 @@ void aware_sdl_display_clear(int64_t red, int64_t green, int64_t blue) {
     if (g_renderer == NULL) {
         return;
     }
+    g_tri_batch_count = 0;
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderClear(g_renderer);
 }
@@ -238,6 +258,72 @@ void aware_sdl_display_draw_filled_triangle(
 
     set_blend_mode_cached((a_u8 < 255u) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
     SDL_RenderGeometry(g_renderer, NULL, verts, 3, NULL, 0);
+}
+
+void aware_sdl_display_begin_triangles(void) {
+    g_tri_batch_count = 0;
+}
+
+void aware_sdl_display_push_triangle(
+    int64_t x1,
+    int64_t y1,
+    int64_t x2,
+    int64_t y2,
+    int64_t x3,
+    int64_t y3,
+    int64_t red,
+    int64_t green,
+    int64_t blue,
+    int64_t alpha
+) {
+    if (g_renderer == NULL) {
+        return;
+    }
+    Uint8 r_u8 = clamp_u8(red);
+    Uint8 g_u8 = clamp_u8(green);
+    Uint8 b_u8 = clamp_u8(blue);
+    Uint8 a_u8 = clamp_u8(alpha);
+    SDL_BlendMode mode = (a_u8 < 255u) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE;
+
+    if (g_tri_batch_count > 0 &&
+        (g_tri_batch_mode != mode || g_tri_batch_count + 3 > AWARE_SDL_TRI_BATCH_MAX_VERTS)) {
+        flush_tri_batch_internal();
+    }
+    if (g_tri_batch_count == 0) {
+        g_tri_batch_mode = mode;
+    }
+
+    const float inv255 = 1.0f / 255.0f;
+    SDL_FColor col;
+    col.r = (float)r_u8 * inv255;
+    col.g = (float)g_u8 * inv255;
+    col.b = (float)b_u8 * inv255;
+    col.a = (float)a_u8 * inv255;
+
+    SDL_Vertex *v = &g_tri_batch_verts[g_tri_batch_count];
+    v[0].position.x = (float)x1;
+    v[0].position.y = (float)y1;
+    v[0].color = col;
+    v[0].tex_coord.x = 0.0f;
+    v[0].tex_coord.y = 0.0f;
+
+    v[1].position.x = (float)x2;
+    v[1].position.y = (float)y2;
+    v[1].color = col;
+    v[1].tex_coord.x = 0.0f;
+    v[1].tex_coord.y = 0.0f;
+
+    v[2].position.x = (float)x3;
+    v[2].position.y = (float)y3;
+    v[2].color = col;
+    v[2].tex_coord.x = 0.0f;
+    v[2].tex_coord.y = 0.0f;
+
+    g_tri_batch_count += 3;
+}
+
+void aware_sdl_display_flush_triangles(void) {
+    flush_tri_batch_internal();
 }
 
 int64_t aware_sdl_display_load_bmp(AwareString path) {
@@ -334,6 +420,9 @@ void aware_sdl_display_present(void) {
     if (g_renderer == NULL) {
         return;
     }
+    if (g_tri_batch_count > 0) {
+        flush_tri_batch_internal();
+    }
     SDL_RenderPresent(g_renderer);
     if (!g_vsync_enabled && !g_headless_uncapped) {
         SDL_Delay(16u);
@@ -365,6 +454,8 @@ void aware_sdl_display_close(void) {
     g_vsync_enabled = false;
     g_headless_uncapped = false;
     g_blend_mode = SDL_BLENDMODE_NONE;
+    g_tri_batch_count = 0;
+    g_tri_batch_mode = SDL_BLENDMODE_NONE;
     g_last_delta_ns = 0u;
     g_has_delta_stamp = false;
     SDL_Quit();

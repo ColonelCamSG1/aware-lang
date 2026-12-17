@@ -49,6 +49,20 @@ void aware_sdl_display_draw_filled_triangle(
     int64_t blue,
     int64_t alpha
 );
+void aware_sdl_display_begin_triangles(void);
+void aware_sdl_display_push_triangle(
+    int64_t x1,
+    int64_t y1,
+    int64_t x2,
+    int64_t y2,
+    int64_t x3,
+    int64_t y3,
+    int64_t red,
+    int64_t green,
+    int64_t blue,
+    int64_t alpha
+);
+void aware_sdl_display_flush_triangles(void);
 int64_t aware_sdl_display_load_bmp(AwareString path);
 void aware_sdl_display_draw_texture(
     int64_t id,

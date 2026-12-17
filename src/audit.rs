@@ -1246,6 +1246,7 @@ impl<'a> ModuleRewriter<'a> {
                 };
                 Type::Array(Box::new(new_inner), new_len)
             }
+            Type::Slice(inner) => Type::Slice(Box::new(self.rewrite_type(inner, span))),
             other => other.clone(),
         }
     }
@@ -4406,11 +4407,33 @@ impl<'a> Auditor<'a> {
                 self.validate_array_len(len, span);
                 self.validate_type_array_lens(inner, span);
             }
+            Type::Slice(inner) => self.validate_type_array_lens(inner, span),
             Type::FixedStr(len) => {
                 self.validate_array_len(len, span);
             }
             Type::List(inner) => self.validate_type_array_lens(inner, span),
             _ => {}
+        }
+    }
+
+    fn type_contains_slice(ty: &Type) -> bool {
+        match ty {
+            Type::Slice(_) => true,
+            Type::Array(inner, _) | Type::List(inner) => Self::type_contains_slice(inner),
+            _ => false,
+        }
+    }
+
+    fn reject_slice_type(&mut self, ty: &Type, context: &str, span: Span) {
+        if Self::type_contains_slice(ty) {
+            self.push_error(
+                AuditRule::TypeSafety,
+                self.source_path.clone(),
+                Some(span),
+                format!(
+                    "unsized slice type '{ty}' is not allowed in {context}; slices are only supported in 'in' and 'inout' function parameters"
+                ),
+            );
         }
     }
 
@@ -4485,6 +4508,8 @@ impl<'a> Auditor<'a> {
             (Type::Array(e_elem, e_len), Type::Array(a_elem, a_len)) if e_len == a_len => {
                 self.is_type_assignable(e_elem, a_elem, env)
             }
+            (Type::Slice(e_elem), Type::Slice(a_elem)) => env.types_eq(e_elem, a_elem),
+            (Type::Slice(e_elem), Type::Array(a_elem, _)) => env.types_eq(e_elem, a_elem),
             _ => false,
         }
     }
@@ -4495,17 +4520,20 @@ impl<'a> Auditor<'a> {
                 Item::Component(c) | Item::LeaseComponent(c) => {
                     for f in &c.fields {
                         self.validate_type_array_lens(&f.ty, f.span);
+                        self.reject_slice_type(&f.ty, &format!("component field '{}.{}'", c.name, f.name), f.span);
                     }
                 }
                 Item::Struct(s) => {
                     for f in &s.fields {
                         self.validate_type_array_lens(&f.ty, f.span);
+                        self.reject_slice_type(&f.ty, &format!("struct field '{}.{}'", s.name, f.name), f.span);
                     }
                 }
                 Item::Enum(e) => {
                     for v in &e.variants {
                         if let Some(pty) = &v.payload {
                             self.validate_type_array_lens(pty, v.span);
+                            self.reject_slice_type(pty, &format!("enum variant '{}::{}'", e.name, v.name), v.span);
                         }
                     }
                 }
@@ -4523,17 +4551,48 @@ impl<'a> Auditor<'a> {
                             );
                         }
                         self.validate_type_array_lens(&p.ty, p.span);
+                        self.reject_slice_type(&p.ty, &format!("extern fn '{}' parameter '{}'", e.name, p.name), p.span);
                     }
                     self.validate_type_array_lens(&e.return_type, e.span);
+                    self.reject_slice_type(&e.return_type, &format!("extern fn '{}' return type", e.name), e.span);
                 }
                 Item::Fn(f) => {
                     self.current_file = self.fn_source_file(&f.name);
                     let mut env = self.make_type_env(f);
                     for p in &f.params {
                         self.validate_type_array_lens(&p.ty, p.span);
-                        if p.mode != ParamMode::Value {
-                            let resolved = env.resolve_type(&p.ty);
-                            let is_ref_eligible = matches!(&resolved, Type::Array(_, _))
+                        let resolved = env.resolve_type(&p.ty);
+                        if p.mode == ParamMode::Value {
+                            if matches!(&resolved, Type::Slice(_)) {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(p.span),
+                                    format!(
+                                        "slice parameter '{}' must use 'in' or 'inout' mode (e.g., 'in {resolved}' or 'inout {resolved}')",
+                                        p.name
+                                    ),
+                                );
+                            } else {
+                                self.reject_slice_type(&resolved, &format!("parameter '{}'", p.name), p.span);
+                            }
+                        } else {
+                            if let Type::Slice(inner) = &resolved {
+                                if Self::type_contains_slice(inner) {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(p.span),
+                                        format!(
+                                            "nested unsized slice type '{resolved}' is not supported for parameter '{}'",
+                                            p.name
+                                        ),
+                                    );
+                                }
+                            } else {
+                                self.reject_slice_type(&resolved, &format!("parameter '{}'", p.name), p.span);
+                            }
+                            let is_ref_eligible = matches!(&resolved, Type::Array(_, _) | Type::Slice(_))
                                 || matches!(&resolved, Type::Named(sn) if self.structs.contains_key(sn));
                             if !is_ref_eligible {
                                 self.push_error(
@@ -4541,7 +4600,7 @@ impl<'a> Auditor<'a> {
                                     self.source_path.clone(),
                                     Some(p.span),
                                     format!(
-                                        "'{}' parameter '{}' must have a value struct or fixed-size array type, found '{resolved}'",
+                                        "'{}' parameter '{}' must have a value struct, fixed-size array '[T; N]', or slice '[T]' type, found '{resolved}'",
                                         p.mode, p.name
                                     ),
                                 );
@@ -4549,9 +4608,14 @@ impl<'a> Auditor<'a> {
                         }
                     }
                     self.validate_type_array_lens(&f.return_type, f.span);
+                    self.reject_slice_type(&f.return_type, "function return type", f.span);
                     self.check_list_types_block(&f.body, &f.return_type, &mut env);
                 }
-                Item::Import(_) | Item::Const(_) => {}
+                Item::Const(c) => {
+                    self.validate_type_array_lens(&c.ty, c.span);
+                    self.reject_slice_type(&c.ty, &format!("const '{}'", c.name), c.span);
+                }
+                Item::Import(_) => {}
             }
         }
         self.current_file = self.source_path.clone();
@@ -4669,6 +4733,7 @@ impl<'a> Auditor<'a> {
                     .map(|t| env.resolve_type(t))
                     .or_else(|| env.infer_expr_type(value));
                 if let Some(t) = resolved {
+                    self.reject_slice_type(&t, &format!("local binding '{name}'"), *span);
                     env.insert(name.clone(), t);
                 }
             }
@@ -4713,7 +4778,9 @@ impl<'a> Auditor<'a> {
                                 "cannot assign to indexed element of temporary expression",
                             );
                         }
-                        if let Some(Type::Array(elem_ty, _)) = env.infer_expr_type(object) {
+                        if let Some(Type::Array(elem_ty, _) | Type::Slice(elem_ty)) =
+                            env.infer_expr_type(object)
+                        {
                             if let Some(actual_ty) = env.infer_expr_type(value) {
                                 if !self.is_type_assignable(&elem_ty, &actual_ty, env) {
                                     self.push_error(
@@ -5448,6 +5515,32 @@ impl<'a> Auditor<'a> {
                                     );
                                 }
                             }
+                        } else if matches!(obj_ty, Type::Slice(_) | Type::Array(_, _)) {
+                            match field.as_str() {
+                                "len" => {
+                                    if !args.is_empty() {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.len' expects 0 arguments, found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    }
+                                }
+                                other => {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "unknown method '.{other}' on '{obj_ty}' (supported: len)"
+                                        ),
+                                    );
+                                }
+                            }
                         }
                     }
                 } else if let Expr::Ident(fn_name, _) = callee.as_ref() {
@@ -5652,7 +5745,9 @@ impl<'a> Auditor<'a> {
                                     let resolved = env.resolve_type(&t1);
                                     let is_int_bytes = matches!(
                                         &resolved,
-                                        Type::Array(inner, _) | Type::List(inner)
+                                        Type::Array(inner, _)
+                                            | Type::Slice(inner)
+                                            | Type::List(inner)
                                             if matches!(inner.as_ref(), Type::Int)
                                     );
                                     if !is_int_bytes {
@@ -5661,7 +5756,7 @@ impl<'a> Auditor<'a> {
                                             self.source_path.clone(),
                                             Some(args[1].span()),
                                             format!(
-                                                "type mismatch in 'file_write_bytes(...)' arg 2 (data): expected '[Int; N]' or 'List<Int>', found '{resolved}'"
+                                                "type mismatch in 'file_write_bytes(...)' arg 2 (data): expected '[Int; N]', '[Int]', or 'List<Int>', found '{resolved}'"
                                             ),
                                         );
                                     }
@@ -5818,6 +5913,23 @@ impl<'a> Auditor<'a> {
                                         &format!("{fn_name}({})", param.name),
                                         arg.span(),
                                     );
+                                    let expected_ty = env.resolve_type(&param.ty);
+                                    if matches!(&expected_ty, Type::Slice(_)) {
+                                        if let Some(actual_ty) = env.infer_expr_type(arg) {
+                                            if !self.is_type_assignable(&expected_ty, &actual_ty, env) {
+                                                let callee_disp = self.display_fn_name(fn_name);
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    format!(
+                                                        "type mismatch for slice parameter '{}' of '{callee_disp}': expected '{expected_ty}', found '{actual_ty}'",
+                                                        param.name
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6023,7 +6135,10 @@ impl<'a> Auditor<'a> {
             Expr::Index { object, index, .. } => {
                 self.check_list_types_expr(object, env);
                 self.check_list_types_expr(index, env);
-                if matches!(env.infer_expr_type(object), Some(Type::Array(_, _))) {
+                if matches!(
+                    env.infer_expr_type(object),
+                    Some(Type::Array(_, _) | Type::Slice(_))
+                ) {
                     if let Some(idx_ty) = env.infer_expr_type(index) {
                         if idx_ty != Type::Int {
                             self.push_error(
@@ -6514,7 +6629,21 @@ impl<'a> Auditor<'a> {
                         }
                         Some(b) => match target {
                             Expr::Ident(_, _) => {
-                                if !b.mutable {
+                                if matches!(&b.ty, Some(Type::Slice(_))) {
+                                    let msg = if b.param_mode == ParamMode::In {
+                                        format!("cannot mutate read-only 'in' slice parameter '{root}'")
+                                    } else {
+                                        format!(
+                                            "cannot reassign slice parameter '{root}' directly; mutate elements with '{root}[i] = ...' instead"
+                                        )
+                                    };
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        msg,
+                                    );
+                                } else if !b.mutable {
                                     let msg = if b.param_mode == ParamMode::In {
                                         format!("cannot mutate read-only 'in' parameter '{root}'")
                                     } else if b.is_param {
@@ -6538,10 +6667,20 @@ impl<'a> Auditor<'a> {
                                     Some(Type::Named(sname)) if self.structs.contains_key(sname)
                                 );
                                 let is_fixed_array = matches!(&b.ty, Some(Type::Array(_, _)));
-                                if (is_value_struct || is_fixed_array) && !b.mutable {
-                                    let kind = if is_fixed_array { "array" } else { "struct" };
-                                    let target_noun =
-                                        if is_fixed_array { "element" } else { "field" };
+                                let is_slice = matches!(&b.ty, Some(Type::Slice(_)));
+                                if (is_value_struct || is_fixed_array || is_slice) && !b.mutable {
+                                    let kind = if is_slice {
+                                        "slice"
+                                    } else if is_fixed_array {
+                                        "array"
+                                    } else {
+                                        "struct"
+                                    };
+                                    let target_noun = if is_fixed_array || is_slice {
+                                        "element"
+                                    } else {
+                                        "field"
+                                    };
                                     let msg = if b.param_mode == ParamMode::In {
                                         format!(
                                             "cannot mutate {target_noun} of read-only 'in' {kind} parameter '{root}'"
@@ -7860,7 +7999,7 @@ fn collect_user_type_deps(
                 out.push((name.clone(), span));
             }
         }
-        Type::List(inner) | Type::Array(inner, _) => {
+        Type::List(inner) | Type::Array(inner, _) | Type::Slice(inner) => {
             collect_user_type_deps(inner, structs, enums, span, out)
         }
         _ => {}
@@ -7979,6 +8118,7 @@ impl TypeEnv {
                 Box::new(self.resolve_type(inner)),
                 self.resolve_array_len(len),
             ),
+            Type::Slice(inner) => Type::Slice(Box::new(self.resolve_type(inner))),
             other => other.clone(),
         }
     }
@@ -8191,13 +8331,19 @@ impl TypeEnv {
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
                         },
+                        Some(Type::Slice(_) | Type::Array(_, _)) => match field.as_str() {
+                            "len" => Some(Type::Int),
+                            _ => None,
+                        },
                         _ => None,
                     }
                 }
                 _ => None,
             },
             Expr::Index { object, .. } => match self.infer_expr_type(object) {
-                Some(Type::Array(elem_ty, _)) => Some(self.resolve_type(&elem_ty)),
+                Some(Type::Array(elem_ty, _) | Type::Slice(elem_ty)) => {
+                    Some(self.resolve_type(&elem_ty))
+                }
                 _ => None,
             },
         }
@@ -8621,7 +8767,7 @@ impl<'a> LivenessTracker<'a> {
                         // Check fixed-size array element assignment (e.g., `arr[i] = val;`, `grid.cells[i] = val;`, `pts[i].x = 3.0;`)
                         if let Some(root_name) = root_ident_name(target) {
                             let root_ty = self.type_env.lookup(root_name).cloned();
-                            if matches!(root_ty, Some(Type::Array(_, _)))
+                            if matches!(root_ty, Some(Type::Array(_, _) | Type::Slice(_)))
                                 || matches!(&root_ty, Some(Type::Named(sn)) if self.structs.contains_key(sn))
                             {
                                 // Collect all index expressions inside target without treating root array as read yet.
@@ -9135,6 +9281,9 @@ impl<'a> LivenessTracker<'a> {
                         } else if let Some(root_name) = root_ident_name(object) {
                             self.analyze_array_target_indices(object, state);
                             if let Some(vid) = self.lookup_var(root_name) {
+                                if self.inout_param_ids.contains(&vid) {
+                                    self.ever_read_vars.insert(vid);
+                                }
                                 let wid = self.alloc_write(
                                     WriteOrigin::LocalAssign {
                                         var_id: vid,
@@ -12566,9 +12715,180 @@ mod tests {
         assert!(
             errs.iter().any(|e| {
                 e.message
-                    .contains("'inout' parameter 'x' must have a value struct or fixed-size array type")
+                    .contains("'inout' parameter 'x' must have a value struct, fixed-size array '[T; N]', or slice '[T]' type")
             }),
             "expected primitive inout type error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn slice_params_enforce_mutability_aliasing_and_placement() {
+        // 1. Valid: different-length fixed arrays passed to same `inout [Int]` and `in [Int]`,
+        //    plus forwarding `inout [Int]` -> `in [Int]` and struct slices `inout [Vec2]`.
+        let valid_src = r#"
+            struct Vec2 { x: Float, y: Float }
+
+            fn sum_ints(in xs: [Int]) -> Int r [] w [] {
+                let mut total = 0;
+                for i in 0..xs.len() {
+                    total += xs[i];
+                }
+                return total;
+            }
+
+            fn sort_and_sum(inout xs: [Int]) -> Int r [] w [] {
+                for i in 0..xs.len() {
+                    for j in (i + 1)..xs.len() {
+                        if (xs[j] < xs[i]) {
+                            let tmp = xs[i];
+                            xs[i] = xs[j];
+                            xs[j] = tmp;
+                        }
+                    }
+                }
+                return sum_ints(xs);
+            }
+
+            fn scale_pts(inout pts: [Vec2], s: Float) -> Void r [] w [] {
+                for i in 0..pts.len() {
+                    pts[i].x = pts[i].x * s;
+                    pts[i].y = pts[i].y * s;
+                }
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut small = [4, 2, 1, 3];
+                let mut big = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+                let s1 = sort_and_sum(small);
+                let s2 = sort_and_sum(big);
+                let mut pts = [Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 3.0, y: 4.0 }];
+                scale_pts(pts, 2.0);
+                return s1 + s2 + small[0] + big[0] + (pts[0].x as Int) + (pts[1].y as Int);
+            }
+        "#;
+        audit_in_memory("game/slices_ok.aware", &parse(valid_src), None, &[])
+            .expect("valid slice program should pass Stage 3");
+
+        // 2. Reject mutating an `in [Int]` slice element
+        let mutate_in_slice = r#"
+            fn bad(in xs: [Int]) -> Int r [] w [] {
+                xs[0] = 99;
+                return xs[0];
+            }
+            fn main() -> Int r [] w [] {
+                let a = [1, 2, 3];
+                return bad(a);
+            }
+        "#;
+        let errs = audit_in_memory("game/slice_bad.aware", &parse(mutate_in_slice), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot mutate element of read-only 'in' slice parameter 'xs'")),
+            "expected read-only in slice mutation error, got: {errs:?}"
+        );
+
+        // 3. Reject passing an immutable array to `inout [Int]`
+        let immut_to_inout = r#"
+            fn zero_first(inout xs: [Int]) -> Void r [] w [] {
+                xs[0] = 0;
+            }
+            fn main() -> Int r [] w [] {
+                let a = [1, 2, 3, 4];
+                zero_first(a);
+                return a[0];
+            }
+        "#;
+        let errs = audit_in_memory("game/slice_bad.aware", &parse(immut_to_inout), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("cannot pass immutable binding 'a' to 'inout' parameter 'xs'")
+            }),
+            "expected immutable array -> inout slice error, got: {errs:?}"
+        );
+
+        // 4. Reject passing `in [Int]` to `inout [Int]`
+        let in_to_inout = r#"
+            fn zero_first(inout xs: [Int]) -> Void r [] w [] {
+                xs[0] = 0;
+            }
+            fn wrapper(in ys: [Int]) -> Int r [] w [] {
+                zero_first(ys);
+                return ys[0];
+            }
+            fn main() -> Int r [] w [] {
+                let a = [1, 2];
+                return wrapper(a);
+            }
+        "#;
+        let errs = audit_in_memory("game/slice_bad.aware", &parse(in_to_inout), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("cannot pass read-only 'in' parameter 'ys' to 'inout' parameter 'xs'")
+            }),
+            "expected in slice -> inout slice error, got: {errs:?}"
+        );
+
+        // 5. Reject aliasing same array to `inout` + `inout` and `in` + `inout`
+        let alias_slices = r#"
+            fn swap_first(inout a: [Int], inout b: [Int]) -> Void r [] w [] {
+                let t = a[0];
+                a[0] = b[0];
+                b[0] = t;
+            }
+            fn add_into(in src: [Int], inout dst: [Int]) -> Void r [] w [] {
+                dst[0] += src[0];
+            }
+            fn main() -> Int r [] w [] {
+                let mut arr = [5, 6, 7];
+                swap_first(arr, arr);
+                add_into(arr, arr);
+                return arr[0];
+            }
+        "#;
+        let errs = audit_in_memory("game/slice_bad.aware", &parse(alias_slices), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("multiple 'inout' parameters")),
+            "expected inout+inout slice aliasing error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("both 'in' and 'inout'")),
+            "expected in+inout slice aliasing error, got: {errs:?}"
+        );
+
+        // 6. Reject by-value `[Int]` param, returning `[Int]`, and element type mismatch
+        let bad_placement = r#"
+            fn by_val(xs: [Int]) -> Int r [] w [] {
+                return xs.len();
+            }
+            fn take_floats(in fs: [Float]) -> Int r [] w [] {
+                return fs.len();
+            }
+            fn main() -> Int r [] w [] {
+                let ints = [1, 2, 3, 4];
+                return by_val(ints) + take_floats(ints);
+            }
+        "#;
+        let errs = audit_in_memory("game/slice_bad.aware", &parse(bad_placement), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("slice parameter 'xs' must use 'in' or 'inout' mode")),
+            "expected by-value slice error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("type mismatch for slice parameter 'fs'")
+            }),
+            "expected slice element type mismatch error, got: {errs:?}"
         );
     }
 }

@@ -151,6 +151,7 @@ pub enum Type {
     Void,
     List(Box<Type>),
     Array(Box<Type>, ArrayLen),
+    Slice(Box<Type>),
     Named(String),
 }
 
@@ -165,6 +166,7 @@ impl fmt::Display for Type {
             Type::Void => write!(f, "Void"),
             Type::List(inner) => write!(f, "List<{inner}>"),
             Type::Array(inner, len) => write!(f, "[{inner}; {len}]"),
+            Type::Slice(inner) => write!(f, "[{inner}]"),
             Type::Named(name) => write!(f, "{name}"),
         }
     }
@@ -886,18 +888,24 @@ impl Parser {
             TokenKind::LBracket => {
                 self.advance();
                 let (elem_ty, _) = self.parse_type()?;
-                self.expect(
-                    &TokenKind::Semicolon,
-                    "expected ';' between element type and length in fixed-size array type '[T; N]'",
-                )?;
-                let len = self.parse_array_len()?;
-                let end_span = self
-                    .expect(&TokenKind::RBracket, "expected ']' to close array type '[T; N]'")?
-                    .span;
-                Ok((
-                    Type::Array(Box::new(elem_ty), len),
-                    tok.span.merge(end_span),
-                ))
+                if self.eat(&TokenKind::Semicolon) {
+                    let len = self.parse_array_len()?;
+                    let end_span = self
+                        .expect(&TokenKind::RBracket, "expected ']' to close array type '[T; N]'")?
+                        .span;
+                    Ok((
+                        Type::Array(Box::new(elem_ty), len),
+                        tok.span.merge(end_span),
+                    ))
+                } else {
+                    let end_span = self
+                        .expect(
+                            &TokenKind::RBracket,
+                            "expected ';' or ']' in array/slice type ('[T; N]' or '[T]')",
+                        )?
+                        .span;
+                    Ok((Type::Slice(Box::new(elem_ty)), tok.span.merge(end_span)))
+                }
             }
             TokenKind::Ident(name) => {
                 let mut full_name = name.clone();
@@ -2492,6 +2500,32 @@ mod tests {
                 assert_eq!(f.params[2].name, "buf");
                 assert_eq!(f.params[3].mode, ParamMode::Value);
                 assert_eq!(f.params[3].name, "scale");
+            }
+            _ => panic!("expected Fn"),
+        }
+    }
+
+    #[test]
+    fn parses_in_and_inout_slice_parameters() {
+        let src = r#"
+            struct Vec2 { x: Float, y: Float }
+
+            fn process(in nums: [Int], inout pts: [Vec2]) -> Int r [] w [] {
+                pts[0].x = (nums[0] as Float);
+                return nums.len() + pts.len();
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse in [T] and inout [T] slice parameters");
+        match &prog.items[1] {
+            Item::Fn(f) => {
+                assert_eq!(f.params.len(), 2);
+                assert_eq!(f.params[0].mode, ParamMode::In);
+                assert_eq!(f.params[0].ty, Type::Slice(Box::new(Type::Int)));
+                assert_eq!(f.params[1].mode, ParamMode::InOut);
+                assert_eq!(
+                    f.params[1].ty,
+                    Type::Slice(Box::new(Type::Named("Vec2".to_string())))
+                );
             }
             _ => panic!("expected Fn"),
         }
