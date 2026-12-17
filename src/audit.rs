@@ -1724,6 +1724,7 @@ fn is_builtin_pure_fn(name: &str) -> bool {
         name,
         "int_to_str"
             | "float_to_str"
+            | "float_to_str_fixed"
             | "str_to_int"
             | "file_read"
             | "file_write"
@@ -5254,6 +5255,44 @@ impl<'a> Auditor<'a> {
                                         }
                                     }
                                 }
+                                "find_from" => {
+                                    if args.len() != 2 {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(*span),
+                                            format!(
+                                                "'{obj_ty}.find_from' expects 2 arguments (sub: String, start: Int), found {}",
+                                                args.len()
+                                            ),
+                                        );
+                                    } else {
+                                        if let Some(t0) = env.infer_expr_type(&args[0]) {
+                                            if !matches!(t0, Type::String | Type::FixedStr(_)) {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(args[0].span()),
+                                                    format!(
+                                                        "type mismatch in '{obj_ty}.find_from' arg 1 (sub): expected 'String', found '{t0}'"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        if let Some(t1) = env.infer_expr_type(&args[1]) {
+                                            if t1 != Type::Int {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(args[1].span()),
+                                                    format!(
+                                                        "type mismatch in '{obj_ty}.find_from' arg 2 (start): expected 'Int', found '{t1}'"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 "char_at" | "byte_at" => {
                                     if args.len() != 1 {
                                         self.push_error(
@@ -5280,9 +5319,9 @@ impl<'a> Auditor<'a> {
                                 }
                                 other => {
                                     let supported = if is_fixed {
-                                        "len, copy, slice, contains, starts_with, find, char_at, byte_at"
+                                        "len, copy, slice, contains, starts_with, find, find_from, char_at, byte_at"
                                     } else {
-                                        "len, slice, contains, starts_with, find, char_at, byte_at"
+                                        "len, slice, contains, starts_with, find, find_from, char_at, byte_at"
                                     };
                                     self.push_error(
                                         AuditRule::TypeSafety,
@@ -5343,6 +5382,44 @@ impl<'a> Auditor<'a> {
                                             "type mismatch in 'float_to_str(...)': expected 'Float', found '{t}'"
                                         ),
                                     );
+                                }
+                            }
+                        }
+                        "float_to_str_fixed" => {
+                            if args.len() != 2 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'float_to_str_fixed' expects 2 arguments (val: Float, decimals: Int), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                if let Some(t0) = env.infer_expr_type(&args[0]) {
+                                    if t0 != Type::Float {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'float_to_str_fixed(...)' arg 1 (val): expected 'Float', found '{t0}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                                if let Some(t1) = env.infer_expr_type(&args[1]) {
+                                    if t1 != Type::Int {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[1].span()),
+                                            format!(
+                                                "type mismatch in 'float_to_str_fixed(...)' arg 2 (decimals): expected 'Int', found '{t1}'"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -7057,7 +7134,10 @@ impl<'a> Auditor<'a> {
                 )
             }
             Expr::Call { callee, .. } => match callee.as_ref() {
-                Expr::Ident(name, _) => matches!(name.as_str(), "int_to_str" | "float_to_str"),
+                Expr::Ident(name, _) => matches!(
+                    name.as_str(),
+                    "int_to_str" | "float_to_str" | "float_to_str_fixed"
+                ),
                 Expr::FieldAccess { object, field, .. } => {
                     matches!(field.as_str(), "slice" | "char_at")
                         && matches!(
@@ -7663,7 +7743,9 @@ impl TypeEnv {
             }
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
-                    "int_to_str" | "float_to_str" | "file_read" => Some(Type::String),
+                    "int_to_str" | "float_to_str" | "float_to_str_fixed" | "file_read" => {
+                        Some(Type::String)
+                    }
                     "str_to_int" => Some(Type::Int),
                     "file_write" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
@@ -7703,13 +7785,13 @@ impl TypeEnv {
                             _ => None,
                         },
                         Some(Type::String) => match field.as_str() {
-                            "len" | "byte_at" | "find" => Some(Type::Int),
+                            "len" | "byte_at" | "find" | "find_from" => Some(Type::Int),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
                         },
                         Some(Type::FixedStr(_)) => match field.as_str() {
-                            "len" | "byte_at" | "find" => Some(Type::Int),
+                            "len" | "byte_at" | "find" | "find_from" => Some(Type::Int),
                             "copy" => Some(Type::Void),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
@@ -11590,6 +11672,70 @@ mod tests {
         assert!(errs.iter().any(|e| e.message.contains("float_to_str(...)")));
         assert!(errs.iter().any(|e| e.message.contains("byte_at")));
         assert!(errs.iter().any(|e| e.message.contains("find")));
+        assert!(errs.iter().any(|e| {
+            e.message
+                .contains("temporary string construction inside a loop")
+        }));
+    }
+
+    #[test]
+    fn contextual_r_w_identifiers_find_from_and_float_to_str_fixed_audit() {
+        // 1. Valid: r/w as struct fields, field access, locals, params alongside r [OsFs] w [OsFs]
+        let valid_src = r#"
+            struct Rgb { r: Int, g: Int, b: Int }
+            struct Rect { w: Int, h: Int }
+
+            fn measure(r: Int, w: Int) -> Int r [OsFs] w [OsFs] {
+                let col = Rgb { r: r, g: 10, b: 20 };
+                let rect = Rect { w: w, h: 480 };
+                let s = "ab_ab_ab";
+                let mut pos = 0;
+                let mut hits = 0;
+                for _i in 0..4 {
+                    let found = s.find_from("ab", pos);
+                    if (found < 0) {
+                        break;
+                    }
+                    hits += 1;
+                    pos = found + 2;
+                }
+                brief {
+                    let hud = float_to_str_fixed(59.94, 2);
+                    file_write("hud.txt", hud);
+                }
+                loan {
+                    let data = file_read("hud.txt");
+                    hits += data.len();
+                }
+                return col.r + col.g + col.b + rect.w + rect.h + hits;
+            }
+
+            fn main() -> Int r [OsFs] w [OsFs] {
+                let r = 255;
+                let w = 640;
+                return measure(r, w);
+            }
+        "#;
+        audit_in_memory("game/contextual_rw.aware", &parse(valid_src), None, &[])
+            .expect("contextual r/w + find_from + float_to_str_fixed should pass Stage 3");
+
+        // 2. Type errors and loop brief check on find_from & float_to_str_fixed
+        let bad_src = r#"
+            fn main() -> Int r [] w [] {
+                let s = "hello";
+                let a = s.find_from(123, "0");
+                let b = float_to_str_fixed(42, "2");
+                let mut total = a + b.len();
+                for i in 0..3 {
+                    let t = float_to_str_fixed(i as Float, 2);
+                    total += t.len();
+                }
+                return total;
+            }
+        "#;
+        let errs = audit_in_memory("game/bad_v0121.aware", &parse(bad_src), None, &[]).unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("find_from")));
+        assert!(errs.iter().any(|e| e.message.contains("float_to_str_fixed")));
         assert!(errs.iter().any(|e| {
             e.message
                 .contains("temporary string construction inside a loop")

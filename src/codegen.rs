@@ -1587,6 +1587,35 @@ static inline int64_t aware_str_find(AwareString s, AwareString sub) {
     return -1LL;
 }
 
+static inline int64_t aware_str_find_from(AwareString s, AwareString sub, int64_t start, const char *file, int line) {
+    if (start < 0LL || (uint64_t)start > (uint64_t)s.len) {
+        fprintf(
+            stderr,
+            "aware String.find_from out of bounds at %s:%d (start=%" PRId64 ", len=%zu)\n",
+            file,
+            line,
+            start,
+            s.len
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    size_t pos = (size_t)start;
+    if (sub.len == 0u) {
+        return (int64_t)pos;
+    }
+    if (sub.len > s.len - pos) {
+        return -1LL;
+    }
+    size_t limit = s.len - sub.len;
+    for (size_t i = pos; i <= limit; ++i) {
+        if (memcmp(s.ptr + i, sub.ptr, sub.len) == 0) {
+            return (int64_t)i;
+        }
+    }
+    return -1LL;
+}
+
 static inline bool aware_str_contains(AwareString s, AwareString sub) {
     return aware_str_find(s, sub) >= 0LL;
 }
@@ -1672,6 +1701,41 @@ static inline AwareString aware_float_to_str(double x, const char *file, int lin
         aware_fail(aware_str("float_to_str out of memory"));
     }
     memcpy(buf, tmp, ulen + 1u);
+    AwareString res;
+    res.ptr = buf;
+    res.len = ulen;
+    return res;
+}
+
+static inline AwareString aware_float_to_str_fixed(double x, int64_t decimals, const char *file, int line) {
+    if (x == 0.0) {
+        x = 0.0;
+    }
+    int prec = 0;
+    if (decimals < 0LL) {
+        prec = 0;
+    } else if (decimals > 15LL) {
+        prec = 15;
+    } else {
+        prec = (int)decimals;
+    }
+    char tmp[128];
+    int len = snprintf(tmp, sizeof(tmp), "%.*f", prec, x);
+    if (len < 0) {
+        fprintf(stderr, "aware float_to_str_fixed formatting error at %s:%d\n", file, line);
+        fflush(stderr);
+        exit(1);
+    }
+    size_t ulen = (size_t)len;
+    char *buf = aware_temp_alloc(ulen + 1u, file, line);
+    if (buf == NULL) {
+        aware_fail(aware_str("float_to_str_fixed out of memory"));
+    }
+    if (ulen < sizeof(tmp)) {
+        memcpy(buf, tmp, ulen + 1u);
+    } else {
+        snprintf(buf, ulen + 1u, "%.*f", prec, x);
+    }
     AwareString res;
     res.ptr = buf;
     res.len = ulen;
@@ -4017,6 +4081,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                     let sub = self.emit_expr_as_aware_string(&args[0])?;
                                     Ok(format!("aware_str_find({recv}, {sub})"))
                                 }
+                                "find_from" => {
+                                    let sub = self.emit_expr_as_aware_string(&args[0])?;
+                                    let start = self.emit_expr(&args[1])?;
+                                    Ok(format!(
+                                        "aware_str_find_from({recv}, {sub}, {start}, AWARE_SOURCE_FILE, {})",
+                                        span.line
+                                    ))
+                                }
                                 "starts_with" => {
                                     let pre = self.emit_expr_as_aware_string(&args[0])?;
                                     Ok(format!("aware_str_starts_with({recv}, {pre})"))
@@ -4055,6 +4127,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         let a0 = self.emit_expr(&args[0])?;
                         return Ok(format!(
                             "aware_float_to_str({a0}, AWARE_SOURCE_FILE, {})",
+                            span.line
+                        ));
+                    }
+                    if name == "float_to_str_fixed" {
+                        let a0 = self.emit_expr(&args[0])?;
+                        let a1 = self.emit_expr(&args[1])?;
+                        return Ok(format!(
+                            "aware_float_to_str_fixed({a0}, {a1}, AWARE_SOURCE_FILE, {})",
                             span.line
                         ));
                     }
@@ -4589,7 +4669,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             },
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
-                    "int_to_str" | "float_to_str" | "file_read" => Some(Type::String),
+                    "int_to_str" | "float_to_str" | "float_to_str_fixed" | "file_read" => {
+                        Some(Type::String)
+                    }
                     "str_to_int" => Some(Type::Int),
                     "file_write" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
@@ -4625,13 +4707,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             _ => None,
                         },
                         Some(Type::String) => match field.as_str() {
-                            "len" | "byte_at" | "find" => Some(Type::Int),
+                            "len" | "byte_at" | "find" | "find_from" => Some(Type::Int),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
                         },
                         Some(Type::FixedStr(_)) => match field.as_str() {
-                            "len" | "byte_at" | "find" => Some(Type::Int),
+                            "len" | "byte_at" | "find" | "find_from" => Some(Type::Int),
                             "copy" => Some(Type::Void),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
@@ -7127,6 +7209,165 @@ mod tests {
         assert!(
             !draw_text_body.contains("malloc") && !draw_text_body.contains("free("),
             "aware_sdl_display_draw_text must not allocate on the heap:\n{draw_text_body}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_contextual_r_w_find_from_and_float_to_str_fixed() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_v0121_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("hud.txt");
+
+        let src = format!(
+            r#"
+            struct Rgb {{ r: Int, g: Int, b: Int }}
+            struct Rect {{ w: Int, h: Int }}
+
+            fn render_hud(r: Int, w: Int) -> Int r [OsFs] w [OsFs, OsConsole] {{
+                let col = Rgb {{ r: r, g: 128, b: 64 }};
+                let rect = Rect {{ w: w, h: 480 }};
+                os_log("rgb_r", col.r);
+                os_log("rect_w", rect.w);
+
+                // Repeated matches via .find_from() without brief allocation
+                let hay = "ab_ab_ab";
+                let p0 = hay.find_from("ab", 0);
+                let p1 = hay.find_from("ab", p0 + 1);
+                let p2 = hay.find_from("ab", p1 + 1);
+                let p3 = hay.find_from("ab", p2 + 1);
+                let p_end = hay.find_from("ab", hay.len());
+                os_log("f0", p0);
+                os_log("f1", p1);
+                os_log("f2", p2);
+                os_log("f3", p3);
+                os_log("fend", p_end);
+
+                // float_to_str_fixed inside brief
+                brief {{
+                    let a = float_to_str_fixed(59.94, 2);
+                    let b = float_to_str_fixed(60.0, 2);
+                    let c = float_to_str_fixed(3.14159, 0);
+                    let hud = a + "|" + b + "|" + c;
+                    file_write("{out_file}", hud);
+                    os_log(hud, hud.len());
+                }}
+
+                loan {{
+                    let loaded = file_read("{out_file}");
+                    return col.r + col.g + col.b + rect.w + rect.h + loaded.len();
+                }}
+                return 0;
+            }}
+
+            fn main() -> Int r [OsFs] w [OsFs, OsConsole] {{
+                let r = 200;
+                let w = 640;
+                let sum = render_hud(r, w);
+                os_log("total", sum);
+                return 0;
+            }}
+        "#,
+            out_file = escape_c_string(&out_file.display().to_string()),
+        );
+
+        let program = parse(&src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("v0121_full.aware", &program, Some(&lock), &bridge)
+            .expect("v0.12.1 full program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "v0121_full.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = dir.join("v0121_bin");
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] rgb_r: 200"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] rect_w: 640"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] f0: 0"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] f1: 3"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] f2: 6"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] f3: -1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] fend: -1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] 59.94|60.00|3: 13"), "got:\n{stdout}");
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "59.94|60.00|3");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_from_invalid_start_crashes_loudly_with_file_and_line() {
+        let (lock, bridge) = bridge_fixture();
+
+        // 1. Negative start crashes loudly with file:line
+        let neg_src = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                let s = "hello";
+                let idx = s.find_from("e", -1);
+                os_log("idx", idx);
+                return 0;
+            }
+        "#;
+        let prog1 = parse(neg_src);
+        audit_in_memory("find_from_neg.aware", &prog1, Some(&lock), &bridge).unwrap();
+        let c1 = generate_c_with_file("find_from_neg.aware", &prog1, &bridge, TargetPlatform::LinuxX86_64)
+            .unwrap();
+        let bin1 = std::env::temp_dir().join(format!("awarec_ff_neg_{}", std::process::id()));
+        compile_c_to_binary(&c1, &bin1, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out1 = Command::new(&bin1).output().unwrap();
+        let _ = fs::remove_file(&bin1);
+        assert!(!out1.status.success(), "expected non-zero exit on negative find_from start");
+        let err1 = String::from_utf8_lossy(&out1.stderr);
+        assert!(
+            err1.contains("String.find_from out of bounds")
+                && err1.contains("find_from_neg.aware:4")
+                && err1.contains("start=-1")
+                && err1.contains("len=5"),
+            "expected loud find_from negative start diagnostic, got:\n{err1}"
+        );
+
+        // 2. Out-of-bounds start > len crashes loudly with file:line
+        let oob_src = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                let s = "hello";
+                let idx = s.find_from("e", 6);
+                os_log("idx", idx);
+                return 0;
+            }
+        "#;
+        let prog2 = parse(oob_src);
+        audit_in_memory("find_from_oob.aware", &prog2, Some(&lock), &bridge).unwrap();
+        let c2 = generate_c_with_file("find_from_oob.aware", &prog2, &bridge, TargetPlatform::LinuxX86_64)
+            .unwrap();
+        let bin2 = std::env::temp_dir().join(format!("awarec_ff_oob_{}", std::process::id()));
+        compile_c_to_binary(&c2, &bin2, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out2 = Command::new(&bin2).output().unwrap();
+        let _ = fs::remove_file(&bin2);
+        assert!(!out2.status.success(), "expected non-zero exit on OOB find_from start");
+        let err2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(
+            err2.contains("String.find_from out of bounds")
+                && err2.contains("find_from_oob.aware:4")
+                && err2.contains("start=6")
+                && err2.contains("len=5"),
+            "expected loud find_from OOB start diagnostic, got:\n{err2}"
         );
     }
 }

@@ -69,6 +69,10 @@ fn has_version_flag(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--version" || arg == "-V")
 }
 
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -78,6 +82,11 @@ fn main() {
 
     if has_version_flag(&args) {
         println!("{}", version_string());
+        return;
+    }
+
+    if has_help_flag(&args) {
+        println!("{}", usage_text());
         return;
     }
 
@@ -558,12 +567,19 @@ fn compile_command(args: &[String]) {
     }
 }
 
+fn usage_text() -> &'static str {
+    concat!(
+        "Usage:\n",
+        "  awarec --version | -V\n",
+        "  awarec --help | -h\n",
+        "  awarec init [dir] [--force]\n",
+        "  awarec lock [dir]\n",
+        "  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]"
+    )
+}
+
 fn print_usage() {
-    eprintln!("Usage:");
-    eprintln!("  awarec --version | -V");
-    eprintln!("  awarec init [dir] [--force]");
-    eprintln!("  awarec lock [dir]");
-    eprintln!("  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]");
+    eprintln!("{}", usage_text());
 }
 
 #[cfg(test)]

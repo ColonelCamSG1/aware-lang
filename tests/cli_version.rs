@@ -27,3 +27,30 @@ fn cli_version_flags_print_version_and_exit_zero() {
         );
     }
 }
+
+#[test]
+fn cli_help_flags_print_usage_and_exit_zero() {
+    let bin = env!("CARGO_BIN_EXE_awarec");
+
+    for flag in ["--help", "-h"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("failed to execute awarec");
+        assert!(
+            out.status.success(),
+            "expected exit code 0 for '{flag}', got: {:?}",
+            out.status
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Usage:") && stdout.contains("awarec --help | -h"),
+            "expected usage text on stdout for '{flag}', got:\n{stdout}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "expected empty stderr for '{flag}', got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

@@ -68,9 +68,9 @@ Built-in pure math expressions have zero side effects and require no `r [...]` o
 
 ### String Inspection, Search & Formatting Built-ins
 Both `String` and `Str<N>` expose bounds-checked string helpers (no `r`/`w` contracts required):
-- **Non-allocating inspection & search:** `.len() -> Int`, `.byte_at(i) -> Int` (returns byte value `0..=255` with zero allocations), `.find(sub) -> Int` (returns 0-based byte index or `-1` if not found), `.contains(sub) -> Bool`, `.starts_with(prefix) -> Bool`.
-- **Temporary formatting & slicing (allocated in `brief` / `loan`):** `int_to_str(n: Int) -> String`, `float_to_str(x: Float) -> String`, `.slice(start, end) -> String`, `.char_at(i) -> String`, and `+` concatenation.
-- **Loud Negative & Out-of-Bounds Checks:** Passing a negative index (such as an unchecked `-1` returned by `.find(...)`) into `.slice(start, end)` or `.byte_at(i)`, or an out-of-bounds index into `.byte_at(i)`, triggers an immediate loud runtime crash printing the source file, line number, invalid index, and string length to `stderr` before exiting non-zero. Always check `let idx = s.find(pat); if (idx >= 0) { ... }` before indexing or slicing.
+- **Non-allocating inspection & search:** `.len() -> Int`, `.byte_at(i) -> Int` (returns byte value `0..=255` with zero allocations), `.find(sub) -> Int` (returns 0-based byte index or `-1` if not found), `.find_from(sub, start) -> Int` (searches starting at byte offset `start`, returning index or `-1`; crashes loudly to `stderr` with `file:line` if `start < 0` or `start > len`), `.contains(sub) -> Bool`, `.starts_with(prefix) -> Bool`.
+- **Temporary formatting & slicing (allocated in `brief` / `loan`):** `int_to_str(n: Int) -> String`, `float_to_str(x: Float) -> String`, `float_to_str_fixed(val: Float, decimals: Int) -> String` (fixed decimal places for jitter-free HUDs), `.slice(start, end) -> String`, `.char_at(i) -> String`, and `+` concatenation.
+- **Loud Negative & Out-of-Bounds Checks:** Passing a negative index (such as an unchecked `-1` returned by `.find(...)` or `.find_from(...)`) into `.slice(start, end)`, `.byte_at(i)`, or `.find_from(sub, start)`, or an out-of-bounds index into `.byte_at(i)` or `.find_from(sub, start)`, triggers an immediate loud runtime crash printing the source file, line number, invalid index, and string length to `stderr` before exiting non-zero. Always check `let idx = s.find(pat); if (idx >= 0) { ... }` before indexing or slicing.
 
 ### Range Loops (`for i in start..end`) & Loop Control (`break`, `continue`)
 Zero-allocation integer range loops iterate with an exclusive upper bound (`start <= i < end`), lowering directly to a C11 `for` loop:
@@ -266,7 +266,7 @@ for i in 0..1000 {
 ```
 
 - **O(1) Bump Arena & Nesting:** Entering `brief { ... }` saves the current arena offset (`aware_brief_offset`) and exiting restores it without zeroing buffer bytes. Nested `brief { ... }` blocks save and restore their own offsets cleanly, and `return`, `break`, `continue`, and `try` `longjmp` unwind active `brief` scopes automatically.
-- **Mandatory Loop Scoping:** Constructing temporary strings (`+`, `int_to_str(...)`, `float_to_str(...)`, `.slice(...)`, `.char_at(...)`) inside a `while` or `for` loop **must** be wrapped in an enclosing `brief { ... }` block; otherwise Stage 3 emits a **hard compile error** pointing to the loop. Non-allocating string queries (`.len()`, `.byte_at(i)`, `.find(sub)`, `.contains(sub)`, `.starts_with(pre)`) require no `brief` block.
+- **Mandatory Loop Scoping:** Constructing temporary strings (`+`, `int_to_str(...)`, `float_to_str(...)`, `float_to_str_fixed(...)`, `.slice(...)`, `.char_at(...)`) inside a `while` or `for` loop **must** be wrapped in an enclosing `brief { ... }` block; otherwise Stage 3 emits a **hard compile error** pointing to the loop. Non-allocating string queries (`.len()`, `.byte_at(i)`, `.find(sub)`, `.find_from(sub, start)`, `.contains(sub)`, `.starts_with(pre)`) require no `brief` block.
 - **Strict Escape Analysis:** A `brief`-scoped `String` (or value derived from one) **cannot** escape its `brief` block: returning it from a function, assigning it directly to a `comp` `String` field, assigning it to an outer `let mut` binding, or pushing/setting it into an outer `List<String>` are all **hard compile errors**. To persist temporary text past a `brief` block, copy it into a fixed-size `Str<N>` (e.g., `Player[0].name = tmp;` or `let saved: Str<32> = tmp;`).
 - **Runtime Arena Overflow Diagnostics:** The default `brief` arena capacity is `64 KiB` (customizable at C compile time via `-DAWARE_BRIEF_CAPACITY=<bytes>`). If an allocation inside `brief { ... }` exceeds remaining space, the runtime prints a diagnostic to `stderr` showing the source file/line, requested bytes, remaining bytes, and total `brief` buffer capacity, then exits non-zero.
 
@@ -333,7 +333,7 @@ Backed by the zero-boilerplate C11 wrapper (`os_bridge/sdl3_bridge.h`, `os_bridg
 
 ### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.
-- **Mandatory `r [...] w [...]` Contracts:** Every function outside `/os_bridge/` must explicitly declare both `r [...]` (components/resources read) and `w [...]` (components/resources written). The keywords are strictly `r` and `w`:
+- **Mandatory `r [...] w [...]` Contracts (Contextual Keywords):** Every function outside `/os_bridge/` must explicitly declare both `r [...]` (components/resources read) and `w [...]` (components/resources written). `r` and `w` are **contextual keywords**: they are parsed as contract clauses only in function signatures, `extern fn` signatures, and `import` ceilings, and remain ordinary identifiers everywhere else (`struct Rgb { r: Int, g: Int, b: Int }`, `col.r`, `rect.w`, `let r = 10`, `let w = 640`, and function parameters):
   ```aware
   fn integrate_motion(dt: Float) -> Void r [Position, Velocity] w [Position] {
       // May only read Position & Velocity, and may only mutate Position

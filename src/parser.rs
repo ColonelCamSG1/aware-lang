@@ -518,19 +518,19 @@ impl Parser {
 
         loop {
             match self.peek_kind() {
-                TokenKind::R => {
+                TokenKind::Ident(kw) if kw == "r" => {
                     if has_reads_clause {
                         return Err(self.error_here("duplicate 'r' ceiling clause in import"));
                     }
                     has_reads_clause = true;
-                    reads = self.parse_contract_list(TokenKind::R)?;
+                    reads = self.parse_contract_list("r")?;
                 }
-                TokenKind::W => {
+                TokenKind::Ident(kw) if kw == "w" => {
                     if has_writes_clause {
                         return Err(self.error_here("duplicate 'w' ceiling clause in import"));
                     }
                     has_writes_clause = true;
-                    writes = self.parse_contract_list(TokenKind::W)?;
+                    writes = self.parse_contract_list("w")?;
                 }
                 _ => break,
             }
@@ -686,20 +686,20 @@ impl Parser {
                     end_span = ty_span;
                     return_type = Some(ty);
                 }
-                TokenKind::R => {
+                TokenKind::Ident(kw) if kw == "r" => {
                     if has_reads_clause {
                         return Err(self.error_here("duplicate 'r' contract clause"));
                     }
                     has_reads_clause = true;
-                    reads = self.parse_contract_list(TokenKind::R)?;
+                    reads = self.parse_contract_list("r")?;
                     end_span = self.tokens[self.pos.saturating_sub(1)].span;
                 }
-                TokenKind::W => {
+                TokenKind::Ident(kw) if kw == "w" => {
                     if has_writes_clause {
                         return Err(self.error_here("duplicate 'w' contract clause"));
                     }
                     has_writes_clause = true;
-                    writes = self.parse_contract_list(TokenKind::W)?;
+                    writes = self.parse_contract_list("w")?;
                     end_span = self.tokens[self.pos.saturating_sub(1)].span;
                 }
                 _ => break,
@@ -746,19 +746,19 @@ impl Parser {
                     let (ty, _) = self.parse_type()?;
                     return_type = Some(ty);
                 }
-                TokenKind::R => {
+                TokenKind::Ident(kw) if kw == "r" => {
                     if has_reads_clause {
                         return Err(self.error_here("duplicate 'r' contract clause"));
                     }
                     has_reads_clause = true;
-                    reads = self.parse_contract_list(TokenKind::R)?;
+                    reads = self.parse_contract_list("r")?;
                 }
-                TokenKind::W => {
+                TokenKind::Ident(kw) if kw == "w" => {
                     if has_writes_clause {
                         return Err(self.error_here("duplicate 'w' contract clause"));
                     }
                     has_writes_clause = true;
-                    writes = self.parse_contract_list(TokenKind::W)?;
+                    writes = self.parse_contract_list("w")?;
                 }
                 _ => break,
             }
@@ -780,8 +780,13 @@ impl Parser {
         })
     }
 
-    fn parse_contract_list(&mut self, keyword: TokenKind) -> Result<Vec<String>, ParseError> {
-        self.expect(&keyword, "expected 'r' or 'w'")?;
+    fn parse_contract_list(&mut self, keyword: &str) -> Result<Vec<String>, ParseError> {
+        match self.peek_kind() {
+            TokenKind::Ident(kw) if kw == keyword => {
+                self.advance();
+            }
+            _ => return Err(self.error_here(&format!("expected '{keyword}'"))),
+        }
         self.expect(&TokenKind::LBracket, "expected '[' to open contract list")?;
         let mut components = Vec::new();
         while !self.check(&TokenKind::RBracket) && !self.is_at_end() {
@@ -2396,6 +2401,42 @@ mod tests {
                         "expected nested Loan stmt"
                     );
                 }
+            }
+            _ => panic!("expected Fn"),
+        }
+    }
+
+    #[test]
+    fn parses_contextual_r_and_w_as_identifiers_and_contracts() {
+        let src = r#"
+            struct Rgb {
+                r: Int,
+                g: Int,
+                b: Int,
+            }
+
+            struct Rect {
+                x: Int,
+                y: Int,
+                w: Int,
+                h: Int,
+            }
+
+            fn paint(r: Int, w: Int) -> Int r [OsFs] w [OsFs] {
+                let col = Rgb { r: r, g: 128, b: 255 };
+                let rect = Rect { x: 0, y: 0, w: w, h: 480 };
+                let r2 = col.r;
+                let w2 = rect.w;
+                return r2 + w2;
+            }
+        "#;
+        let prog = parse_src(src).expect("r and w should work as identifiers alongside r/w contracts");
+        match &prog.items[2] {
+            Item::Fn(f) => {
+                assert_eq!(f.params[0].name, "r");
+                assert_eq!(f.params[1].name, "w");
+                assert_eq!(f.reads, vec!["OsFs"]);
+                assert_eq!(f.writes, vec!["OsFs"]);
             }
             _ => panic!("expected Fn"),
         }
