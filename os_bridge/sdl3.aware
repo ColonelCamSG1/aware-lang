@@ -14,6 +14,15 @@ extern fn aware_sdl_display_draw_rect(
     green: Int,
     blue: Int
 ) -> Void r [] w [Display];
+extern fn aware_sdl_display_draw_line(
+    x1: Int,
+    y1: Int,
+    x2: Int,
+    y2: Int,
+    red: Int,
+    green: Int,
+    blue: Int
+) -> Void r [] w [Display];
 extern fn aware_sdl_display_load_bmp(path: String) -> Int r [] w [Display];
 extern fn aware_sdl_display_draw_texture(
     id: Int,
@@ -68,6 +77,18 @@ fn display_draw_rect(
     blue: Int
 ) -> Void r [] w [Display] {
     aware_sdl_display_draw_rect(x, y, width, height, red, green, blue);
+}
+
+fn display_draw_line(
+    x1: Int,
+    y1: Int,
+    x2: Int,
+    y2: Int,
+    red: Int,
+    green: Int,
+    blue: Int
+) -> Void r [] w [Display] {
+    aware_sdl_display_draw_line(x1, y1, x2, y2, red, green, blue);
 }
 
 fn display_load_bmp(path: String) -> Int r [] w [Display] {

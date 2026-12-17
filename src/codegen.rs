@@ -1983,6 +1983,113 @@ static inline void aware_file_write(AwareString path, AwareString content, const
     free(heap_path);
 }
 
+static inline void aware_file_write_bytes(
+    AwareString path,
+    const int64_t *data,
+    size_t len,
+    const char *file,
+    int line
+) {
+    for (size_t i = 0u; i < len; ++i) {
+        if (data[i] < 0LL || data[i] > 255LL) {
+            fprintf(
+                stderr,
+                "aware file_write_bytes bounds error at %s:%d: byte at index %zu has invalid value %" PRId64 " (expected 0..255)\n",
+                file,
+                line,
+                i,
+                data[i]
+            );
+            fflush(stderr);
+            exit(1);
+        }
+    }
+
+    char stack_path[1024];
+    char *heap_path = NULL;
+    char *cpath = stack_path;
+    if (path.len >= sizeof(stack_path)) {
+        heap_path = (char *)malloc(path.len + 1u);
+        if (heap_path == NULL) {
+            fprintf(
+                stderr,
+                "aware file_write_bytes allocation failed at %s:%d: out of memory requesting %zu bytes for path\n",
+                file,
+                line,
+                path.len + 1u
+            );
+            fflush(stderr);
+            exit(1);
+        }
+        cpath = heap_path;
+    }
+    if (path.len > 0u) {
+        memcpy(cpath, path.ptr, path.len);
+    }
+    cpath[path.len] = '\0';
+
+    FILE *fp = fopen(cpath, "wb");
+    if (fp == NULL) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_write_bytes error at %s:%d: failed to open '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        free(heap_path);
+        exit(1);
+    }
+
+    unsigned char chunk[4096];
+    size_t offset = 0u;
+    while (offset < len) {
+        size_t n = len - offset;
+        if (n > sizeof(chunk)) {
+            n = sizeof(chunk);
+        }
+        for (size_t j = 0u; j < n; ++j) {
+            chunk[j] = (unsigned char)data[offset + j];
+        }
+        size_t written = fwrite(chunk, 1u, n, fp);
+        if (written != n) {
+            int err = errno;
+            fprintf(
+                stderr,
+                "aware file_write_bytes error at %s:%d: failed to write '%s': %s\n",
+                file,
+                line,
+                cpath,
+                strerror(err)
+            );
+            fflush(stderr);
+            fclose(fp);
+            free(heap_path);
+            exit(1);
+        }
+        offset += n;
+    }
+
+    if (fclose(fp) != 0) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_write_bytes error at %s:%d: failed to close '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        free(heap_path);
+        exit(1);
+    }
+    free(heap_path);
+}
+
 "#,
         );
     }
@@ -2803,6 +2910,17 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         );
         let _ = writeln!(self.out, "    list->len = 0u;");
         let _ = writeln!(self.out, "}}\n");
+        if suffix == "Int" {
+            let _ = writeln!(
+                self.out,
+                "static inline void aware_file_write_bytes_list(AwareString path, AwareList_Int list, const char *file, int line) {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "    aware_file_write_bytes(path, list.data, list.len, file, line);"
+            );
+            let _ = writeln!(self.out, "}}\n");
+        }
     }
 
     fn emit_os_bridge_externs(&mut self) {
@@ -4157,6 +4275,32 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             span.line
                         ));
                     }
+                    if name == "file_write_bytes" {
+                        let a0 = self.emit_expr_as_aware_string(&args[0])?;
+                        let a1 = self.emit_expr(&args[1])?;
+                        match self.infer_expr_type(&args[1]).map(|t| self.resolve_type(&t)) {
+                            Some(Type::Array(inner, len)) if matches!(inner.as_ref(), Type::Int) => {
+                                let n = self.resolve_array_len(&len);
+                                return Ok(format!(
+                                    "aware_file_write_bytes({a0}, ((AwareArray_Int_{n}[]){{ {a1} }}[0]).data, {n}u, AWARE_SOURCE_FILE, {})",
+                                    span.line
+                                ));
+                            }
+                            Some(Type::List(inner)) if matches!(inner.as_ref(), Type::Int) => {
+                                return Ok(format!(
+                                    "aware_file_write_bytes_list({a0}, {a1}, AWARE_SOURCE_FILE, {})",
+                                    span.line
+                                ));
+                            }
+                            other => {
+                                return Err(CodegenError {
+                                    message: format!(
+                                        "file_write_bytes expects '[Int; N]' or 'List<Int>' data argument, found {other:?}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     let mut arg_strs = Vec::with_capacity(args.len());
                     if let Some(param_tys) = self.fn_param_types.get(name) {
                         for (idx, arg) in args.iter().enumerate() {
@@ -4673,7 +4817,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         Some(Type::String)
                     }
                     "str_to_int" => Some(Type::Int),
-                    "file_write" => Some(Type::Void),
+                    "file_write" | "file_write_bytes" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
@@ -7368,6 +7512,270 @@ mod tests {
                 && err2.contains("start=6")
                 && err2.contains("len=5"),
             "expected loud find_from OOB start diagnostic, got:\n{err2}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_file_write_bytes_with_embedded_nulls_and_bounds_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_file_write_bytes_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fixed_bin = dir.join("fixed_nulls.bin");
+        let list_bin = dir.join("list_nulls.bin");
+        let (lock, bridge) = bridge_fixture();
+
+        // 1. Write embedded 0x00 and 0xFF bytes from both [Int; 6] and List<Int>
+        let ok_src = format!(
+            r#"
+            fn main() -> Int r [] w [OsFs] {{
+                let fixed: [Int; 6] = [0, 65, 0, 255, 13, 10];
+                file_write_bytes("{fixed_bin}", fixed);
+
+                let dyn_bytes: List<Int> = List.new();
+                dyn_bytes.push(0);
+                dyn_bytes.push(0);
+                dyn_bytes.push(42);
+                dyn_bytes.push(255);
+                dyn_bytes.push(0);
+                file_write_bytes("{list_bin}", dyn_bytes);
+                return 0;
+            }}
+        "#,
+            fixed_bin = escape_c_string(&fixed_bin.display().to_string()),
+            list_bin = escape_c_string(&list_bin.display().to_string()),
+        );
+        let prog = parse(&ok_src);
+        audit_in_memory("write_bytes_ok.aware", &prog, Some(&lock), &bridge)
+            .expect("valid file_write_bytes should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "write_bytes_ok.aware",
+            &prog,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+        let bin_ok = dir.join("write_bytes_ok");
+        compile_c_to_binary(&c_code, &bin_ok, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_ok = Command::new(&bin_ok).output().unwrap();
+        assert!(
+            run_ok.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_ok.stderr)
+        );
+        assert_eq!(
+            fs::read(&fixed_bin).unwrap(),
+            vec![0x00u8, 0x41u8, 0x00u8, 0xFFu8, 0x0Du8, 0x0Au8],
+            "fixed array binary output must preserve embedded 0x00 bytes"
+        );
+        assert_eq!(
+            fs::read(&list_bin).unwrap(),
+            vec![0x00u8, 0x00u8, 0x2Au8, 0xFFu8, 0x00u8],
+            "List<Int> binary output must preserve embedded 0x00 bytes"
+        );
+
+        // 2. Out-of-range negative byte (-1) crashes loudly with file:line
+        let neg_path = dir.join("neg.bin");
+        let neg_src = format!(
+            r#"
+            fn main() -> Int r [] w [OsFs] {{
+                let bad: [Int; 3] = [10, -1, 20];
+                file_write_bytes("{neg_path}", bad);
+                return 0;
+            }}
+        "#,
+            neg_path = escape_c_string(&neg_path.display().to_string()),
+        );
+        let prog_neg = parse(&neg_src);
+        audit_in_memory("write_bytes_neg.aware", &prog_neg, Some(&lock), &bridge).unwrap();
+        let c_neg = generate_c_with_file(
+            "write_bytes_neg.aware",
+            &prog_neg,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .unwrap();
+        let bin_neg = dir.join("write_bytes_neg");
+        compile_c_to_binary(&c_neg, &bin_neg, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out_neg = Command::new(&bin_neg).output().unwrap();
+        assert!(!out_neg.status.success(), "expected non-zero exit on byte -1");
+        let err_neg = String::from_utf8_lossy(&out_neg.stderr);
+        assert!(
+            err_neg.contains("file_write_bytes bounds error")
+                && err_neg.contains("write_bytes_neg.aware:4")
+                && err_neg.contains("index 1")
+                && err_neg.contains("-1"),
+            "expected loud bounds error for -1, got:\n{err_neg}"
+        );
+
+        // 3. Out-of-range high byte (256) crashes loudly with file:line
+        let hi_path = dir.join("hi.bin");
+        let hi_src = format!(
+            r#"
+            fn main() -> Int r [] w [OsFs] {{
+                let bad: List<Int> = List.new();
+                bad.push(0);
+                bad.push(256);
+                file_write_bytes("{hi_path}", bad);
+                return 0;
+            }}
+        "#,
+            hi_path = escape_c_string(&hi_path.display().to_string()),
+        );
+        let prog_hi = parse(&hi_src);
+        audit_in_memory("write_bytes_hi.aware", &prog_hi, Some(&lock), &bridge).unwrap();
+        let c_hi = generate_c_with_file(
+            "write_bytes_hi.aware",
+            &prog_hi,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .unwrap();
+        let bin_hi = dir.join("write_bytes_hi");
+        compile_c_to_binary(&c_hi, &bin_hi, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out_hi = Command::new(&bin_hi).output().unwrap();
+        assert!(!out_hi.status.success(), "expected non-zero exit on byte 256");
+        let err_hi = String::from_utf8_lossy(&out_hi.stderr);
+        assert!(
+            err_hi.contains("file_write_bytes bounds error")
+                && err_hi.contains("write_bytes_hi.aware:6")
+                && err_hi.contains("index 1")
+                && err_hi.contains("256"),
+            "expected loud bounds error for 256, got:\n{err_hi}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sdl3_display_draw_line_and_headless_present_compile_and_run_uncapped() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = match find_c_compiler(TargetPlatform::LinuxX86_64) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[project_root.join("os_bridge")],
+            &["-lSDL3".to_string()],
+        )
+        .is_err()
+        {
+            // Skip linking if SDL3 dev package isn't installed in this environment.
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_sdl3_line_headless_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(
+            dir.join("os_bridge/io.aware"),
+            include_str!("../os_bridge/io.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/fs.aware"),
+            include_str!("../os_bridge/fs.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.h"),
+            include_str!("../os_bridge/sdl3_bridge.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.c"),
+            include_str!("../os_bridge/sdl3_bridge.c"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        let main_path = dir.join("main.aware");
+        let src = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [Input] w [Display] {
+                let ok = display_open("Line Soak", 320, 200);
+                if (ok == 0) {
+                    return 1;
+                }
+                for i in 0..300 {
+                    let quit = input_poll();
+                    if (quit == 1) {
+                        break;
+                    }
+                    display_clear(0, 0, 0);
+                    display_draw_line(0, 0, i, 199, 255, 128, 64);
+                    display_present();
+                }
+                display_close();
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(src))
+            .expect("SDL3 display_draw_line program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "main.aware",
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = dir.join("line_soak");
+        let run_opts = BuildOptions {
+            extra_c_sources: vec![dir.join("os_bridge/sdl3_bridge.c")],
+            extra_include_dirs: vec![dir.join("os_bridge")],
+            extra_link_flags: vec!["-lSDL3".to_string()],
+            requires_sdl3: true,
+            sdl3_dll_path: None,
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &run_opts,
+        )
+        .expect("SDL3 display_draw_line build should compile cleanly with zero C11 warnings");
+
+        let start = std::time::Instant::now();
+        let run_out = Command::new(&bin_path)
+            .env("SDL_VIDEODRIVER", "dummy")
+            .output()
+            .expect("headless SDL3 binary should execute");
+        let elapsed = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            run_out.status.success(),
+            "headless SDL3 run failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        // 300 frames with 16ms sleep would take ~4.8s; uncapped under dummy driver should be << 2s
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected uncapped headless soak under SDL_VIDEODRIVER=dummy, took {elapsed:?}"
         );
     }
 }

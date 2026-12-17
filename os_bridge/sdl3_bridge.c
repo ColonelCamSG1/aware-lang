@@ -25,6 +25,7 @@ static SDL_AudioStream *g_beep_stream = NULL;
 static SDL_AudioStream *g_wav_stream = NULL;
 static bool g_quit_requested = false;
 static bool g_vsync_enabled = false;
+static bool g_headless_uncapped = false;
 static float g_mouse_x = 0.0f;
 static float g_mouse_y = 0.0f;
 static SDL_MouseButtonFlags g_mouse_buttons = 0u;
@@ -62,6 +63,22 @@ static const char *aware_cstr_view(AwareString s, char *stack_buf, size_t stack_
     memcpy(stack_buf, s.ptr, n);
     stack_buf[n] = '\0';
     return stack_buf;
+}
+
+static bool should_skip_present_delay(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (driver != NULL && strcmp(driver, "dummy") == 0) {
+        return true;
+    }
+    const char *env_driver = getenv("SDL_VIDEODRIVER");
+    if (env_driver != NULL && strcmp(env_driver, "dummy") == 0) {
+        return true;
+    }
+    const char *uncapped = getenv("AWARE_UNCAPPED");
+    if (uncapped != NULL && uncapped[0] != '\0' && strcmp(uncapped, "0") != 0) {
+        return true;
+    }
+    return false;
 }
 
 static void destroy_all_textures(void) {
@@ -105,7 +122,13 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
         return 0;
     }
 
-    g_vsync_enabled = SDL_SetRenderVSync(g_renderer, 1);
+    g_headless_uncapped = should_skip_present_delay();
+    if (g_headless_uncapped) {
+        SDL_SetRenderVSync(g_renderer, 0);
+        g_vsync_enabled = false;
+    } else {
+        g_vsync_enabled = SDL_SetRenderVSync(g_renderer, 1);
+    }
     g_quit_requested = false;
     g_last_delta_ns = SDL_GetTicksNS();
     g_has_delta_stamp = false;
@@ -139,6 +162,22 @@ void aware_sdl_display_draw_rect(
     rect.h = (float)height;
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderFillRect(g_renderer, &rect);
+}
+
+void aware_sdl_display_draw_line(
+    int64_t x1,
+    int64_t y1,
+    int64_t x2,
+    int64_t y2,
+    int64_t red,
+    int64_t green,
+    int64_t blue
+) {
+    if (g_renderer == NULL) {
+        return;
+    }
+    SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
+    SDL_RenderLine(g_renderer, (float)x1, (float)y1, (float)x2, (float)y2);
 }
 
 int64_t aware_sdl_display_load_bmp(AwareString path) {
@@ -236,7 +275,7 @@ void aware_sdl_display_present(void) {
         return;
     }
     SDL_RenderPresent(g_renderer);
-    if (!g_vsync_enabled) {
+    if (!g_vsync_enabled && !g_headless_uncapped) {
         SDL_Delay(16u);
     }
     if (!g_has_delta_stamp) {
@@ -264,6 +303,7 @@ void aware_sdl_display_close(void) {
     }
     g_quit_requested = false;
     g_vsync_enabled = false;
+    g_headless_uncapped = false;
     g_last_delta_ns = 0u;
     g_has_delta_stamp = false;
     SDL_Quit();

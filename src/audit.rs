@@ -1728,6 +1728,7 @@ fn is_builtin_pure_fn(name: &str) -> bool {
             | "str_to_int"
             | "file_read"
             | "file_write"
+            | "file_write_bytes"
             | "sqrt"
             | "sin"
             | "cos"
@@ -2457,13 +2458,17 @@ impl<'a> Auditor<'a> {
                 .insert(name.clone(), exp.writes.iter().cloned().collect());
         }
 
-        // Seed built-in OS filesystem contracts for `file_read` (r [OsFs]) and `file_write` (w [OsFs]).
+        // Seed built-in OS filesystem contracts for `file_read` (r [OsFs]) and `file_write` / `file_write_bytes` (w [OsFs]).
         self.effective_reads
             .entry("file_read".to_string())
             .or_default()
             .insert("OsFs".to_string());
         self.effective_writes
             .entry("file_write".to_string())
+            .or_default()
+            .insert("OsFs".to_string());
+        self.effective_writes
+            .entry("file_write_bytes".to_string())
             .or_default()
             .insert("OsFs".to_string());
 
@@ -5509,6 +5514,50 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
+                        "file_write_bytes" => {
+                            if args.len() != 2 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'file_write_bytes' expects 2 arguments (path: String, data: [Int; N] or List<Int>), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                if let Some(t0) = env.infer_expr_type(&args[0]) {
+                                    if !matches!(t0, Type::String | Type::FixedStr(_)) {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'file_write_bytes(...)' arg 1 (path): expected 'String' or 'Str<N>', found '{t0}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                                if let Some(t1) = env.infer_expr_type(&args[1]) {
+                                    let resolved = env.resolve_type(&t1);
+                                    let is_int_bytes = matches!(
+                                        &resolved,
+                                        Type::Array(inner, _) | Type::List(inner)
+                                            if matches!(inner.as_ref(), Type::Int)
+                                    );
+                                    if !is_int_bytes {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[1].span()),
+                                            format!(
+                                                "type mismatch in 'file_write_bytes(...)' arg 2 (data): expected '[Int; N]' or 'List<Int>', found '{resolved}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         "sqrt" | "sin" | "cos" => {
                             if args.len() != 1 {
                                 self.push_error(
@@ -7747,7 +7796,7 @@ impl TypeEnv {
                         Some(Type::String)
                     }
                     "str_to_int" => Some(Type::Int),
-                    "file_write" => Some(Type::Void),
+                    "file_write" | "file_write_bytes" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
@@ -11740,5 +11789,81 @@ mod tests {
             e.message
                 .contains("temporary string construction inside a loop")
         }));
+    }
+
+    #[test]
+    fn file_write_bytes_enforces_osfs_contract_and_data_types() {
+        // 1. Direct call without w [OsFs] must fail Rule 3 contract check
+        let missing_osfs = r#"
+            fn main() -> Int r [] w [] {
+                let bytes: [Int; 3] = [0, 65, 255];
+                file_write_bytes("out.bin", bytes);
+                return 0;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/bin_io.aware", &parse(missing_osfs), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("file_write_bytes")
+                    && e.message.contains("w [OsFs]")
+            }),
+            "expected w [OsFs] contract error for file_write_bytes, got: {errs:?}"
+        );
+
+        // 2. Transitive caller omitting w [OsFs] must also fail
+        let transitive_missing = r#"
+            fn dump(buf: [Int; 2]) -> Void r [] w [OsFs] {
+                file_write_bytes("out.bin", buf);
+            }
+            fn main() -> Int r [] w [] {
+                dump([0, 1]);
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/bin_io.aware", &parse(transitive_missing), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("dump")
+                    && e.message.contains("w [OsFs]")
+            }),
+            "expected transitive w [OsFs] contract error, got: {errs:?}"
+        );
+
+        // 3. Valid with w [OsFs] for both [Int; N] and List<Int>
+        let valid_src = r#"
+            fn main() -> Int r [] w [OsFs] {
+                let fixed: [Int; 4] = [0, 65, 0, 255];
+                file_write_bytes("fixed.bin", fixed);
+                let dyn_bytes: List<Int> = List.new();
+                dyn_bytes.push(0);
+                dyn_bytes.push(127);
+                file_write_bytes("dyn.bin", dyn_bytes);
+                return 0;
+            }
+        "#;
+        audit_in_memory("game/bin_io.aware", &parse(valid_src), None, &[])
+            .expect("valid file_write_bytes with w [OsFs] should pass Stage 3");
+
+        // 4. Reject non-Int array/string data argument
+        let bad_type = r#"
+            fn main() -> Int r [] w [OsFs] {
+                let floats: [Float; 2] = [1.0, 2.0];
+                file_write_bytes("bad1.bin", floats);
+                file_write_bytes("bad2.bin", "not_bytes");
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/bin_io.aware", &parse(bad_type), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .filter(|e| e.message.contains("file_write_bytes(...)") && e.message.contains("arg 2"))
+                .count()
+                >= 2,
+            "expected type errors for non-byte data args, got: {errs:?}"
+        );
     }
 }
