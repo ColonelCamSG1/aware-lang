@@ -180,6 +180,57 @@ void aware_sdl_display_draw_line(
     SDL_RenderLine(g_renderer, (float)x1, (float)y1, (float)x2, (float)y2);
 }
 
+void aware_sdl_display_draw_filled_triangle(
+    int64_t x1,
+    int64_t y1,
+    int64_t x2,
+    int64_t y2,
+    int64_t x3,
+    int64_t y3,
+    int64_t red,
+    int64_t green,
+    int64_t blue,
+    int64_t alpha
+) {
+    if (g_renderer == NULL) {
+        return;
+    }
+    Uint8 r_u8 = clamp_u8(red);
+    Uint8 g_u8 = clamp_u8(green);
+    Uint8 b_u8 = clamp_u8(blue);
+    Uint8 a_u8 = clamp_u8(alpha);
+    SDL_FColor col;
+    col.r = (float)r_u8 / 255.0f;
+    col.g = (float)g_u8 / 255.0f;
+    col.b = (float)b_u8 / 255.0f;
+    col.a = (float)a_u8 / 255.0f;
+
+    SDL_Vertex verts[3];
+    verts[0].position.x = (float)x1;
+    verts[0].position.y = (float)y1;
+    verts[0].color = col;
+    verts[0].tex_coord.x = 0.0f;
+    verts[0].tex_coord.y = 0.0f;
+
+    verts[1].position.x = (float)x2;
+    verts[1].position.y = (float)y2;
+    verts[1].color = col;
+    verts[1].tex_coord.x = 0.0f;
+    verts[1].tex_coord.y = 0.0f;
+
+    verts[2].position.x = (float)x3;
+    verts[2].position.y = (float)y3;
+    verts[2].color = col;
+    verts[2].tex_coord.x = 0.0f;
+    verts[2].tex_coord.y = 0.0f;
+
+    SDL_SetRenderDrawBlendMode(
+        g_renderer,
+        (a_u8 < 255u) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE
+    );
+    SDL_RenderGeometry(g_renderer, NULL, verts, 3, NULL, 0);
+}
+
 int64_t aware_sdl_display_load_bmp(AwareString path) {
     if (g_renderer == NULL) {
         return -1;

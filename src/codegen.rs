@@ -82,13 +82,27 @@ pub fn generate_c(
 }
 
 /// Same as `generate_c`, embedding `source_file` for runtime `Str<N>` and `brief` overflow logs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn generate_c_with_file(
     source_file: &str,
     program: &Program,
     bridge_modules: &[(String, Program)],
     target: TargetPlatform,
 ) -> Result<String, CodegenError> {
-    let mut cg = CGenerator::new(source_file, program, bridge_modules, target);
+    generate_c_with_files(source_file, &HashMap::new(), program, bridge_modules, target)
+}
+
+/// Same as `generate_c_with_file`, additionally embedding each imported function's
+/// original source file path (`fn_source_files`) so runtime diagnostics report the
+/// exact imported module path instead of the entry file.
+pub fn generate_c_with_files(
+    source_file: &str,
+    fn_source_files: &HashMap<String, String>,
+    program: &Program,
+    bridge_modules: &[(String, Program)],
+    target: TargetPlatform,
+) -> Result<String, CodegenError> {
+    let mut cg = CGenerator::new(source_file, fn_source_files, program, bridge_modules, target);
     cg.emit_translation_unit()?;
     Ok(cg.out)
 }
@@ -600,6 +614,8 @@ struct CGenerator<'a> {
     indent: usize,
     target: TargetPlatform,
     source_file: String,
+    fn_source_files: HashMap<String, String>,
+    current_source_file: String,
 
     soa_components: Vec<&'a ComponentDecl>,
     lease_components: Vec<&'a ComponentDecl>,
@@ -645,6 +661,7 @@ struct CGenerator<'a> {
 impl<'a> CGenerator<'a> {
     fn new(
         source_file: &str,
+        fn_source_files: &HashMap<String, String>,
         program: &'a Program,
         bridge_modules: &'a [(String, Program)],
         target: TargetPlatform,
@@ -840,6 +857,8 @@ impl<'a> CGenerator<'a> {
             indent: 0,
             target,
             source_file: source_file.to_string(),
+            fn_source_files: fn_source_files.clone(),
+            current_source_file: source_file.to_string(),
             soa_components,
             lease_components,
             consts,
@@ -950,6 +969,17 @@ impl<'a> CGenerator<'a> {
             self.out,
             "#define AWARE_SOURCE_FILE \"{}\"\n",
             escape_c_string(&self.source_file)
+        );
+        self.out.push_str(
+            r#"static inline _Noreturn void aware_unreachable(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_unreachable();
+#else
+    abort();
+#endif
+}
+
+"#,
         );
         self.out.push_str(
             r#"#ifndef AWARE_STRING_DEFINED
@@ -3143,12 +3173,25 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         self.out.push('\n');
     }
 
+    fn current_source_file_c(&self) -> String {
+        if self.current_source_file == self.source_file {
+            "AWARE_SOURCE_FILE".to_string()
+        } else {
+            format!("\"{}\"", escape_c_string(&self.current_source_file))
+        }
+    }
+
     fn emit_fn_def(&mut self, f: &FnDecl, is_bridge: bool) -> Result<(), CodegenError> {
         let ret = self.c_type(&f.return_type);
         let params = self.format_c_params(&f.params);
         let qual = if is_bridge { "static inline" } else { "static" };
         let _ = writeln!(self.out, "{qual} {ret} aware_fn_{}({params}) {{", f.name);
 
+        self.current_source_file = self
+            .fn_source_files
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_else(|| self.source_file.clone());
         self.var_scopes.clear();
         self.current_fn_return_type = self.resolve_type(&f.return_type);
         self.active_try_frames.clear();
@@ -3281,10 +3324,11 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             } else {
                                 let src_view = self.emit_expr_as_aware_string(value)?;
                                 let desc = expr_target_label(target);
+                                let src_file_c = self.current_source_file_c();
                                 self.write_indent();
                                 let _ = writeln!(
                                     self.out,
-                                    "aware_fstr_copy_checked(({lhs}).data, &({lhs}).len, {cap}u, {src_view}, \"{}\", AWARE_SOURCE_FILE, {});",
+                                    "aware_fstr_copy_checked(({lhs}).data, &({lhs}).len, {cap}u, {src_view}, \"{}\", {src_file_c}, {});",
                                     escape_c_string(&desc),
                                     span.line
                                 );
@@ -3534,6 +3578,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.write_indent();
                     self.out.push_str("}\n");
                 }
+
+                self.write_indent();
+                self.out.push_str("default:\n");
+                self.indent += 1;
+                self.write_indent();
+                self.out.push_str("aware_unreachable();\n");
+                self.indent -= 1;
 
                 self.indent -= 1;
                 self.write_indent();
@@ -3929,8 +3980,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Expr::StrFrom { len, value, span } => {
                 let cap = self.resolve_array_len(len);
                 let src_view = self.emit_expr_as_aware_string(value)?;
+                let src_file_c = self.current_source_file_c();
                 Ok(format!(
-                    "aware_fstr_make_{cap}({src_view}, \"Str<{cap}>.from\", AWARE_SOURCE_FILE, {})",
+                    "aware_fstr_make_{cap}({src_view}, \"Str<{cap}>.from\", {src_file_c}, {})",
                     span.line
                 ))
             }
@@ -4026,8 +4078,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     let r_str = self.emit_expr_as_aware_string(right)?;
                     match op {
                         BinaryOp::Add => {
+                            let src_file_c = self.current_source_file_c();
                             return Ok(format!(
-                                "aware_str_concat({l_str}, {r_str}, AWARE_SOURCE_FILE, {})",
+                                "aware_str_concat({l_str}, {r_str}, {src_file_c}, {})",
                                 span.line
                             ));
                         }
@@ -4166,8 +4219,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                     let recv = self.emit_expr(object)?;
                                     let src_view = self.emit_expr_as_aware_string(&args[0])?;
                                     let desc = expr_target_label(object);
+                                    let src_file_c = self.current_source_file_c();
                                     return Ok(format!(
-                                        "aware_fstr_copy_checked(({recv}).data, &({recv}).len, {cap}u, {src_view}, \"{}\", AWARE_SOURCE_FILE, {})",
+                                        "aware_fstr_copy_checked(({recv}).data, &({recv}).len, {cap}u, {src_view}, \"{}\", {src_file_c}, {})",
                                         escape_c_string(&desc),
                                         span.line
                                     ));
@@ -4181,13 +4235,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         }
                         if matches!(obj_ty, Type::String | Type::FixedStr(_)) {
                             let recv = self.emit_expr_as_aware_string(object)?;
+                            let src_file_c = self.current_source_file_c();
                             return match field.as_str() {
                                 "len" => Ok(format!("aware_str_len({recv})")),
                                 "slice" => {
                                     let start = self.emit_expr(&args[0])?;
                                     let end = self.emit_expr(&args[1])?;
                                     Ok(format!(
-                                        "aware_str_slice({recv}, {start}, {end}, AWARE_SOURCE_FILE, {})",
+                                        "aware_str_slice({recv}, {start}, {end}, {src_file_c}, {})",
                                         span.line
                                     ))
                                 }
@@ -4203,7 +4258,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                     let sub = self.emit_expr_as_aware_string(&args[0])?;
                                     let start = self.emit_expr(&args[1])?;
                                     Ok(format!(
-                                        "aware_str_find_from({recv}, {sub}, {start}, AWARE_SOURCE_FILE, {})",
+                                        "aware_str_find_from({recv}, {sub}, {start}, {src_file_c}, {})",
                                         span.line
                                     ))
                                 }
@@ -4214,14 +4269,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                 "byte_at" => {
                                     let idx = self.emit_expr(&args[0])?;
                                     Ok(format!(
-                                        "aware_str_byte_at({recv}, {idx}, AWARE_SOURCE_FILE, {})",
+                                        "aware_str_byte_at({recv}, {idx}, {src_file_c}, {})",
                                         span.line
                                     ))
                                 }
                                 "char_at" => {
                                     let idx = self.emit_expr(&args[0])?;
                                     Ok(format!(
-                                        "aware_str_char_at({recv}, {idx}, AWARE_SOURCE_FILE, {})",
+                                        "aware_str_char_at({recv}, {idx}, {src_file_c}, {})",
                                         span.line
                                     ))
                                 }
@@ -4234,17 +4289,18 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 }
 
                 if let Expr::Ident(name, _) = callee.as_ref() {
+                    let src_file_c = self.current_source_file_c();
                     if name == "int_to_str" {
                         let a0 = self.emit_expr(&args[0])?;
                         return Ok(format!(
-                            "aware_int_to_str({a0}, AWARE_SOURCE_FILE, {})",
+                            "aware_int_to_str({a0}, {src_file_c}, {})",
                             span.line
                         ));
                     }
                     if name == "float_to_str" {
                         let a0 = self.emit_expr(&args[0])?;
                         return Ok(format!(
-                            "aware_float_to_str({a0}, AWARE_SOURCE_FILE, {})",
+                            "aware_float_to_str({a0}, {src_file_c}, {})",
                             span.line
                         ));
                     }
@@ -4252,7 +4308,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         let a0 = self.emit_expr(&args[0])?;
                         let a1 = self.emit_expr(&args[1])?;
                         return Ok(format!(
-                            "aware_float_to_str_fixed({a0}, {a1}, AWARE_SOURCE_FILE, {})",
+                            "aware_float_to_str_fixed({a0}, {a1}, {src_file_c}, {})",
                             span.line
                         ));
                     }
@@ -4263,7 +4319,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     if name == "file_read" {
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
                         return Ok(format!(
-                            "aware_file_read({a0}, AWARE_SOURCE_FILE, {})",
+                            "aware_file_read({a0}, {src_file_c}, {})",
                             span.line
                         ));
                     }
@@ -4271,7 +4327,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
                         let a1 = self.emit_expr_as_aware_string(&args[1])?;
                         return Ok(format!(
-                            "aware_file_write({a0}, {a1}, AWARE_SOURCE_FILE, {})",
+                            "aware_file_write({a0}, {a1}, {src_file_c}, {})",
                             span.line
                         ));
                     }
@@ -4282,13 +4338,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             Some(Type::Array(inner, len)) if matches!(inner.as_ref(), Type::Int) => {
                                 let n = self.resolve_array_len(&len);
                                 return Ok(format!(
-                                    "aware_file_write_bytes({a0}, ((AwareArray_Int_{n}[]){{ {a1} }}[0]).data, {n}u, AWARE_SOURCE_FILE, {})",
+                                    "aware_file_write_bytes({a0}, ((AwareArray_Int_{n}[]){{ {a1} }}[0]).data, {n}u, {src_file_c}, {})",
                                     span.line
                                 ));
                             }
                             Some(Type::List(inner)) if matches!(inner.as_ref(), Type::Int) => {
                                 return Ok(format!(
-                                    "aware_file_write_bytes_list({a0}, {a1}, AWARE_SOURCE_FILE, {})",
+                                    "aware_file_write_bytes_list({a0}, {a1}, {src_file_c}, {})",
                                     span.line
                                 ));
                             }
@@ -4564,8 +4620,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     return self.emit_expr(expr);
                 }
                 let src_view = self.emit_expr_as_aware_string(expr)?;
+                let src_file_c = self.current_source_file_c();
                 Ok(format!(
-                    "aware_fstr_make_{cap}({src_view}, \"{}\", AWARE_SOURCE_FILE, {line})",
+                    "aware_fstr_make_{cap}({src_view}, \"{}\", {src_file_c}, {line})",
                     escape_c_string(target_desc)
                 ))
             }
@@ -7776,6 +7833,220 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "expected uncapped headless soak under SDL_VIDEODRIVER=dummy, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sdl3_display_draw_filled_triangle_compiles_cleanly_and_runs_headless() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = match find_c_compiler(TargetPlatform::LinuxX86_64) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[project_root.join("os_bridge")],
+            &["-lSDL3".to_string()],
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_sdl3_triangle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.h"),
+            include_str!("../os_bridge/sdl3_bridge.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3_bridge.c"),
+            include_str!("../os_bridge/sdl3_bridge.c"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        let main_path = dir.join("main.aware");
+        let src = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [Input] w [Display] {
+                let ok = display_open("Triangle 3D", 320, 200);
+                if (ok == 0) {
+                    return 1;
+                }
+                for i in 0..10 {
+                    let quit = input_poll();
+                    if (quit == 1) {
+                        break;
+                    }
+                    display_clear(10, 12, 20);
+                    // Opaque triangle
+                    display_draw_filled_triangle(160, 20, 40 + i, 180, 280 - i, 180, 220, 80, 60, 255);
+                    // Translucent alpha-blended triangle
+                    display_draw_filled_triangle(100, 40, 220, 40, 160, 160, 60, 180, 255, 160);
+                    display_present();
+                }
+                display_close();
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(src))
+            .expect("display_draw_filled_triangle program should pass Stage 3");
+        let c_code = generate_c_with_files(
+            "main.aware",
+            &audited.fn_source_files,
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = dir.join("tri_test");
+        let run_opts = BuildOptions {
+            extra_c_sources: vec![dir.join("os_bridge/sdl3_bridge.c")],
+            extra_include_dirs: vec![dir.join("os_bridge")],
+            extra_link_flags: vec!["-lSDL3".to_string(), "-Werror".to_string()],
+            requires_sdl3: true,
+            sdl3_dll_path: None,
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &run_opts,
+        )
+        .expect("SDL3 display_draw_filled_triangle build must compile with zero C11 warnings (-Werror)");
+
+        let run_out = Command::new(&bin_path)
+            .env("SDL_VIDEODRIVER", "dummy")
+            .output()
+            .expect("headless triangle binary should execute");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            run_out.status.success(),
+            "headless triangle run failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    #[test]
+    fn exhaustive_match_no_return_warning_and_cross_file_runtime_crash_file_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_v014_match_xfile_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("game")).unwrap();
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // Line 10 triggers a runtime byte_at(-1) crash inside game/synth.aware
+        fs::write(
+            dir.join("game/synth.aware"),
+            "enum Mode { A, B, C(Int) }\n\
+             fn score(m: Mode) -> Int r [] w [] {\n\
+                 match m {\n\
+                     Mode::A => { return 10; },\n\
+                     Mode::B => { return 20; },\n\
+                     Mode::C(v) => { return v; },\n\
+                 }\n\
+             }\n\
+             fn trigger_oob() -> Int r [] w [] {\n\
+                 let s = \"hi\";\n\
+                 return s.byte_at(-1);\n\
+             }\n",
+        )
+        .unwrap();
+
+        let main_path = dir.join("main.aware");
+        let main_src = r#"
+            import "game/synth.aware";
+            import "os_bridge/io.aware";
+
+            fn main() -> Int r [] w [OsConsole] {
+                let total = synth::score(synth::Mode::A)
+                    + synth::score(synth::Mode::B)
+                    + synth::score(synth::Mode::C(5));
+                os_log("match_sum", total);
+                let bad = synth::trigger_oob();
+                os_log("unreachable", bad);
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, main_src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(main_src))
+            .expect("cross-file exhaustive match project should pass Stage 3");
+        let c_code = generate_c_with_files(
+            "main.aware",
+            &audited.fn_source_files,
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        assert!(c_code.contains("default:\n"));
+        assert!(c_code.contains("aware_unreachable();"));
+
+        let bin_path = dir.join("xfile_app");
+        let opts = BuildOptions {
+            extra_link_flags: vec!["-Werror=return-type".to_string()],
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("exhaustive match returning in every arm must compile with zero -Wreturn-type warnings");
+
+        let run_out = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!run_out.status.success(), "expected non-zero exit from byte_at(-1)");
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] match_sum: 35"), "got:\n{stdout}");
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stderr.contains("game/synth.aware:11") && !stderr.contains("main.aware"),
+            "expected runtime crash to report actual imported file 'game/synth.aware:11', got:\n{stderr}"
         );
     }
 }

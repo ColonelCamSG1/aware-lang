@@ -44,8 +44,11 @@ fn cli_help_flags_print_usage_and_exit_zero() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("Usage:") && stdout.contains("awarec --help | -h"),
-            "expected usage text on stdout for '{flag}', got:\n{stdout}"
+            stdout.contains("Usage:")
+                && stdout.contains("awarec --help | -h")
+                && stdout.contains("os_bridge/sdl3_bridge.c")
+                && stdout.contains("-lSDL3"),
+            "expected usage text and SDL3 auto-link note on stdout for '{flag}', got:\n{stdout}"
         );
         assert!(
             out.stderr.is_empty(),

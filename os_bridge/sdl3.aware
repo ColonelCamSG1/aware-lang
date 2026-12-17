@@ -23,6 +23,18 @@ extern fn aware_sdl_display_draw_line(
     green: Int,
     blue: Int
 ) -> Void r [] w [Display];
+extern fn aware_sdl_display_draw_filled_triangle(
+    x1: Int,
+    y1: Int,
+    x2: Int,
+    y2: Int,
+    x3: Int,
+    y3: Int,
+    red: Int,
+    green: Int,
+    blue: Int,
+    alpha: Int
+) -> Void r [] w [Display];
 extern fn aware_sdl_display_load_bmp(path: String) -> Int r [] w [Display];
 extern fn aware_sdl_display_draw_texture(
     id: Int,
@@ -89,6 +101,21 @@ fn display_draw_line(
     blue: Int
 ) -> Void r [] w [Display] {
     aware_sdl_display_draw_line(x1, y1, x2, y2, red, green, blue);
+}
+
+fn display_draw_filled_triangle(
+    x1: Int,
+    y1: Int,
+    x2: Int,
+    y2: Int,
+    x3: Int,
+    y3: Int,
+    red: Int,
+    green: Int,
+    blue: Int,
+    alpha: Int
+) -> Void r [] w [Display] {
+    aware_sdl_display_draw_filled_triangle(x1, y1, x2, y2, x3, y3, red, green, blue, alpha);
 }
 
 fn display_load_bmp(path: String) -> Int r [] w [Display] {

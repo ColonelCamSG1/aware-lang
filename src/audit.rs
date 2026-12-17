@@ -415,6 +415,7 @@ pub struct AuditedProject {
     pub merged_program: Program,
     pub bridge_modules: Vec<(String, Program)>,
     pub imported_files: Vec<String>,
+    pub fn_source_files: HashMap<String, String>,
     pub warnings: Vec<AuditWarning>,
     pub project_root: Option<PathBuf>,
 }
@@ -617,10 +618,16 @@ pub fn audit_project_file(
         &imported_fn_meta,
     )?;
 
+    let fn_source_files: HashMap<String, String> = imported_fn_meta
+        .iter()
+        .map(|m| (m.mangled_name.clone(), m.source_file.clone()))
+        .collect();
+
     Ok(AuditedProject {
         merged_program,
         bridge_modules,
         imported_files: loader.imported_files,
+        fn_source_files,
         warnings,
         project_root,
     })
@@ -687,6 +694,23 @@ fn mangle_mod_symbol(mod_id: usize, stem: &str, name: &str) -> String {
     } else {
         format!("m{mod_id}_{stem}__{name}")
     }
+}
+
+fn demangle_mod_symbol(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix('m') {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let after_digits = &rest[digits_len..];
+            if let Some(after_us) = after_digits.strip_prefix('_') {
+                if let Some((_, orig)) = after_us.split_once("__") {
+                    if !orig.is_empty() {
+                        return orig;
+                    }
+                }
+            }
+        }
+    }
+    name
 }
 
 impl<'a> ModuleLoader<'a> {
@@ -1749,6 +1773,7 @@ fn is_under_os_bridge(norm_path: &str) -> bool {
 
 struct Auditor<'a> {
     source_path: String,
+    current_file: String,
     is_approved_bridge_file: bool,
     program: &'a Program,
     bridge_lock: Option<&'a BridgeLock>,
@@ -1786,11 +1811,11 @@ struct Auditor<'a> {
 
     /// Program-wide component field reads & writes across reachable functions.
     global_field_reads: HashSet<(String, String)>,
-    global_field_writes: Vec<(String, String, Span)>,
+    global_field_writes: Vec<(String, String, Span, String)>,
 
     /// Program-wide user struct field reads & writes across reachable functions.
     global_struct_field_reads: HashSet<(String, String)>,
-    global_struct_field_writes: Vec<(String, String, Span)>,
+    global_struct_field_writes: Vec<(String, String, Span, String)>,
 
     errors: Vec<AuditError>,
     warnings: Vec<AuditWarning>,
@@ -1928,6 +1953,7 @@ impl<'a> Auditor<'a> {
             .unwrap_or_default();
 
         Self {
+            current_file: source_path.clone(),
             source_path,
             is_approved_bridge_file,
             program,
@@ -2085,23 +2111,51 @@ impl<'a> Auditor<'a> {
         )
     }
 
+    fn fn_source_file(&self, fn_name: &str) -> String {
+        self.imported_fn_meta
+            .get(fn_name)
+            .map(|m| m.source_file.clone())
+            .unwrap_or_else(|| self.source_path.clone())
+    }
+
+    fn display_fn_name(&self, fn_name: &str) -> String {
+        self.imported_fn_meta
+            .get(fn_name)
+            .map(|m| m.orig_name.clone())
+            .unwrap_or_else(|| demangle_mod_symbol(fn_name).to_string())
+    }
+
     fn push_warning(
         &mut self,
         file: impl Into<String>,
         span: Option<Span>,
         message: impl Into<String>,
     ) {
+        let mut f = file.into();
+        if f == self.source_path && self.current_file != self.source_path {
+            f = self.current_file.clone();
+        }
         self.warnings.push(AuditWarning {
-            file: file.into(),
+            file: f,
             span,
             message: message.into(),
         });
     }
 
-    fn push_error(&mut self, rule: AuditRule, file: impl Into<String>, span: Option<Span>, message: impl Into<String>) {
+    fn push_error(
+        &mut self,
+        rule: AuditRule,
+        file: impl Into<String>,
+        span: Option<Span>,
+        message: impl Into<String>,
+    ) {
+        let mut f = file.into();
+        if f == self.source_path && self.current_file != self.source_path {
+            f = self.current_file.clone();
+        }
         self.errors.push(AuditError {
             rule,
-            file: file.into(),
+            file: f,
             span,
             message: message.into(),
         });
@@ -2562,14 +2616,17 @@ impl<'a> Auditor<'a> {
 
             // Core code may only call functions defined in core or exported in bridge.lock.
             for (fn_name, calls) in &self.direct_calls.clone() {
+                let fn_file = self.fn_source_file(fn_name);
+                let fn_disp = self.display_fn_name(fn_name);
                 for (callee, span) in calls {
+                    let callee_disp = self.display_fn_name(callee);
                     if self.extern_decls.contains(callee) {
                         self.push_error(
                             AuditRule::OsBridge,
-                            self.source_path.clone(),
+                            fn_file.clone(),
                             Some(*span),
                             format!(
-                                "function '{fn_name}' cannot call raw extern '{callee}' directly outside /os_bridge/"
+                                "function '{fn_disp}' cannot call raw extern '{callee_disp}' directly outside /os_bridge/"
                             ),
                         );
                     } else if !self.fn_decls.contains_key(callee)
@@ -2578,10 +2635,10 @@ impl<'a> Auditor<'a> {
                     {
                         self.push_error(
                             AuditRule::OsBridge,
-                            self.source_path.clone(),
+                            fn_file.clone(),
                             Some(*span),
                             format!(
-                                "function '{fn_name}' calls unapproved OS/external function '{callee}' not listed in bridge.lock"
+                                "function '{fn_disp}' calls unapproved OS/external function '{callee_disp}' not listed in bridge.lock"
                             ),
                         );
                     }
@@ -2724,11 +2781,13 @@ impl<'a> Auditor<'a> {
                     } else {
                         "'main'"
                     };
+                    let fn_file = self.fn_source_file(&f.name);
+                    let fn_disp = self.display_fn_name(&f.name);
                     self.push_error(
                         AuditRule::OrphanFunction,
-                        self.source_path.clone(),
+                        fn_file,
                         Some(f.span),
-                        format!("orphan function '{}' is unreachable from {root_desc}", f.name),
+                        format!("orphan function '{fn_disp}' is unreachable from {root_desc}"),
                     );
                 }
             }
@@ -2747,15 +2806,16 @@ impl<'a> Auditor<'a> {
 
         for item in &self.program.items {
             let Item::Fn(f) = item else { continue };
+            let fn_file = self.fn_source_file(&f.name);
+            let fn_disp = self.display_fn_name(&f.name);
 
             if !f.has_reads_clause || !f.has_writes_clause {
                 self.push_error(
                     AuditRule::ReadsWritesContract,
-                    self.source_path.clone(),
+                    fn_file.clone(),
                     Some(f.span),
                     format!(
-                        "function '{}' outside /os_bridge/ must declare explicit 'r [...]' and 'w [...]' contracts",
-                        f.name
+                        "function '{fn_disp}' outside /os_bridge/ must declare explicit 'r [...]' and 'w [...]' contracts"
                     ),
                 );
             }
@@ -2770,11 +2830,10 @@ impl<'a> Auditor<'a> {
                     if !declared_reads.contains(comp.as_str()) && reported.insert(comp.clone()) {
                         self.push_error(
                             AuditRule::ReadsWritesContract,
-                            self.source_path.clone(),
+                            fn_file.clone(),
                             Some(span),
                             format!(
-                                "function '{}' reads component '{}' without declaring it in 'r [...]'",
-                                f.name, comp
+                                "function '{fn_disp}' reads component '{comp}' without declaring it in 'r [...]'"
                             ),
                         );
                     }
@@ -2788,11 +2847,10 @@ impl<'a> Auditor<'a> {
                     if !declared_writes.contains(comp.as_str()) && reported.insert(comp.clone()) {
                         self.push_error(
                             AuditRule::ReadsWritesContract,
-                            self.source_path.clone(),
+                            fn_file.clone(),
                             Some(span),
                             format!(
-                                "function '{}' writes component '{}' without declaring it in 'w [...]'",
-                                f.name, comp
+                                "function '{fn_disp}' writes component '{comp}' without declaring it in 'w [...]'"
                             ),
                         );
                     }
@@ -2803,6 +2861,7 @@ impl<'a> Auditor<'a> {
             if let Some(calls) = self.direct_calls.get(&f.name).cloned() {
                 for (callee, span) in calls {
                     let is_bridge = self.bridge_exports.contains_key(&callee);
+                    let callee_disp = self.display_fn_name(&callee);
                     if let Some(req_reads) = self.effective_reads.get(&callee).cloned() {
                         for comp in req_reads {
                             if !declared_reads.contains(comp.as_str()) {
@@ -2818,11 +2877,10 @@ impl<'a> Auditor<'a> {
                                 };
                                 self.push_error(
                                     rule,
-                                    self.source_path.clone(),
+                                    fn_file.clone(),
                                     Some(span),
                                     format!(
-                                        "function '{}' calls {kind} '{}' which requires 'r [{}]'",
-                                        f.name, callee, comp
+                                        "function '{fn_disp}' calls {kind} '{callee_disp}' which requires 'r [{comp}]'"
                                     ),
                                 );
                             }
@@ -2843,11 +2901,10 @@ impl<'a> Auditor<'a> {
                                 };
                                 self.push_error(
                                     rule,
-                                    self.source_path.clone(),
+                                    fn_file.clone(),
                                     Some(span),
                                     format!(
-                                        "function '{}' calls {kind} '{}' which requires 'w [{}]'",
-                                        f.name, callee, comp
+                                        "function '{fn_disp}' calls {kind} '{callee_disp}' which requires 'w [{comp}]'"
                                     ),
                                 );
                             }
@@ -2865,11 +2922,13 @@ impl<'a> Auditor<'a> {
     fn check_rule5_try_catch(&mut self) {
         for item in &self.program.items {
             if let Item::Fn(f) = item {
+                self.current_file = self.fn_source_file(&f.name);
+                let fn_disp = self.display_fn_name(&f.name);
                 let mut env = self.make_type_env(f);
                 let enclosing_reads: HashSet<String> = f.reads.iter().cloned().collect();
                 let enclosing_writes: HashSet<String> = f.writes.iter().cloned().collect();
                 self.check_try_in_block(
-                    &f.name,
+                    &fn_disp,
                     &enclosing_reads,
                     &enclosing_writes,
                     &f.body,
@@ -2877,6 +2936,7 @@ impl<'a> Auditor<'a> {
                 );
             }
         }
+        self.current_file = self.source_path.clone();
     }
 
     fn check_try_in_block(
@@ -3935,11 +3995,13 @@ impl<'a> Auditor<'a> {
     fn check_rule6_alive_guards(&mut self) {
         for item in &self.program.items {
             if let Item::Fn(f) = item {
+                self.current_file = self.fn_source_file(&f.name);
                 let mut env = self.make_type_env(f);
                 let mut guarded = HashSet::new();
                 self.check_alive_block(&f.body, &mut env, &mut guarded);
             }
         }
+        self.current_file = self.source_path.clone();
     }
 
     fn check_alive_block(
@@ -4435,6 +4497,7 @@ impl<'a> Auditor<'a> {
                     self.validate_type_array_lens(&e.return_type, e.span);
                 }
                 Item::Fn(f) => {
+                    self.current_file = self.fn_source_file(&f.name);
                     for p in &f.params {
                         self.validate_type_array_lens(&p.ty, p.span);
                     }
@@ -4445,6 +4508,7 @@ impl<'a> Auditor<'a> {
                 Item::Import(_) | Item::Const(_) => {}
             }
         }
+        self.current_file = self.source_path.clone();
     }
 
     fn check_list_types_block(&mut self, block: &Block, ret_ty: &Type, env: &mut TypeEnv) {
@@ -6062,6 +6126,7 @@ impl<'a> Auditor<'a> {
         let mut intra_dead_field_spans: HashSet<Span> = HashSet::new();
 
         for f in fns {
+            let fn_file = self.fn_source_file(&f.name);
             let is_reachable = self.reachable_fns.contains(&f.name);
             let mut tracker = LivenessTracker::new(
                 f,
@@ -6078,23 +6143,32 @@ impl<'a> Auditor<'a> {
             );
             tracker.analyze_function();
 
-            for err in tracker.collect_errors(&self.source_path, &mut intra_dead_field_spans) {
+            for err in tracker.collect_errors(&fn_file, &mut intra_dead_field_spans) {
                 self.errors.push(err);
             }
 
             if is_reachable {
                 self.global_field_reads.extend(tracker.field_reads);
-                self.global_field_writes.extend(tracker.field_writes);
+                self.global_field_writes.extend(
+                    tracker
+                        .field_writes
+                        .into_iter()
+                        .map(|(c, fld, sp)| (c, fld, sp, fn_file.clone())),
+                );
                 self.global_struct_field_reads
                     .extend(tracker.struct_field_reads);
-                self.global_struct_field_writes
-                    .extend(tracker.struct_field_writes);
+                self.global_struct_field_writes.extend(
+                    tracker
+                        .struct_field_writes
+                        .into_iter()
+                        .map(|(sn, fld, sp)| (sn, fld, sp, fn_file.clone())),
+                );
             }
         }
 
         // Program-wide dead-end component field writes (written in reachable code, never read anywhere).
         let mut reported_fields: HashSet<(String, String)> = HashSet::new();
-        for (comp, field, span) in &self.global_field_writes.clone() {
+        for (comp, field, span, file) in &self.global_field_writes.clone() {
             if !self
                 .global_field_reads
                 .contains(&(comp.clone(), field.clone()))
@@ -6103,7 +6177,7 @@ impl<'a> Auditor<'a> {
             {
                 self.push_error(
                     AuditRule::UnreadOrDeadWrite,
-                    self.source_path.clone(),
+                    file.clone(),
                     Some(*span),
                     format!(
                         "dead-end write to component field '{comp}.{field}': field is never read anywhere in the reachable program"
@@ -6114,19 +6188,20 @@ impl<'a> Auditor<'a> {
 
         // Program-wide unread struct fields (initialized/written in reachable code, never read anywhere).
         let mut reported_struct_fields: HashSet<(String, String)> = HashSet::new();
-        for (sname, field, span) in &self.global_struct_field_writes.clone() {
+        for (sname, field, span, file) in &self.global_struct_field_writes.clone() {
             if !self
                 .global_struct_field_reads
                 .contains(&(sname.clone(), field.clone()))
                 && !intra_dead_field_spans.contains(span)
                 && reported_struct_fields.insert((sname.clone(), field.clone()))
             {
+                let disp_struct = demangle_mod_symbol(sname);
                 self.push_error(
                     AuditRule::UnreadOrDeadWrite,
-                    self.source_path.clone(),
+                    file.clone(),
                     Some(*span),
                     format!(
-                        "unread struct field '{sname}.{field}': field is written but never read anywhere in the reachable program"
+                        "unread struct field '{disp_struct}.{field}': field is written but never read anywhere in the reachable program"
                     ),
                 );
             }
@@ -6302,6 +6377,7 @@ impl<'a> Auditor<'a> {
             })
             .collect();
         for f in fns {
+            self.current_file = self.fn_source_file(&f.name);
             let mut env = self.make_type_env(f);
             let mut root_scope: HashMap<String, LocalBinding> = HashMap::new();
             for p in &f.params {
@@ -6317,6 +6393,7 @@ impl<'a> Auditor<'a> {
             let mut locals: Vec<HashMap<String, LocalBinding>> = vec![root_scope];
             self.check_loop_and_const_in_block(&f.body, 0, &mut locals, &mut env);
         }
+        self.current_file = self.source_path.clone();
     }
 
     fn check_loop_and_const_in_block(
@@ -6609,8 +6686,10 @@ impl<'a> Auditor<'a> {
             })
             .collect();
         for f in fns {
+            self.current_file = self.fn_source_file(&f.name);
             self.check_perf_warnings_in_block(&f.body, 0);
         }
+        self.current_file = self.source_path.clone();
     }
 
     fn check_perf_warnings_in_block(&mut self, block: &Block, loop_depth: usize) {
@@ -6703,6 +6782,7 @@ impl<'a> Auditor<'a> {
             })
             .collect();
         for f in fns {
+            self.current_file = self.fn_source_file(&f.name);
             let mut env = self.make_type_env(f);
             let mut root_scope: HashMap<String, BriefVarInfo> = HashMap::new();
             for p in &f.params {
@@ -6728,6 +6808,7 @@ impl<'a> Auditor<'a> {
                 &mut env,
             );
         }
+        self.current_file = self.source_path.clone();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8426,6 +8507,7 @@ impl<'a> LivenessTracker<'a> {
                 scrutinee, arms, ..
             } => {
                 self.analyze_expr(scrutinee, state);
+                let pre_match_live = state.live.clone();
                 let mut merged = FlowState {
                     live: HashMap::new(),
                     diverged: true,
@@ -8464,6 +8546,37 @@ impl<'a> LivenessTracker<'a> {
                     merged.merge(&arm_state);
                 }
                 if !arms.is_empty() {
+                    // Because Aware requires an initializer on every `let mut` declaration,
+                    // initializing `let mut x = ...;` and assigning `x` in every non-diverging
+                    // arm of an exhaustive `match` is not a dead-end write of the placeholder
+                    // initializer (the arm assignments themselves remain tracked for liveness).
+                    if !merged.diverged {
+                        for (key, pre_wids) in &pre_match_live {
+                            if !matches!(key, WriteKey::Local(_) | WriteKey::StructField(_, _)) {
+                                continue;
+                            }
+                            let all_placeholder_inits = !pre_wids.is_empty()
+                                && pre_wids.iter().all(|wid| {
+                                    matches!(
+                                        self.writes[wid.0].origin,
+                                        WriteOrigin::LocalInit { .. }
+                                            | WriteOrigin::StructFieldInit { .. }
+                                    )
+                                });
+                            if all_placeholder_inits {
+                                let overwritten_in_all_arms = merged
+                                    .live
+                                    .get(key)
+                                    .is_some_and(|post_wids| {
+                                        !post_wids.is_empty()
+                                            && pre_wids.iter().all(|w| !post_wids.contains(w))
+                                    });
+                                if overwritten_in_all_arms {
+                                    self.used_writes.extend(pre_wids.iter().copied());
+                                }
+                            }
+                        }
+                    }
                     *state = merged;
                 }
             }
@@ -9002,7 +9115,8 @@ impl<'a> LivenessTracker<'a> {
                         span: Some(var.span),
                         message: format!(
                             "dead-end write-only list '{}' in function '{}': elements were written but '.get()' or '.len()' is never read",
-                            var.name, self.func.name
+                            var.name,
+                            demangle_mod_symbol(&self.func.name)
                         ),
                     });
                 } else {
@@ -9013,7 +9127,8 @@ impl<'a> LivenessTracker<'a> {
                         span: Some(var.span),
                         message: format!(
                             "unread {kind} '{}' in function '{}'",
-                            var.name, self.func.name
+                            var.name,
+                            demangle_mod_symbol(&self.func.name)
                         ),
                     });
                 }
@@ -9079,7 +9194,8 @@ impl<'a> LivenessTracker<'a> {
                             file: file.to_string(),
                             span: Some(rec.span),
                             message: format!(
-                                "dead-end / unread struct field '{struct_name}.{field}' on '{var_name}': initial value is never read"
+                                "dead-end / unread struct field '{}.{field}' on '{var_name}': initial value is never read",
+                                demangle_mod_symbol(struct_name)
                             ),
                         });
                     }
@@ -9097,7 +9213,8 @@ impl<'a> LivenessTracker<'a> {
                             file: file.to_string(),
                             span: Some(rec.span),
                             message: format!(
-                                "dead-end write to struct field '{struct_name}.{field}' on '{var_name}': value is never read before being overwritten or exiting scope"
+                                "dead-end write to struct field '{}.{field}' on '{var_name}': value is never read before being overwritten or exiting scope",
+                                demangle_mod_symbol(struct_name)
                             ),
                         });
                     }
@@ -11864,6 +11981,108 @@ mod tests {
                 .count()
                 >= 2,
             "expected type errors for non-byte data args, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn cross_file_audit_errors_report_actual_file_and_unmangled_function_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_cross_file_diag_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("game")).unwrap();
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(dir.join("bridge.lock"), "# empty\n").unwrap();
+
+        fs::write(
+            dir.join("game/synth.aware"),
+            r#"
+                fn render_note(pitch: Int) -> Int r [] w [] {
+                    let unused_gain = 42;
+                    return pitch;
+                }
+                fn orphan_helper() -> Int r [] w [] {
+                    return 7;
+                }
+            "#,
+        )
+        .unwrap();
+
+        let main_path = dir.join("main.aware");
+        let main_src = r#"
+            import "game/synth.aware";
+            fn main() -> Int r [] w [] {
+                return synth::render_note(440);
+            }
+        "#;
+        fs::write(&main_path, main_src).unwrap();
+
+        let errs = audit_project_file(&main_path, &parse(main_src)).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::UnreadOrDeadWrite
+                    && e.file == "game/synth.aware"
+                    && e.message.contains("unused_gain")
+                    && e.message.contains("'render_note'")
+                    && !e.message.contains("m1_synth__")
+            }),
+            "expected unread var error attributed to game/synth.aware with unmangled 'render_note', got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::OrphanFunction
+                    && e.file == "game/synth.aware"
+                    && e.message.contains("'orphan_helper'")
+                    && !e.message.contains("m1_synth__")
+            }),
+            "expected orphan error attributed to game/synth.aware with unmangled 'orphan_helper', got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rule2_allows_let_mut_assigned_in_every_arm_of_exhaustive_match() {
+        // 1. Valid: placeholder `let mut out = 0;` overwritten in every arm of exhaustive match, then read.
+        let valid_src = r#"
+            enum Wave { Sine, Square, Pulse(Int) }
+
+            fn amp(w: Wave) -> Int r [] w [] {
+                let mut out = 0;
+                match w {
+                    Wave::Sine => { out = 10; },
+                    Wave::Square => { out = 20; },
+                    Wave::Pulse(v) => { out = v; },
+                }
+                return out;
+            }
+
+            fn main() -> Int r [] w [] {
+                return amp(Wave::Sine) + amp(Wave::Square) + amp(Wave::Pulse(5));
+            }
+        "#;
+        audit_in_memory("game/match_rule2.aware", &parse(valid_src), None, &[])
+            .expect("let mut assigned in every arm of exhaustive match should pass Rule 2");
+
+        // 2. Invalid: `out` assigned in every arm of exhaustive match, but NEVER read after match -> still flagged!
+        let unread_after = r#"
+            enum Mode { A, B }
+            fn main() -> Int r [] w [] {
+                let mut out = 0;
+                let m = Mode::A;
+                match m {
+                    Mode::A => { out = 1; },
+                    Mode::B => { out = 2; },
+                }
+                return 0;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/match_rule2.aware", &parse(unread_after), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.rule == AuditRule::UnreadOrDeadWrite),
+            "expected unread/dead write when out is never read after match, got: {errs:?}"
         );
     }
 }

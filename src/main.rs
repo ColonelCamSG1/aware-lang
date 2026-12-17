@@ -11,7 +11,7 @@ use std::process;
 use audit::{audit_project_file, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c_with_file, program_uses_sdl3, BuildOptions, TargetPlatform,
+    generate_c_with_files, program_uses_sdl3, BuildOptions, TargetPlatform,
 };
 use lexer::Lexer;
 use parser::{Item, Parser};
@@ -442,8 +442,9 @@ fn compile_command(args: &[String]) {
     if !has_main {
         if let Some(c_path) = &c_out_path {
             let c_source =
-                match generate_c_with_file(
+                match generate_c_with_files(
                     &path,
+                    &audited.fn_source_files,
                     &audited.merged_program,
                     &audited.bridge_modules,
                     target,
@@ -471,8 +472,9 @@ fn compile_command(args: &[String]) {
         return;
     }
 
-    let c_source = match generate_c_with_file(
+    let c_source = match generate_c_with_files(
         &path,
+        &audited.fn_source_files,
         &audited.merged_program,
         &audited.bridge_modules,
         target,
@@ -574,7 +576,10 @@ fn usage_text() -> &'static str {
         "  awarec --help | -h\n",
         "  awarec init [dir] [--force]\n",
         "  awarec lock [dir]\n",
-        "  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]"
+        "  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]\n",
+        "\n",
+        "Notes:\n",
+        "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed)."
     )
 }
 
