@@ -1723,10 +1723,13 @@ fn is_builtin_pure_fn(name: &str) -> bool {
     matches!(
         name,
         "int_to_str"
+            | "float_to_str"
             | "str_to_int"
             | "file_read"
             | "file_write"
             | "sqrt"
+            | "sin"
+            | "cos"
             | "abs"
             | "min"
             | "max"
@@ -2452,6 +2455,16 @@ impl<'a> Auditor<'a> {
             self.effective_writes
                 .insert(name.clone(), exp.writes.iter().cloned().collect());
         }
+
+        // Seed built-in OS filesystem contracts for `file_read` (r [OsFs]) and `file_write` (w [OsFs]).
+        self.effective_reads
+            .entry("file_read".to_string())
+            .or_default()
+            .insert("OsFs".to_string());
+        self.effective_writes
+            .entry("file_write".to_string())
+            .or_default()
+            .insert("OsFs".to_string());
 
         // Seed with contract-annotated extern fn declarations.
         for (name, ext) in &self.extern_fn_decls {
@@ -5217,7 +5230,7 @@ impl<'a> Auditor<'a> {
                                         }
                                     }
                                 }
-                                "contains" | "starts_with" => {
+                                "contains" | "starts_with" | "find" => {
                                     if args.len() != 1 {
                                         self.push_error(
                                             AuditRule::TypeSafety,
@@ -5241,14 +5254,14 @@ impl<'a> Auditor<'a> {
                                         }
                                     }
                                 }
-                                "char_at" => {
+                                "char_at" | "byte_at" => {
                                     if args.len() != 1 {
                                         self.push_error(
                                             AuditRule::TypeSafety,
                                             self.source_path.clone(),
                                             Some(*span),
                                             format!(
-                                                "'{obj_ty}.char_at' expects 1 argument (index), found {}",
+                                                "'{obj_ty}.{field}' expects 1 argument (index), found {}",
                                                 args.len()
                                             ),
                                         );
@@ -5259,7 +5272,7 @@ impl<'a> Auditor<'a> {
                                                 self.source_path.clone(),
                                                 Some(args[0].span()),
                                                 format!(
-                                                    "type mismatch in '{obj_ty}.char_at': index must be 'Int', found '{t}'"
+                                                    "type mismatch in '{obj_ty}.{field}': index must be 'Int', found '{t}'"
                                                 ),
                                             );
                                         }
@@ -5267,9 +5280,9 @@ impl<'a> Auditor<'a> {
                                 }
                                 other => {
                                     let supported = if is_fixed {
-                                        "len, copy, slice, contains, starts_with, char_at"
+                                        "len, copy, slice, contains, starts_with, find, char_at, byte_at"
                                     } else {
-                                        "len, slice, contains, starts_with, char_at"
+                                        "len, slice, contains, starts_with, find, char_at, byte_at"
                                     };
                                     self.push_error(
                                         AuditRule::TypeSafety,
@@ -5304,6 +5317,30 @@ impl<'a> Auditor<'a> {
                                         Some(args[0].span()),
                                         format!(
                                             "type mismatch in 'int_to_str(...)': expected 'Int', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        "float_to_str" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'float_to_str' expects 1 argument (Float), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if t != Type::Float {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'float_to_str(...)': expected 'Float', found '{t}'"
                                         ),
                                     );
                                 }
@@ -5395,14 +5432,14 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
-                        "sqrt" => {
+                        "sqrt" | "sin" | "cos" => {
                             if args.len() != 1 {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
                                     Some(*span),
                                     format!(
-                                        "'sqrt' expects 1 argument (Float), found {}",
+                                        "'{fn_name}' expects 1 argument (Float), found {}",
                                         args.len()
                                     ),
                                 );
@@ -5413,7 +5450,7 @@ impl<'a> Auditor<'a> {
                                         self.source_path.clone(),
                                         Some(args[0].span()),
                                         format!(
-                                            "type mismatch in 'sqrt(...)': expected 'Float', found '{t}'"
+                                            "type mismatch in '{fn_name}(...)': expected 'Float', found '{t}'"
                                         ),
                                     );
                                 }
@@ -7020,7 +7057,7 @@ impl<'a> Auditor<'a> {
                 )
             }
             Expr::Call { callee, .. } => match callee.as_ref() {
-                Expr::Ident(name, _) => name == "int_to_str",
+                Expr::Ident(name, _) => matches!(name.as_str(), "int_to_str" | "float_to_str"),
                 Expr::FieldAccess { object, field, .. } => {
                     matches!(field.as_str(), "slice" | "char_at")
                         && matches!(
@@ -7626,10 +7663,10 @@ impl TypeEnv {
             }
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
-                    "int_to_str" | "file_read" => Some(Type::String),
+                    "int_to_str" | "float_to_str" | "file_read" => Some(Type::String),
                     "str_to_int" => Some(Type::Int),
                     "file_write" => Some(Type::Void),
-                    "sqrt" => Some(Type::Float),
+                    "sqrt" | "sin" | "cos" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
@@ -7666,13 +7703,13 @@ impl TypeEnv {
                             _ => None,
                         },
                         Some(Type::String) => match field.as_str() {
-                            "len" => Some(Type::Int),
+                            "len" | "byte_at" | "find" => Some(Type::Int),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
                         },
                         Some(Type::FixedStr(_)) => match field.as_str() {
-                            "len" => Some(Type::Int),
+                            "len" | "byte_at" | "find" => Some(Type::Int),
                             "copy" => Some(Type::Void),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
@@ -11397,7 +11434,7 @@ mod tests {
         let valid_src = r#"
             comp Saved { head: Str<32> }
 
-            fn load_head(path: String) -> Str<32> r [] w [] {
+            fn load_head(path: String) -> Str<32> r [OsFs] w [] {
                 loan {
                     let raw = file_read(path);
                     return raw.slice(0, 4);
@@ -11405,7 +11442,7 @@ mod tests {
                 return Str<32>.from("");
             }
 
-            fn main() -> Int r [Saved] w [Saved] {
+            fn main() -> Int r [Saved, OsFs] w [Saved, OsFs] {
                 let fixed: Str<32> = load_head("a.txt");
                 file_write("lit.txt", "literal");
                 file_write("fstr.txt", fixed);
@@ -11425,5 +11462,137 @@ mod tests {
         "#;
         audit_in_memory("game/loan_test.aware", &parse(valid_src), None, &[])
             .expect("valid loan + file_read + file_write program should pass Stage 3");
+    }
+
+    #[test]
+    fn file_io_enforces_osfs_contracts_and_new_intrinsics_typecheck() {
+        // 1. file_read without r [OsFs] must fail Rule 3 contract check
+        let missing_read_osfs = r#"
+            fn main() -> Int r [] w [] {
+                loan {
+                    let raw = file_read("cfg.txt");
+                    return raw.len();
+                }
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/fs_contract.aware", &parse(missing_read_osfs), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("file_read")
+                    && e.message.contains("r [OsFs]")
+            }),
+            "expected r [OsFs] contract error for file_read, got: {errs:?}"
+        );
+
+        // 2. file_write without w [OsFs] must fail Rule 3 contract check
+        let missing_write_osfs = r#"
+            fn main() -> Int r [] w [] {
+                file_write("out.txt", "hello");
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory(
+            "game/fs_contract.aware",
+            &parse(missing_write_osfs),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("file_write")
+                    && e.message.contains("w [OsFs]")
+            }),
+            "expected w [OsFs] contract error for file_write, got: {errs:?}"
+        );
+
+        // 3. Transitive caller omitting r [OsFs] / w [OsFs] must also fail
+        let transitive_missing = r#"
+            fn write_helper() -> Void r [] w [OsFs] {
+                file_write("out.txt", "hi");
+            }
+            fn main() -> Int r [] w [] {
+                write_helper();
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory(
+            "game/fs_contract.aware",
+            &parse(transitive_missing),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.rule == AuditRule::ReadsWritesContract
+                    && e.message.contains("write_helper")
+                    && e.message.contains("w [OsFs]")
+            }),
+            "expected transitive w [OsFs] contract error, got: {errs:?}"
+        );
+
+        // 4. Valid: file_read with r [OsFs], file_write with w [OsFs], pure sin/cos,
+        //    non-allocating byte_at/find inside a loop without brief, and float_to_str inside brief.
+        let valid_all = r#"
+            fn trig_pure(x: Float) -> Float r [] w [] {
+                return sin(x) + cos(x);
+            }
+
+            fn main() -> Int r [OsFs] w [OsFs] {
+                let s = "hello=world";
+                let mut byte_sum = 0;
+                for i in 0..s.len() {
+                    // Non-allocating .byte_at and .find require no brief block in loops
+                    byte_sum += s.byte_at(i);
+                }
+                let eq_idx = s.find("=");
+                let v = trig_pure(0.5);
+                brief {
+                    let formatted = "v=" + float_to_str(v);
+                    file_write("out.txt", formatted);
+                }
+                loan {
+                    let back = file_read("out.txt");
+                    byte_sum += back.byte_at(0);
+                }
+                return byte_sum + eq_idx;
+            }
+        "#;
+        audit_in_memory("game/intrinsics_ok.aware", &parse(valid_all), None, &[])
+            .expect("valid OsFs + sin/cos + byte_at/find + float_to_str should pass Stage 3");
+
+        // 5. Type errors on sin/cos/byte_at/find/float_to_str and loop brief check on float_to_str
+        let bad_types = r#"
+            fn main() -> Int r [] w [] {
+                let a = sin(1);
+                let b = cos("0");
+                let c = float_to_str(42);
+                let s = "abc";
+                let d = s.byte_at("0");
+                let e = s.find(123);
+                let mut acc = c.len() + d + e;
+                for i in 0..3 {
+                    let t = float_to_str(i as Float);
+                    acc += t.len();
+                }
+                return acc + (a as Int) + (b as Int);
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/bad_intrinsics.aware", &parse(bad_types), None, &[]).unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("sin(...)")));
+        assert!(errs.iter().any(|e| e.message.contains("cos(...)")));
+        assert!(errs.iter().any(|e| e.message.contains("float_to_str(...)")));
+        assert!(errs.iter().any(|e| e.message.contains("byte_at")));
+        assert!(errs.iter().any(|e| e.message.contains("find")));
+        assert!(errs.iter().any(|e| {
+            e.message
+                .contains("temporary string construction inside a loop")
+        }));
     }
 }

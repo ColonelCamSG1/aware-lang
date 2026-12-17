@@ -1529,16 +1529,30 @@ static inline int64_t aware_str_len(AwareString s) {
 }
 
 static inline AwareString aware_str_slice(AwareString s, int64_t start, int64_t end, const char *file, int line) {
-    if (start < 0 || end < start || (uint64_t)end > (uint64_t)s.len) {
-        static char err_buf[160];
-        snprintf(
-            err_buf,
-            sizeof(err_buf),
-            "String.slice out of bounds at line %d (start=%" PRId64 ", end=%" PRId64 ", len=%" PRIu64 ")",
+    if (start < 0LL || end < 0LL) {
+        fprintf(
+            stderr,
+            "aware String.slice negative index at %s:%d (start=%" PRId64 ", end=%" PRId64 ", len=%zu)\n",
+            file,
             line,
             start,
             end,
-            (uint64_t)s.len
+            s.len
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    if (end < start || (uint64_t)end > (uint64_t)s.len) {
+        static char err_buf[256];
+        snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "String.slice out of bounds at %s:%d (start=%" PRId64 ", end=%" PRId64 ", len=%zu)",
+            file,
+            line,
+            start,
+            end,
+            s.len
         );
         aware_fail(aware_str(err_buf));
     }
@@ -1557,36 +1571,57 @@ static inline AwareString aware_str_slice(AwareString s, int64_t start, int64_t 
     return res;
 }
 
-static inline bool aware_str_contains(AwareString s, AwareString sub) {
+static inline int64_t aware_str_find(AwareString s, AwareString sub) {
     if (sub.len == 0u) {
-        return true;
+        return 0LL;
     }
     if (sub.len > s.len) {
-        return false;
+        return -1LL;
     }
     size_t limit = s.len - sub.len;
     for (size_t i = 0u; i <= limit; ++i) {
         if (memcmp(s.ptr + i, sub.ptr, sub.len) == 0) {
-            return true;
+            return (int64_t)i;
         }
     }
-    return false;
+    return -1LL;
+}
+
+static inline bool aware_str_contains(AwareString s, AwareString sub) {
+    return aware_str_find(s, sub) >= 0LL;
 }
 
 static inline bool aware_str_starts_with(AwareString s, AwareString prefix) {
     return prefix.len <= s.len && (prefix.len == 0u || memcmp(s.ptr, prefix.ptr, prefix.len) == 0);
 }
 
+static inline int64_t aware_str_byte_at(AwareString s, int64_t index, const char *file, int line) {
+    if (index < 0LL || (uint64_t)index >= (uint64_t)s.len) {
+        fprintf(
+            stderr,
+            "aware String.byte_at out of bounds at %s:%d (index=%" PRId64 ", len=%zu)\n",
+            file,
+            line,
+            index,
+            s.len
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    return (int64_t)(unsigned char)s.ptr[(size_t)index];
+}
+
 static inline AwareString aware_str_char_at(AwareString s, int64_t index, const char *file, int line) {
-    if (index < 0 || (uint64_t)index >= (uint64_t)s.len) {
-        static char err_buf[160];
+    if (index < 0LL || (uint64_t)index >= (uint64_t)s.len) {
+        static char err_buf[256];
         snprintf(
             err_buf,
             sizeof(err_buf),
-            "String.char_at out of bounds at line %d (index=%" PRId64 ", len=%" PRIu64 ")",
+            "String.char_at out of bounds at %s:%d (index=%" PRId64 ", len=%zu)",
+            file,
             line,
             index,
-            (uint64_t)s.len
+            s.len
         );
         aware_fail(aware_str(err_buf));
     }
@@ -1612,6 +1647,29 @@ static inline AwareString aware_int_to_str(int64_t n, const char *file, int line
     char *buf = aware_temp_alloc(ulen + 1u, file, line);
     if (buf == NULL) {
         aware_fail(aware_str("int_to_str out of memory"));
+    }
+    memcpy(buf, tmp, ulen + 1u);
+    AwareString res;
+    res.ptr = buf;
+    res.len = ulen;
+    return res;
+}
+
+static inline AwareString aware_float_to_str(double x, const char *file, int line) {
+    if (x == 0.0) {
+        x = 0.0;
+    }
+    char tmp[64];
+    int len = snprintf(tmp, sizeof(tmp), "%.6g", x);
+    if (len < 0 || (size_t)len >= sizeof(tmp)) {
+        fprintf(stderr, "aware float_to_str formatting error at %s:%d\n", file, line);
+        fflush(stderr);
+        exit(1);
+    }
+    size_t ulen = (size_t)len;
+    char *buf = aware_temp_alloc(ulen + 1u, file, line);
+    if (buf == NULL) {
+        aware_fail(aware_str("float_to_str out of memory"));
     }
     memcpy(buf, tmp, ulen + 1u);
     AwareString res;
@@ -3955,9 +4013,20 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                                     let sub = self.emit_expr_as_aware_string(&args[0])?;
                                     Ok(format!("aware_str_contains({recv}, {sub})"))
                                 }
+                                "find" => {
+                                    let sub = self.emit_expr_as_aware_string(&args[0])?;
+                                    Ok(format!("aware_str_find({recv}, {sub})"))
+                                }
                                 "starts_with" => {
                                     let pre = self.emit_expr_as_aware_string(&args[0])?;
                                     Ok(format!("aware_str_starts_with({recv}, {pre})"))
+                                }
+                                "byte_at" => {
+                                    let idx = self.emit_expr(&args[0])?;
+                                    Ok(format!(
+                                        "aware_str_byte_at({recv}, {idx}, AWARE_SOURCE_FILE, {})",
+                                        span.line
+                                    ))
                                 }
                                 "char_at" => {
                                     let idx = self.emit_expr(&args[0])?;
@@ -3979,6 +4048,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         let a0 = self.emit_expr(&args[0])?;
                         return Ok(format!(
                             "aware_int_to_str({a0}, AWARE_SOURCE_FILE, {})",
+                            span.line
+                        ));
+                    }
+                    if name == "float_to_str" {
+                        let a0 = self.emit_expr(&args[0])?;
+                        return Ok(format!(
+                            "aware_float_to_str({a0}, AWARE_SOURCE_FILE, {})",
                             span.line
                         ));
                     }
@@ -4024,6 +4100,12 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     let joined = arg_strs.join(", ");
                     if name == "sqrt" {
                         return Ok(format!("sqrt({joined})"));
+                    }
+                    if name == "sin" {
+                        return Ok(format!("sin({joined})"));
+                    }
+                    if name == "cos" {
+                        return Ok(format!("cos({joined})"));
                     }
                     if name == "abs" {
                         let is_f = args
@@ -4507,10 +4589,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             },
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
-                    "int_to_str" | "file_read" => Some(Type::String),
+                    "int_to_str" | "float_to_str" | "file_read" => Some(Type::String),
                     "str_to_int" => Some(Type::Int),
                     "file_write" => Some(Type::Void),
-                    "sqrt" => Some(Type::Float),
+                    "sqrt" | "sin" | "cos" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
@@ -4543,13 +4625,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             _ => None,
                         },
                         Some(Type::String) => match field.as_str() {
-                            "len" => Some(Type::Int),
+                            "len" | "byte_at" | "find" => Some(Type::Int),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
                             _ => None,
                         },
                         Some(Type::FixedStr(_)) => match field.as_str() {
-                            "len" => Some(Type::Int),
+                            "len" | "byte_at" | "find" => Some(Type::Int),
                             "copy" => Some(Type::Void),
                             "slice" | "char_at" => Some(Type::String),
                             "contains" | "starts_with" => Some(Type::Bool),
@@ -6673,7 +6755,7 @@ mod tests {
                 count: Int,
             }}
 
-            fn read_number_early_return(p: String) -> Int r [] w [] {{
+            fn read_number_early_return(p: String) -> Int r [OsFs] w [] {{
                 loan {{
                     let txt = file_read(p);
                     loan {{
@@ -6686,7 +6768,7 @@ mod tests {
                 return 0;
             }}
 
-            fn main() -> Int r [Vault] w [Vault, OsConsole] {{
+            fn main() -> Int r [Vault, OsFs] w [Vault, OsConsole, OsFs] {{
                 // 1. Nested loan + early return unwind
                 let num = read_number_early_return("{small}");
                 Vault[0].count = num;
@@ -6803,7 +6885,7 @@ mod tests {
 
         let src = format!(
             r#"
-            fn main() -> Int r [] w [OsConsole] {{
+            fn main() -> Int r [OsFs] w [OsConsole] {{
                 loan {{
                     let raw = file_read("{missing}");
                     os_log("len", raw.len());
@@ -6848,6 +6930,203 @@ mod tests {
                 && stderr.contains(&missing_path.display().to_string())
                 && stderr.contains("No such file"),
             "expected clear file_read error diagnostic on stderr, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_trig_byte_at_find_and_float_to_str() {
+        let src = r#"
+            const PI: Float = 3.141592653589793;
+
+            fn trig_identity(theta: Float) -> Float r [] w [] {
+                let s = sin(theta);
+                let c = cos(theta);
+                return s * s + c * c;
+            }
+
+            fn main() -> Int r [] w [OsConsole] {
+                let id_val = trig_identity(1.2345);
+                let sin_half_pi = sin(PI * 0.5);
+                let cos_pi = cos(PI);
+                let ok_trig = abs(id_val - 1.0) < 0.000001
+                    && abs(sin_half_pi - 1.0) < 0.000001
+                    && abs(cos_pi + 1.0) < 0.000001;
+                if (ok_trig) {
+                    os_log("trig_ok", 1);
+                }
+
+                // Non-allocating .byte_at() in a loop without brief
+                let msg = "ABC0";
+                let mut sum = 0;
+                for i in 0..msg.len() {
+                    sum += msg.byte_at(i);
+                }
+                // 'A'(65) + 'B'(66) + 'C'(67) + '0'(48) = 246
+                os_log("byte_sum", sum);
+
+                // .find() returning match index and -1 on miss
+                let line = "key=value:99";
+                let eq_pos = line.find("=");
+                let val_pos = line.find("value");
+                let miss_pos = line.find("missing");
+                os_log("find_eq", eq_pos);
+                os_log("find_val", val_pos);
+                os_log("find_miss", miss_pos);
+
+                // float_to_str inside brief { ... }
+                brief {
+                    let f1 = float_to_str(3.5);
+                    let f2 = float_to_str(-0.25);
+                    let combined = f1 + "," + f2;
+                    os_log(combined, combined.len());
+                }
+
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("v012_intrinsics.aware", &program, Some(&lock), &bridge)
+            .expect("v0.12.0 intrinsics program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "v012_intrinsics.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_v012_intrinsics_{}",
+            std::process::id()
+        ));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] trig_ok: 1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] byte_sum: 246"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] find_eq: 3"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] find_val: 4"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] find_miss: -1"), "got:\n{stdout}");
+        assert!(stdout.contains("[aware] 3.5,-0.25: 9"), "got:\n{stdout}");
+    }
+
+    #[test]
+    fn negative_and_oob_string_indices_crash_loudly_with_file_and_line() {
+        let (lock, bridge) = bridge_fixture();
+
+        // 1. Passing unchecked -1 from .find() into .slice() crashes loudly with file:line
+        let slice_neg_src = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                let s = "hello";
+                let idx = s.find("zzz");
+                brief {
+                    let sub = s.slice(idx, 3);
+                    os_log(sub, 0);
+                }
+                return 0;
+            }
+        "#;
+        let prog1 = parse(slice_neg_src);
+        audit_in_memory("slice_neg.aware", &prog1, Some(&lock), &bridge).unwrap();
+        let c1 = generate_c_with_file("slice_neg.aware", &prog1, &bridge, TargetPlatform::LinuxX86_64)
+            .unwrap();
+        let bin1 = std::env::temp_dir().join(format!("awarec_slice_neg_{}", std::process::id()));
+        compile_c_to_binary(&c1, &bin1, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out1 = Command::new(&bin1).output().unwrap();
+        let _ = fs::remove_file(&bin1);
+        assert!(!out1.status.success(), "expected non-zero exit on negative slice index");
+        let err1 = String::from_utf8_lossy(&out1.stderr);
+        assert!(
+            err1.contains("String.slice negative index")
+                && err1.contains("slice_neg.aware:6")
+                && err1.contains("start=-1"),
+            "expected loud slice negative index diagnostic, got:\n{err1}"
+        );
+
+        // 2. Passing unchecked -1 from .find() into .byte_at() crashes loudly with file:line
+        let byte_neg_src = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                let s = "hello";
+                let idx = s.find("zzz");
+                let b = s.byte_at(idx);
+                os_log("byte", b);
+                return 0;
+            }
+        "#;
+        let prog2 = parse(byte_neg_src);
+        audit_in_memory("byte_neg.aware", &prog2, Some(&lock), &bridge).unwrap();
+        let c2 = generate_c_with_file("byte_neg.aware", &prog2, &bridge, TargetPlatform::LinuxX86_64)
+            .unwrap();
+        let bin2 = std::env::temp_dir().join(format!("awarec_byte_neg_{}", std::process::id()));
+        compile_c_to_binary(&c2, &bin2, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out2 = Command::new(&bin2).output().unwrap();
+        let _ = fs::remove_file(&bin2);
+        assert!(!out2.status.success(), "expected non-zero exit on negative byte_at index");
+        let err2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(
+            err2.contains("String.byte_at out of bounds")
+                && err2.contains("byte_neg.aware:5")
+                && err2.contains("index=-1"),
+            "expected loud byte_at negative index diagnostic, got:\n{err2}"
+        );
+
+        // 3. Passing out-of-bounds positive index into .byte_at() crashes loudly with file:line
+        let byte_oob_src = r#"
+            fn main() -> Int r [] w [OsConsole] {
+                let s = "hi";
+                let b = s.byte_at(2);
+                os_log("byte", b);
+                return 0;
+            }
+        "#;
+        let prog3 = parse(byte_oob_src);
+        audit_in_memory("byte_oob.aware", &prog3, Some(&lock), &bridge).unwrap();
+        let c3 = generate_c_with_file("byte_oob.aware", &prog3, &bridge, TargetPlatform::LinuxX86_64)
+            .unwrap();
+        let bin3 = std::env::temp_dir().join(format!("awarec_byte_oob_{}", std::process::id()));
+        compile_c_to_binary(&c3, &bin3, None, TargetPlatform::LinuxX86_64).unwrap();
+        let out3 = Command::new(&bin3).output().unwrap();
+        let _ = fs::remove_file(&bin3);
+        assert!(!out3.status.success(), "expected non-zero exit on OOB byte_at index");
+        let err3 = String::from_utf8_lossy(&out3.stderr);
+        assert!(
+            err3.contains("String.byte_at out of bounds")
+                && err3.contains("byte_oob.aware:4")
+                && err3.contains("index=2")
+                && err3.contains("len=2"),
+            "expected loud byte_at OOB diagnostic, got:\n{err3}"
+        );
+    }
+
+    #[test]
+    fn sdl3_bridge_has_no_dup_aware_str_hidden_heap_allocs() {
+        let bridge_c = include_str!("../os_bridge/sdl3_bridge.c");
+        assert!(
+            !bridge_c.contains("dup_aware_str"),
+            "os_bridge/sdl3_bridge.c must not use dup_aware_str heap allocations"
+        );
+        let draw_text_start = bridge_c
+            .find("void aware_sdl_display_draw_text(")
+            .expect("aware_sdl_display_draw_text should exist");
+        let draw_text_end = bridge_c[draw_text_start..]
+            .find("void aware_sdl_display_present(")
+            .expect("aware_sdl_display_present should follow");
+        let draw_text_body = &bridge_c[draw_text_start..draw_text_start + draw_text_end];
+        assert!(
+            !draw_text_body.contains("malloc") && !draw_text_body.contains("free("),
+            "aware_sdl_display_draw_text must not allocate on the heap:\n{draw_text_body}"
         );
     }
 }

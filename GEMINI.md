@@ -59,10 +59,18 @@ Built-in pure math expressions have zero side effects and require no `r [...]` o
 | Intrinsic | Signature | Description |
 | :--- | :--- | :--- |
 | `sqrt(x)` | `(Float) -> Float` | Square root via `<math.h>` `sqrt` (linked with `-lm`) |
+| `sin(x)` | `(Float) -> Float` | Sine (radians) via `<math.h>` `sin` (linked with `-lm`) |
+| `cos(x)` | `(Float) -> Float` | Cosine (radians) via `<math.h>` `cos` (linked with `-lm`) |
 | `abs(x)` | `(Int) -> Int` / `(Float) -> Float` | Absolute value preserving numeric type |
 | `min(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Minimum of two matching numeric values |
 | `max(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Maximum of two matching numeric values |
 | `clamp(val, lo, hi)` | `(T, T, T) -> T` (`Int` or `Float`) | Clamps `val` into `[lo, hi]` |
+
+### String Inspection, Search & Formatting Built-ins
+Both `String` and `Str<N>` expose bounds-checked string helpers (no `r`/`w` contracts required):
+- **Non-allocating inspection & search:** `.len() -> Int`, `.byte_at(i) -> Int` (returns byte value `0..=255` with zero allocations), `.find(sub) -> Int` (returns 0-based byte index or `-1` if not found), `.contains(sub) -> Bool`, `.starts_with(prefix) -> Bool`.
+- **Temporary formatting & slicing (allocated in `brief` / `loan`):** `int_to_str(n: Int) -> String`, `float_to_str(x: Float) -> String`, `.slice(start, end) -> String`, `.char_at(i) -> String`, and `+` concatenation.
+- **Loud Negative & Out-of-Bounds Checks:** Passing a negative index (such as an unchecked `-1` returned by `.find(...)`) into `.slice(start, end)` or `.byte_at(i)`, or an out-of-bounds index into `.byte_at(i)`, triggers an immediate loud runtime crash printing the source file, line number, invalid index, and string length to `stderr` before exiting non-zero. Always check `let idx = s.find(pat); if (idx >= 0) { ... }` before indexing or slicing.
 
 ### Range Loops (`for i in start..end`) & Loop Control (`break`, `continue`)
 Zero-allocation integer range loops iterate with an exclusive upper bound (`start <= i < end`), lowering directly to a C11 `for` loop:
@@ -258,7 +266,7 @@ for i in 0..1000 {
 ```
 
 - **O(1) Bump Arena & Nesting:** Entering `brief { ... }` saves the current arena offset (`aware_brief_offset`) and exiting restores it without zeroing buffer bytes. Nested `brief { ... }` blocks save and restore their own offsets cleanly, and `return`, `break`, `continue`, and `try` `longjmp` unwind active `brief` scopes automatically.
-- **Mandatory Loop Scoping:** Constructing temporary strings (`+`, `int_to_str(...)`, `.slice(...)`, `.char_at(...)`) inside a `while` or `for` loop **must** be wrapped in an enclosing `brief { ... }` block; otherwise Stage 3 emits a **hard compile error** pointing to the loop.
+- **Mandatory Loop Scoping:** Constructing temporary strings (`+`, `int_to_str(...)`, `float_to_str(...)`, `.slice(...)`, `.char_at(...)`) inside a `while` or `for` loop **must** be wrapped in an enclosing `brief { ... }` block; otherwise Stage 3 emits a **hard compile error** pointing to the loop. Non-allocating string queries (`.len()`, `.byte_at(i)`, `.find(sub)`, `.contains(sub)`, `.starts_with(pre)`) require no `brief` block.
 - **Strict Escape Analysis:** A `brief`-scoped `String` (or value derived from one) **cannot** escape its `brief` block: returning it from a function, assigning it directly to a `comp` `String` field, assigning it to an outer `let mut` binding, or pushing/setting it into an outer `List<String>` are all **hard compile errors**. To persist temporary text past a `brief` block, copy it into a fixed-size `Str<N>` (e.g., `Player[0].name = tmp;` or `let saved: Str<32> = tmp;`).
 - **Runtime Arena Overflow Diagnostics:** The default `brief` arena capacity is `64 KiB` (customizable at C compile time via `-DAWARE_BRIEF_CAPACITY=<bytes>`). If an allocation inside `brief { ... }` exceeds remaining space, the runtime prints a diagnostic to `stderr` showing the source file/line, requested bytes, remaining bytes, and total `brief` buffer capacity, then exits non-zero.
 
@@ -271,7 +279,7 @@ comp Config {
     version: Int,
 }
 
-fn load_config(path: String) -> Void r [] w [Config] {
+fn load_config(path: String) -> Void r [OsFs] w [Config] {
     loan {
         let raw = file_read(path);               // exact runtime size allocated in `loan`
         Config[0].header = raw.slice(0, 8);      // safe checked copy into persistent Str<32>
@@ -282,9 +290,9 @@ fn load_config(path: String) -> Void r [] w [Config] {
 
 - **Deterministic Auto-Free & Unwinding:** Each `loan { ... }` block pushes a tracked allocation frame (`AwareLoanFrame`) and automatically calls `free()` on every allocation created within that block at the closing `}`. Nested `loan` blocks manage independent frames, and early exits via `return`, `break`, `continue`, or `try` `longjmp` unwind and free all active inner `loan` frames with zero leaks.
 - **Strict Escape Analysis:** Just like `brief`, a `loan`-scoped string/buffer **cannot** escape its enclosing `loan { ... }` block: returning it directly from a function, assigning it directly to a `comp` `String` field, assigning it to an outer `let mut` binding, or pushing/setting it into an outer `List<String>` are **hard compile errors**. Persist needed data by copying into a fixed-size `Str<N>` or parsing into non-borrowed types (`Int`, `Float`, `Bool`).
-- **Built-in File I/O (`file_read` / `file_write`):**
-  - `file_read(path) -> String`: opens `path`, measures exact byte length at runtime (`fseek`/`ftell`), allocates an exact null-terminated `size + 1` buffer inside the enclosing `loan { ... }` block, reads the contents, and closes the file handle. Calling `file_read(...)` outside a `loan { ... }` block is a **hard compile error**.
-  - `file_write(path, content) -> Void`: writes a string literal, `Str<N>`, `brief` string, or `loan` string directly to `path` and closes the handle with zero dynamic heap buffer required.
+- **Built-in File I/O (`file_read` / `file_write`) with Mandatory `OsFs` Contracts:**
+  - `file_read(path) -> String` (**requires `r [OsFs]`**): opens `path`, measures exact byte length at runtime (`fseek`/`ftell`), allocates an exact null-terminated `size + 1` buffer inside the enclosing `loan { ... }` block, reads the contents, and closes the file handle. Calling `file_read(...)` outside a `loan { ... }` block or from a function missing `r [OsFs]` (directly or transitively) is a **hard compile error**.
+  - `file_write(path, content) -> Void` (**requires `w [OsFs]`**): writes a string literal, `Str<N>`, `brief` string, or `loan` string directly to `path` and closes the handle with zero dynamic heap buffer required. Calling `file_write(...)` from a function missing `w [OsFs]` (directly or transitively) is a **hard compile error**.
 - **Runtime Allocation & File Error Diagnostics:** If a `loan` allocation (`malloc`) returns `NULL`, the runtime prints the source file/line and requested byte size to `stderr` and exits non-zero. If `file_read` or `file_write` fails to open, seek, size, read, write, or close a file, the runtime prints the exact file path, source file/line, and OS error (`strerror(errno)`) to `stderr` and exits non-zero (no silent failure).
 
 ---

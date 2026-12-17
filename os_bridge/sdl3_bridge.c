@@ -42,16 +42,26 @@ static Uint8 clamp_u8(int64_t v) {
     return (Uint8)v;
 }
 
-static char *dup_aware_str(AwareString s) {
-    char *buf = (char *)malloc(s.len + 1u);
-    if (buf == NULL) {
-        return NULL;
+/* Aware string literals, Str<N>, brief, and loan strings are always
+ * null-terminated at s.ptr[s.len] == '\0'. This fast path passes s.ptr
+ * directly to SDL3 with zero heap allocations and zero copies. If a
+ * non-null-terminated view is ever supplied externally, it falls back to
+ * the caller-provided stack buffer (still zero heap allocations).
+ */
+static const char *aware_cstr_view(AwareString s, char *stack_buf, size_t stack_cap) {
+    if (s.ptr == NULL || s.len == 0u) {
+        return "";
     }
-    if (s.len > 0u && s.ptr != NULL) {
-        memcpy(buf, s.ptr, s.len);
+    if (s.ptr[s.len] == '\0') {
+        return s.ptr;
     }
-    buf[s.len] = '\0';
-    return buf;
+    if (stack_buf == NULL || stack_cap == 0u) {
+        return "";
+    }
+    size_t n = (s.len < stack_cap - 1u) ? s.len : (stack_cap - 1u);
+    memcpy(stack_buf, s.ptr, n);
+    stack_buf[n] = '\0';
+    return stack_buf;
 }
 
 static void destroy_all_textures(void) {
@@ -79,11 +89,11 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
 
     int w = (width > 0 && width <= 16384) ? (int)width : 800;
     int h = (height > 0 && height <= 16384) ? (int)height : 600;
-    char *ctitle = dup_aware_str(title);
-    const char *win_title = (ctitle != NULL) ? ctitle : "Aware";
+    char title_buf[256];
+    const char *win_title =
+        (title.len > 0u) ? aware_cstr_view(title, title_buf, sizeof(title_buf)) : "Aware";
 
     bool ok = SDL_CreateWindowAndRenderer(win_title, w, h, 0, &g_window, &g_renderer);
-    free(ctitle);
     if (!ok || g_window == NULL || g_renderer == NULL) {
         fprintf(
             stderr,
@@ -148,13 +158,10 @@ int64_t aware_sdl_display_load_bmp(AwareString path) {
         return -1;
     }
 
-    char *cpath = dup_aware_str(path);
-    if (cpath == NULL) {
-        return -1;
-    }
+    char path_buf[1024];
+    const char *cpath = aware_cstr_view(path, path_buf, sizeof(path_buf));
 
     SDL_Surface *surface = SDL_LoadBMP(cpath);
-    free(cpath);
     if (surface == NULL) {
         fprintf(stderr, "aware sdl3: SDL_LoadBMP failed: %s\n", SDL_GetError());
         return -1;
@@ -215,16 +222,13 @@ void aware_sdl_display_draw_text(
     int64_t green,
     int64_t blue
 ) {
-    if (g_renderer == NULL) {
+    if (g_renderer == NULL || text.ptr == NULL || text.len == 0u) {
         return;
     }
-    char *ctext = dup_aware_str(text);
-    if (ctext == NULL) {
-        return;
-    }
+    char text_buf[512];
+    const char *ctext = aware_cstr_view(text, text_buf, sizeof(text_buf));
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderDebugText(g_renderer, (float)x, (float)y, ctext);
-    free(ctext);
 }
 
 void aware_sdl_display_present(void) {
@@ -391,16 +395,13 @@ int64_t aware_sdl_audio_play_wav(AwareString path) {
         return 0;
     }
 
-    char *cpath = dup_aware_str(path);
-    if (cpath == NULL) {
-        return 0;
-    }
+    char path_buf[1024];
+    const char *cpath = aware_cstr_view(path, path_buf, sizeof(path_buf));
 
     SDL_AudioSpec wav_spec;
     Uint8 *wav_buf = NULL;
     Uint32 wav_len = 0u;
     bool loaded = SDL_LoadWAV(cpath, &wav_spec, &wav_buf, &wav_len);
-    free(cpath);
     if (!loaded || wav_buf == NULL || wav_len == 0u) {
         fprintf(stderr, "aware sdl3: SDL_LoadWAV failed: %s\n", SDL_GetError());
         return 0;
