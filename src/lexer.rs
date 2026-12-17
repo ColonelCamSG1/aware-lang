@@ -64,6 +64,7 @@ pub enum TokenKind {
     Return,
     Fail,
     Brief,
+    Loan,
     True,
     False,
 
@@ -558,6 +559,7 @@ impl<'a> Lexer<'a> {
             "return" => TokenKind::Return,
             "fail" => TokenKind::Fail,
             "brief" => TokenKind::Brief,
+            "loan" => TokenKind::Loan,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "Int" => TokenKind::TypeInt,

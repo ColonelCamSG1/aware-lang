@@ -261,6 +261,11 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    /// Scoped runtime-sized heap memory block: `loan { ... }` (auto-freed on exit).
+    Loan {
+        body: Block,
+        span: Span,
+    },
     Return {
         value: Option<Expr>,
         span: Span,
@@ -966,6 +971,7 @@ impl Parser {
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Try => self.parse_try_catch_stmt(),
             TokenKind::Brief => self.parse_brief_stmt(),
+            TokenKind::Loan => self.parse_loan_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Fail => self.parse_fail_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
@@ -1239,6 +1245,16 @@ impl Parser {
         let body = self.parse_block()?;
         let end_span = body.span;
         Ok(Stmt::Brief {
+            body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_loan_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let start_span = self.expect(&TokenKind::Loan, "expected 'loan'")?.span;
+        let body = self.parse_block()?;
+        let end_span = body.span;
+        Ok(Stmt::Loan {
             body,
             span: start_span.merge(end_span),
         })
@@ -2348,5 +2364,40 @@ mod tests {
         }
         // Zero-length Str<0> must be rejected at parse time
         assert!(parse_src("fn main() -> Int r [] w [] { let s: Str<0> = \"\"; return 0; }").is_err());
+    }
+
+    #[test]
+    fn parses_loan_blocks_nested_and_file_io_calls() {
+        let src = r#"
+            fn main() -> Int r [] w [] {
+                loan {
+                    let a = file_read("a.txt");
+                    loan {
+                        let b = file_read("b.txt");
+                        file_write("out.txt", b);
+                    }
+                    file_write("copy.txt", a);
+                }
+                return 0;
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse nested loan blocks and file I/O calls");
+        match &prog.items[0] {
+            Item::Fn(f) => {
+                let outer_loan = f
+                    .body
+                    .stmts
+                    .iter()
+                    .find(|s| matches!(s, Stmt::Loan { .. }))
+                    .expect("expected outer Loan stmt");
+                if let Stmt::Loan { body, .. } = outer_loan {
+                    assert!(
+                        body.stmts.iter().any(|s| matches!(s, Stmt::Loan { .. })),
+                        "expected nested Loan stmt"
+                    );
+                }
+            }
+            _ => panic!("expected Fn"),
+        }
     }
 }

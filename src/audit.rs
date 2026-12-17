@@ -1394,6 +1394,10 @@ impl<'a> ModuleRewriter<'a> {
                 body: self.rewrite_block(body, scopes),
                 span: *span,
             },
+            Stmt::Loan { body, span } => Stmt::Loan {
+                body: self.rewrite_block(body, scopes),
+                span: *span,
+            },
             Stmt::Return { value, span } => Stmt::Return {
                 value: value.as_ref().map(|e| self.rewrite_expr(e, scopes)),
                 span: *span,
@@ -1718,7 +1722,15 @@ fn normalize_rel_path(path: &str) -> String {
 fn is_builtin_pure_fn(name: &str) -> bool {
     matches!(
         name,
-        "int_to_str" | "str_to_int" | "sqrt" | "abs" | "min" | "max" | "clamp"
+        "int_to_str"
+            | "str_to_int"
+            | "file_read"
+            | "file_write"
+            | "sqrt"
+            | "abs"
+            | "min"
+            | "max"
+            | "clamp"
     )
 }
 
@@ -2262,7 +2274,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.scan_block_accesses(body, env, reads, writes, calls);
             }
             Stmt::Return { value, .. } => {
@@ -2941,7 +2953,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.check_try_in_block(fn_name, enclosing_reads, enclosing_writes, body, env);
             }
             Stmt::TryCatch {
@@ -3379,7 +3391,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.verify_try_block_purity(
                     policy,
                     comps_display,
@@ -3857,7 +3869,9 @@ impl<'a> Auditor<'a> {
                 }
                 found
             }
-            Stmt::Brief { body, .. } => self.block_has_recovery_or_fail(scoped_comps, body, env),
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+                self.block_has_recovery_or_fail(scoped_comps, body, env)
+            }
             Stmt::TryCatch {
                 try_block,
                 catch_block,
@@ -4032,7 +4046,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.check_alive_block(body, env, guarded);
             }
             Stmt::TryCatch {
@@ -4869,7 +4883,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.check_list_types_block(body, ret_ty, env);
             }
             Stmt::Return { value, span } => {
@@ -5316,6 +5330,68 @@ impl<'a> Auditor<'a> {
                                             "type mismatch in 'str_to_int(...)': expected 'String', found '{t}'"
                                         ),
                                     );
+                                }
+                            }
+                        }
+                        "file_read" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'file_read' expects 1 argument (path: String), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if !matches!(t, Type::String | Type::FixedStr(_)) {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'file_read(...)': expected 'String' or 'Str<N>', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        "file_write" => {
+                            if args.len() != 2 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'file_write' expects 2 arguments (path: String, content: String), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                if let Some(t0) = env.infer_expr_type(&args[0]) {
+                                    if !matches!(t0, Type::String | Type::FixedStr(_)) {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'file_write(...)' arg 1 (path): expected 'String' or 'Str<N>', found '{t0}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                                if let Some(t1) = env.infer_expr_type(&args[1]) {
+                                    if !matches!(t1, Type::String | Type::FixedStr(_)) {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[1].span()),
+                                            format!(
+                                                "type mismatch in 'file_write(...)' arg 2 (content): expected 'String' or 'Str<N>', found '{t1}'"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -6315,7 +6391,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.check_loop_and_const_in_block(body, loop_depth, locals, env);
             }
             Stmt::Return { .. } | Stmt::Fail { .. } => {}
@@ -6436,7 +6512,7 @@ impl<'a> Auditor<'a> {
                     self.check_perf_warnings_in_block(cb, loop_depth);
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.check_perf_warnings_in_block(body, loop_depth);
             }
             Stmt::Let { .. }
@@ -6470,22 +6546,34 @@ impl<'a> Auditor<'a> {
                 root_scope.insert(
                     p.name.clone(),
                     BriefVarInfo {
-                        decl_depth: 0,
-                        taint_depth: None,
+                        brief_decl_depth: 0,
+                        brief_taint: None,
+                        loan_decl_depth: 0,
+                        loan_taint: None,
                     },
                 );
             }
             let mut scopes = vec![root_scope];
             let mut loop_spans = Vec::new();
-            self.check_brief_block(&f.body, &f.return_type, 0, &mut loop_spans, &mut scopes, &mut env);
+            self.check_brief_block(
+                &f.body,
+                &f.return_type,
+                0,
+                0,
+                &mut loop_spans,
+                &mut scopes,
+                &mut env,
+            );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_brief_block(
         &mut self,
         block: &Block,
         ret_ty: &Type,
         brief_depth: usize,
+        loan_depth: usize,
         loop_spans: &mut Vec<Span>,
         scopes: &mut Vec<HashMap<String, BriefVarInfo>>,
         env: &mut TypeEnv,
@@ -6493,7 +6581,15 @@ impl<'a> Auditor<'a> {
         scopes.push(HashMap::new());
         env.push_scope();
         for stmt in &block.stmts {
-            self.check_brief_stmt(stmt, ret_ty, brief_depth, loop_spans, scopes, env);
+            self.check_brief_stmt(
+                stmt,
+                ret_ty,
+                brief_depth,
+                loan_depth,
+                loop_spans,
+                scopes,
+                env,
+            );
         }
         env.pop_scope();
         scopes.pop();
@@ -6505,26 +6601,46 @@ impl<'a> Auditor<'a> {
         stmt: &Stmt,
         ret_ty: &Type,
         brief_depth: usize,
+        loan_depth: usize,
         loop_spans: &mut Vec<Span>,
         scopes: &mut Vec<HashMap<String, BriefVarInfo>>,
         env: &mut TypeEnv,
     ) {
         match stmt {
             Stmt::Brief { body, .. } => {
-                self.check_brief_block(body, ret_ty, brief_depth + 1, loop_spans, scopes, env);
+                self.check_brief_block(
+                    body,
+                    ret_ty,
+                    brief_depth + 1,
+                    loan_depth,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
+            }
+            Stmt::Loan { body, .. } => {
+                self.check_brief_block(
+                    body,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth + 1,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
             }
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                self.check_brief_expr(value, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(value, brief_depth, loan_depth, loop_spans, scopes, env);
                 let resolved = ty
                     .as_ref()
                     .map(|t| env.resolve_type(t))
                     .or_else(|| env.infer_expr_type(value));
-                let taint_depth = if matches!(resolved, Some(Type::FixedStr(_))) {
-                    None
+                let (brief_taint, loan_taint) = if matches!(resolved, Some(Type::FixedStr(_))) {
+                    (None, None)
                 } else {
-                    self.expr_brief_taint(value, brief_depth, scopes, env)
+                    self.expr_scoped_taint(value, brief_depth, loan_depth, scopes, env)
                 };
                 if let Some(t) = resolved {
                     env.insert(name.clone(), t);
@@ -6533,8 +6649,10 @@ impl<'a> Auditor<'a> {
                     top.insert(
                         name.clone(),
                         BriefVarInfo {
-                            decl_depth: brief_depth,
-                            taint_depth,
+                            brief_decl_depth: brief_depth,
+                            brief_taint,
+                            loan_decl_depth: loan_depth,
+                            loan_taint,
                         },
                     );
                 }
@@ -6545,8 +6663,8 @@ impl<'a> Auditor<'a> {
                 span,
                 ..
             } => {
-                self.check_brief_expr(target, brief_depth, loop_spans, scopes, env);
-                self.check_brief_expr(value, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(target, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_expr(value, brief_depth, loan_depth, loop_spans, scopes, env);
 
                 let target_ty = env.infer_expr_type(target);
                 if matches!(target_ty, Some(Type::FixedStr(_))) {
@@ -6554,7 +6672,10 @@ impl<'a> Auditor<'a> {
                     return;
                 }
 
-                if let Some(val_depth) = self.expr_brief_taint(value, brief_depth, scopes, env) {
+                let (brief_taint, loan_taint) =
+                    self.expr_scoped_taint(value, brief_depth, loan_depth, scopes, env);
+
+                if let Some(val_depth) = brief_taint {
                     if val_depth > 0 {
                         if let Some((comp, _)) = self.resolve_expr_component(target, env) {
                             self.push_error(
@@ -6569,7 +6690,7 @@ impl<'a> Auditor<'a> {
                             if let Some(info) =
                                 scopes.iter_mut().rev().find_map(|s| s.get_mut(root))
                             {
-                                if val_depth > info.decl_depth {
+                                if val_depth > info.brief_decl_depth {
                                     self.push_error(
                                         AuditRule::TypeSafety,
                                         self.source_path.clone(),
@@ -6579,8 +6700,42 @@ impl<'a> Auditor<'a> {
                                         ),
                                     );
                                 } else {
-                                    info.taint_depth = Some(
-                                        info.taint_depth.map_or(val_depth, |old| old.max(val_depth)),
+                                    info.brief_taint = Some(
+                                        info.brief_taint.map_or(val_depth, |old| old.max(val_depth)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(val_depth) = loan_taint {
+                    if val_depth > 0 {
+                        if let Some((comp, _)) = self.resolve_expr_component(target, env) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "loan-scoped value cannot be assigned directly to component '{comp}'; copy into a fixed-size 'Str<N>' field instead"
+                                ),
+                            );
+                        } else if let Some(root) = root_ident_name(target) {
+                            if let Some(info) =
+                                scopes.iter_mut().rev().find_map(|s| s.get_mut(root))
+                            {
+                                if val_depth > info.loan_decl_depth {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(*span),
+                                        format!(
+                                            "loan-scoped value cannot escape into outer variable '{root}' declared outside 'loan'; copy into a fixed-size 'Str<N>' instead"
+                                        ),
+                                    );
+                                } else {
+                                    info.loan_taint = Some(
+                                        info.loan_taint.map_or(val_depth, |old| old.max(val_depth)),
                                     );
                                 }
                             }
@@ -6594,9 +6749,25 @@ impl<'a> Auditor<'a> {
                 else_branch,
                 ..
             } => {
-                self.check_brief_expr(target, brief_depth, loop_spans, scopes, env);
-                self.check_brief_block(then_branch, ret_ty, brief_depth, loop_spans, scopes, env);
-                self.check_brief_block(else_branch, ret_ty, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(target, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_block(
+                    then_branch,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
+                self.check_brief_block(
+                    else_branch,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
             }
             Stmt::If {
                 condition,
@@ -6604,17 +6775,32 @@ impl<'a> Auditor<'a> {
                 else_branch,
                 ..
             } => {
-                self.check_brief_expr(condition, brief_depth, loop_spans, scopes, env);
-                self.check_brief_block(then_branch, ret_ty, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(condition, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_block(
+                    then_branch,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
                 if let Some(eb) = else_branch {
                     match eb {
-                        ElseBranch::Block(b) => {
-                            self.check_brief_block(b, ret_ty, brief_depth, loop_spans, scopes, env)
-                        }
+                        ElseBranch::Block(b) => self.check_brief_block(
+                            b,
+                            ret_ty,
+                            brief_depth,
+                            loan_depth,
+                            loop_spans,
+                            scopes,
+                            env,
+                        ),
                         ElseBranch::If(nested) => self.check_brief_stmt(
                             nested,
                             ret_ty,
                             brief_depth,
+                            loan_depth,
                             loop_spans,
                             scopes,
                             env,
@@ -6628,8 +6814,16 @@ impl<'a> Auditor<'a> {
                 span,
             } => {
                 loop_spans.push(*span);
-                self.check_brief_expr(condition, brief_depth, loop_spans, scopes, env);
-                self.check_brief_block(body, ret_ty, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(condition, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_block(
+                    body,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
                 loop_spans.pop();
             }
             Stmt::ForRange {
@@ -6640,20 +6834,30 @@ impl<'a> Auditor<'a> {
                 span,
                 ..
             } => {
-                self.check_brief_expr(start, brief_depth, loop_spans, scopes, env);
-                self.check_brief_expr(end, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(start, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_expr(end, brief_depth, loan_depth, loop_spans, scopes, env);
                 loop_spans.push(*span);
                 scopes.push(HashMap::from([(
                     var.clone(),
                     BriefVarInfo {
-                        decl_depth: brief_depth,
-                        taint_depth: None,
+                        brief_decl_depth: brief_depth,
+                        brief_taint: None,
+                        loan_decl_depth: loan_depth,
+                        loan_taint: None,
                     },
                 )]));
                 env.push_scope();
                 env.insert(var.clone(), Type::Int);
                 for s in &body.stmts {
-                    self.check_brief_stmt(s, ret_ty, brief_depth, loop_spans, scopes, env);
+                    self.check_brief_stmt(
+                        s,
+                        ret_ty,
+                        brief_depth,
+                        loan_depth,
+                        loop_spans,
+                        scopes,
+                        env,
+                    );
                 }
                 env.pop_scope();
                 scopes.pop();
@@ -6662,8 +6866,9 @@ impl<'a> Auditor<'a> {
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                self.check_brief_expr(scrutinee, brief_depth, loop_spans, scopes, env);
-                let scrut_taint = self.expr_brief_taint(scrutinee, brief_depth, scopes, env);
+                self.check_brief_expr(scrutinee, brief_depth, loan_depth, loop_spans, scopes, env);
+                let (scrut_brief, scrut_loan) =
+                    self.expr_scoped_taint(scrutinee, brief_depth, loan_depth, scopes, env);
                 for arm in arms {
                     let mut scope = HashMap::new();
                     env.push_scope();
@@ -6673,13 +6878,13 @@ impl<'a> Auditor<'a> {
                             .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
                             .and_then(|o| o.clone())
                             .map(|t| env.resolve_type(&t));
-                        let b_taint = if matches!(
+                        let (b_taint, l_taint) = if matches!(
                             pty,
                             Some(Type::Int | Type::Float | Type::Bool | Type::Void | Type::FixedStr(_))
                         ) {
-                            None
+                            (None, None)
                         } else {
-                            scrut_taint
+                            (scrut_brief, scrut_loan)
                         };
                         if let Some(t) = pty {
                             env.insert(binding.clone(), t);
@@ -6687,14 +6892,24 @@ impl<'a> Auditor<'a> {
                         scope.insert(
                             binding.clone(),
                             BriefVarInfo {
-                                decl_depth: brief_depth,
-                                taint_depth: b_taint,
+                                brief_decl_depth: brief_depth,
+                                brief_taint: b_taint,
+                                loan_decl_depth: loan_depth,
+                                loan_taint: l_taint,
                             },
                         );
                     }
                     scopes.push(scope);
                     for s in &arm.body.stmts {
-                        self.check_brief_stmt(s, ret_ty, brief_depth, loop_spans, scopes, env);
+                        self.check_brief_stmt(
+                            s,
+                            ret_ty,
+                            brief_depth,
+                            loan_depth,
+                            loop_spans,
+                            scopes,
+                            env,
+                        );
                     }
                     scopes.pop();
                     env.pop_scope();
@@ -6706,7 +6921,15 @@ impl<'a> Auditor<'a> {
                 catch_block,
                 ..
             } => {
-                self.check_brief_block(try_block, ret_ty, brief_depth, loop_spans, scopes, env);
+                self.check_brief_block(
+                    try_block,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
                 if let Some(cb) = catch_block {
                     let mut scope = HashMap::new();
                     env.push_scope();
@@ -6715,14 +6938,24 @@ impl<'a> Auditor<'a> {
                         scope.insert(
                             binding.clone(),
                             BriefVarInfo {
-                                decl_depth: brief_depth,
-                                taint_depth: None,
+                                brief_decl_depth: brief_depth,
+                                brief_taint: None,
+                                loan_decl_depth: loan_depth,
+                                loan_taint: None,
                             },
                         );
                     }
                     scopes.push(scope);
                     for s in &cb.stmts {
-                        self.check_brief_stmt(s, ret_ty, brief_depth, loop_spans, scopes, env);
+                        self.check_brief_stmt(
+                            s,
+                            ret_ty,
+                            brief_depth,
+                            loan_depth,
+                            loop_spans,
+                            scopes,
+                            env,
+                        );
                     }
                     scopes.pop();
                     env.pop_scope();
@@ -6730,10 +6963,12 @@ impl<'a> Auditor<'a> {
             }
             Stmt::Return { value, span } => {
                 if let Some(e) = value {
-                    self.check_brief_expr(e, brief_depth, loop_spans, scopes, env);
+                    self.check_brief_expr(e, brief_depth, loan_depth, loop_spans, scopes, env);
                     let ret_is_fixed = matches!(env.resolve_type(ret_ty), Type::FixedStr(_));
                     if !ret_is_fixed {
-                        if let Some(td) = self.expr_brief_taint(e, brief_depth, scopes, env) {
+                        let (brief_taint, loan_taint) =
+                            self.expr_scoped_taint(e, brief_depth, loan_depth, scopes, env);
+                        if let Some(td) = brief_taint {
                             if td > 0 {
                                 self.push_error(
                                     AuditRule::TypeSafety,
@@ -6743,16 +6978,26 @@ impl<'a> Auditor<'a> {
                                 );
                             }
                         }
+                        if let Some(td) = loan_taint {
+                            if td > 0 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    "loan-scoped value cannot escape function via 'return'; copy into a fixed-size 'Str<N>' first",
+                                );
+                            }
+                        }
                     }
                 }
             }
             Stmt::Fail { message, .. } => {
                 if let Some(e) = message {
-                    self.check_brief_expr(e, brief_depth, loop_spans, scopes, env);
+                    self.check_brief_expr(e, brief_depth, loan_depth, loop_spans, scopes, env);
                 }
             }
             Stmt::Expr { expr, .. } => {
-                self.check_brief_expr(expr, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(expr, brief_depth, loan_depth, loop_spans, scopes, env);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
@@ -6789,21 +7034,48 @@ impl<'a> Auditor<'a> {
         }
     }
 
-    fn expr_brief_taint(
+    fn merge_taint(
+        a: (Option<usize>, Option<usize>),
+        b: (Option<usize>, Option<usize>),
+    ) -> (Option<usize>, Option<usize>) {
+        let mb = match (a.0, b.0) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        let ml = match (a.1, b.1) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        (mb, ml)
+    }
+
+    fn expr_scoped_taint(
         &self,
         expr: &Expr,
         brief_depth: usize,
+        loan_depth: usize,
         scopes: &[HashMap<String, BriefVarInfo>],
         env: &TypeEnv,
-    ) -> Option<usize> {
+    ) -> (Option<usize>, Option<usize>) {
         if matches!(
             env.infer_expr_type(expr),
             Some(Type::Int | Type::Float | Type::Bool | Type::Void | Type::FixedStr(_))
         ) {
-            return None;
+            return (None, None);
         }
-        if brief_depth > 0 && self.is_temp_string_expr(expr, env) {
-            return Some(brief_depth);
+        // `file_read(...)` always allocates in the enclosing `loan { ... }` block.
+        if let Expr::Call { callee, .. } = expr {
+            if matches!(callee.as_ref(), Expr::Ident(name, _) if name == "file_read") {
+                return (None, if loan_depth > 0 { Some(loan_depth) } else { None });
+            }
+        }
+        if self.is_temp_string_expr(expr, env) {
+            if brief_depth > 0 {
+                return (Some(brief_depth), None);
+            }
+            if loan_depth > 0 {
+                return (None, Some(loan_depth));
+            }
         }
         match expr {
             Expr::StringLit(_, _)
@@ -6812,14 +7084,15 @@ impl<'a> Auditor<'a> {
             | Expr::BoolLit(_, _)
             | Expr::ListNew { .. }
             | Expr::StrFrom { .. }
-            | Expr::Path { .. } => None,
+            | Expr::Path { .. } => (None, None),
             Expr::Ident(name, _) => scopes
                 .iter()
                 .rev()
                 .find_map(|s| s.get(name))
-                .and_then(|info| info.taint_depth),
+                .map(|info| (info.brief_taint, info.loan_taint))
+                .unwrap_or((None, None)),
             Expr::StructLit { name, fields, .. } => {
-                let mut max_d: Option<usize> = None;
+                let mut acc = (None, None);
                 for (fname, fexpr, _) in fields {
                     let is_fixed = matches!(
                         self.struct_field_types
@@ -6828,33 +7101,31 @@ impl<'a> Auditor<'a> {
                         Some(Type::FixedStr(_))
                     );
                     if !is_fixed {
-                        if let Some(d) = self.expr_brief_taint(fexpr, brief_depth, scopes, env) {
-                            max_d = Some(max_d.map_or(d, |m| m.max(d)));
-                        }
+                        let ft = self.expr_scoped_taint(fexpr, brief_depth, loan_depth, scopes, env);
+                        acc = Self::merge_taint(acc, ft);
                     }
                 }
-                max_d
+                acc
             }
             Expr::ArrayLit { elements, .. } => {
-                let mut max_d: Option<usize> = None;
+                let mut acc = (None, None);
                 for e in elements {
-                    if let Some(d) = self.expr_brief_taint(e, brief_depth, scopes, env) {
-                        max_d = Some(max_d.map_or(d, |m| m.max(d)));
-                    }
+                    let et = self.expr_scoped_taint(e, brief_depth, loan_depth, scopes, env);
+                    acc = Self::merge_taint(acc, et);
                 }
-                max_d
+                acc
             }
             Expr::ArrayRepeat { value, .. } => {
-                self.expr_brief_taint(value, brief_depth, scopes, env)
+                self.expr_scoped_taint(value, brief_depth, loan_depth, scopes, env)
             }
             Expr::FieldAccess { object, .. } | Expr::Index { object, .. } => {
-                self.expr_brief_taint(object, brief_depth, scopes, env)
+                self.expr_scoped_taint(object, brief_depth, loan_depth, scopes, env)
             }
             Expr::Call { callee, args, .. } => {
                 if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
                     if field == "get" && matches!(env.infer_expr_type(object), Some(Type::List(_)))
                     {
-                        return self.expr_brief_taint(object, brief_depth, scopes, env);
+                        return self.expr_scoped_taint(object, brief_depth, loan_depth, scopes, env);
                     }
                 }
                 // Enum payload constructor carries payload taint
@@ -6869,40 +7140,55 @@ impl<'a> Auditor<'a> {
                     _ => false,
                 };
                 if is_enum_ctor {
-                    let mut max_d: Option<usize> = None;
+                    let mut acc = (None, None);
                     for arg in args {
-                        if let Some(d) = self.expr_brief_taint(arg, brief_depth, scopes, env) {
-                            max_d = Some(max_d.map_or(d, |m| m.max(d)));
-                        }
+                        let at = self.expr_scoped_taint(arg, brief_depth, loan_depth, scopes, env);
+                        acc = Self::merge_taint(acc, at);
                     }
-                    return max_d;
+                    return acc;
                 }
-                None
+                (None, None)
             }
             Expr::Unary { operand, .. } | Expr::Cast { expr: operand, .. } => {
-                self.expr_brief_taint(operand, brief_depth, scopes, env)
+                self.expr_scoped_taint(operand, brief_depth, loan_depth, scopes, env)
             }
             Expr::Binary { left, right, .. } => {
-                let ld = self.expr_brief_taint(left, brief_depth, scopes, env);
-                let rd = self.expr_brief_taint(right, brief_depth, scopes, env);
-                match (ld, rd) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                }
+                let lt = self.expr_scoped_taint(left, brief_depth, loan_depth, scopes, env);
+                let rt = self.expr_scoped_taint(right, brief_depth, loan_depth, scopes, env);
+                Self::merge_taint(lt, rt)
             }
-            Expr::Alive { .. } => None,
+            Expr::Alive { .. } => (None, None),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_brief_expr(
         &mut self,
         expr: &Expr,
         brief_depth: usize,
+        loan_depth: usize,
         loop_spans: &[Span],
         scopes: &mut [HashMap<String, BriefVarInfo>],
         env: &TypeEnv,
     ) {
-        if self.is_temp_string_expr(expr, env) && !loop_spans.is_empty() && brief_depth == 0 {
+        if let Expr::Call { callee, span, .. } = expr {
+            if matches!(callee.as_ref(), Expr::Ident(name, _) if name == "file_read")
+                && loan_depth == 0
+            {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "file_read(...) requires an enclosing 'loan { ... }' block because the file size is unknown at compile time",
+                );
+            }
+        }
+
+        if self.is_temp_string_expr(expr, env)
+            && !loop_spans.is_empty()
+            && brief_depth == 0
+            && loan_depth == 0
+        {
             let loop_line = loop_spans.last().map(|s| s.line).unwrap_or(0);
             self.push_error(
                 AuditRule::TypeSafety,
@@ -6916,7 +7202,7 @@ impl<'a> Auditor<'a> {
 
         match expr {
             Expr::Call { callee, args, span } => {
-                // Check List.push / List.set escaping a brief-scoped value into an outer list
+                // Check List.push / List.set escaping a brief- or loan-scoped value into an outer list
                 if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
                     if let Some(Type::List(elem_ty)) = env.infer_expr_type(object) {
                         if !matches!(elem_ty.as_ref(), Type::FixedStr(_))
@@ -6930,16 +7216,21 @@ impl<'a> Auditor<'a> {
                             if let (Some(arg), Some(list_name)) =
                                 (val_arg, root_ident_name(object))
                             {
-                                if let Some(val_depth) =
-                                    self.expr_brief_taint(arg, brief_depth, scopes, env)
-                                {
+                                let (bt, lt) = self.expr_scoped_taint(
+                                    arg,
+                                    brief_depth,
+                                    loan_depth,
+                                    scopes,
+                                    env,
+                                );
+                                if let Some(val_depth) = bt {
                                     if val_depth > 0 {
                                         if let Some(info) = scopes
                                             .iter_mut()
                                             .rev()
                                             .find_map(|s| s.get_mut(list_name))
                                         {
-                                            if val_depth > info.decl_depth {
+                                            if val_depth > info.brief_decl_depth {
                                                 self.push_error(
                                                     AuditRule::TypeSafety,
                                                     self.source_path.clone(),
@@ -6949,8 +7240,33 @@ impl<'a> Auditor<'a> {
                                                     ),
                                                 );
                                             } else {
-                                                info.taint_depth = Some(
-                                                    info.taint_depth
+                                                info.brief_taint = Some(
+                                                    info.brief_taint
+                                                        .map_or(val_depth, |old| old.max(val_depth)),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(val_depth) = lt {
+                                    if val_depth > 0 {
+                                        if let Some(info) = scopes
+                                            .iter_mut()
+                                            .rev()
+                                            .find_map(|s| s.get_mut(list_name))
+                                        {
+                                            if val_depth > info.loan_decl_depth {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(*span),
+                                                    format!(
+                                                        "loan-scoped value cannot escape into outer list '{list_name}' declared outside 'loan'; copy into a fixed-size 'Str<N>' instead"
+                                                    ),
+                                                );
+                                            } else {
+                                                info.loan_taint = Some(
+                                                    info.loan_taint
                                                         .map_or(val_depth, |old| old.max(val_depth)),
                                                 );
                                             }
@@ -6961,9 +7277,9 @@ impl<'a> Auditor<'a> {
                         }
                     }
                 }
-                self.check_brief_expr(callee, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(callee, brief_depth, loan_depth, loop_spans, scopes, env);
                 for arg in args {
-                    self.check_brief_expr(arg, brief_depth, loop_spans, scopes, env);
+                    self.check_brief_expr(arg, brief_depth, loan_depth, loop_spans, scopes, env);
                 }
             }
             Expr::FieldAccess { object, .. }
@@ -6974,24 +7290,24 @@ impl<'a> Auditor<'a> {
             | Expr::Alive { target: object, .. }
             | Expr::ArrayRepeat { value: object, .. }
             | Expr::StrFrom { value: object, .. } => {
-                self.check_brief_expr(object, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(object, brief_depth, loan_depth, loop_spans, scopes, env);
             }
             Expr::Index { object, index, .. } => {
-                self.check_brief_expr(object, brief_depth, loop_spans, scopes, env);
-                self.check_brief_expr(index, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(object, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_expr(index, brief_depth, loan_depth, loop_spans, scopes, env);
             }
             Expr::Binary { left, right, .. } => {
-                self.check_brief_expr(left, brief_depth, loop_spans, scopes, env);
-                self.check_brief_expr(right, brief_depth, loop_spans, scopes, env);
+                self.check_brief_expr(left, brief_depth, loan_depth, loop_spans, scopes, env);
+                self.check_brief_expr(right, brief_depth, loan_depth, loop_spans, scopes, env);
             }
             Expr::StructLit { fields, .. } => {
                 for (_, val, _) in fields {
-                    self.check_brief_expr(val, brief_depth, loop_spans, scopes, env);
+                    self.check_brief_expr(val, brief_depth, loan_depth, loop_spans, scopes, env);
                 }
             }
             Expr::ArrayLit { elements, .. } => {
                 for e in elements {
-                    self.check_brief_expr(e, brief_depth, loop_spans, scopes, env);
+                    self.check_brief_expr(e, brief_depth, loan_depth, loop_spans, scopes, env);
                 }
             }
             Expr::IntLit(_, _)
@@ -7007,8 +7323,10 @@ impl<'a> Auditor<'a> {
 
 #[derive(Debug, Clone)]
 struct BriefVarInfo {
-    decl_depth: usize,
-    taint_depth: Option<usize>,
+    brief_decl_depth: usize,
+    brief_taint: Option<usize>,
+    loan_decl_depth: usize,
+    loan_taint: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -7308,8 +7626,9 @@ impl TypeEnv {
             }
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
-                    "int_to_str" => Some(Type::String),
+                    "int_to_str" | "file_read" => Some(Type::String),
                     "str_to_int" => Some(Type::Int),
+                    "file_write" => Some(Type::Void),
                     "sqrt" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
@@ -8035,7 +8354,7 @@ impl<'a> LivenessTracker<'a> {
                     *state = merged;
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.analyze_block(body, state);
             }
             Stmt::Return { value, .. } => {
@@ -8704,7 +9023,9 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
                 collect_raw_calls_in_block(cb, calls);
             }
         }
-        Stmt::Brief { body, .. } => collect_raw_calls_in_block(body, calls),
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            collect_raw_calls_in_block(body, calls)
+        }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
                 collect_raw_calls_in_expr(e, calls);
@@ -10940,5 +11261,169 @@ mod tests {
         "#;
         audit_in_memory("game/brief_test.aware", &parse(loop_with_brief), None, &[])
             .expect("loop with brief { ... } copying into Str<N> should pass Stage 3");
+    }
+
+    #[test]
+    fn loan_escape_analysis_and_file_read_scope_enforcement() {
+        // 1. file_read outside loan { ... } must be rejected
+        let outside_loan = r#"
+            fn main() -> Int r [] w [] {
+                let raw = file_read("data.txt");
+                return raw.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/loan_test.aware", &parse(outside_loan), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("file_read(...) requires an enclosing 'loan { ... }' block")
+            }),
+            "expected file_read outside loan error, got: {errs:?}"
+        );
+
+        // 2. Returning a loan-scoped string directly must be rejected
+        let escape_ret = r#"
+            fn bad_load() -> String r [] w [] {
+                loan {
+                    let s = file_read("a.txt");
+                    return s;
+                }
+                return "";
+            }
+            fn main() -> Int r [] w [] {
+                let res = bad_load();
+                return res.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/loan_test.aware", &parse(escape_ret), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("loan-scoped value cannot escape function via 'return'")
+            }),
+            "expected loan return escape error, got: {errs:?}"
+        );
+
+        // 3. Assigning a loan-scoped string directly to a comp String field must be rejected
+        let escape_comp = r#"
+            comp Doc { body: String }
+            fn main() -> Int r [Doc] w [Doc] {
+                loan {
+                    let s = file_read("doc.txt");
+                    Doc[0].body = s;
+                }
+                return Doc[0].body.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/loan_test.aware", &parse(escape_comp), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("loan-scoped value cannot be assigned directly to component 'Doc'")
+            }),
+            "expected loan comp escape error, got: {errs:?}"
+        );
+
+        // 4. Assigning a loan-scoped string to an outer let mut String must be rejected
+        let escape_outer = r#"
+            fn main() -> Int r [] w [] {
+                let mut saved: String = "init";
+                loan {
+                    let s = file_read("doc.txt");
+                    saved = s;
+                }
+                return saved.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/loan_test.aware", &parse(escape_outer), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("loan-scoped value cannot escape into outer variable 'saved'")
+            }),
+            "expected loan outer variable escape error, got: {errs:?}"
+        );
+
+        // 5. Pushing a loan-scoped string into an outer List<String> must be rejected
+        let escape_list = r#"
+            fn main() -> Int r [] w [] {
+                let items: List<String> = List.new();
+                loan {
+                    let s = file_read("doc.txt");
+                    items.push(s);
+                }
+                return items.len();
+            }
+        "#;
+        let errs = audit_in_memory("game/loan_test.aware", &parse(escape_list), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("loan-scoped value cannot escape into outer list 'items'")
+            }),
+            "expected loan outer list escape error, got: {errs:?}"
+        );
+
+        // 6. Nested loan: inner loan string escaping into outer loan variable must be rejected
+        let escape_nested = r#"
+            fn main() -> Int r [] w [] {
+                loan {
+                    let mut outer_s: String = "init";
+                    loan {
+                        let inner_s = file_read("inner.txt");
+                        outer_s = inner_s;
+                    }
+                    file_write("out.txt", outer_s);
+                }
+                return 0;
+            }
+        "#;
+        let errs = audit_in_memory("game/loan_test.aware", &parse(escape_nested), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("loan-scoped value cannot escape into outer variable 'outer_s'")
+            }),
+            "expected nested loan escape error, got: {errs:?}"
+        );
+
+        // 7. Valid: copying loan string into Str<N>, parsing into Int, and file_write from all string kinds
+        let valid_src = r#"
+            comp Saved { head: Str<32> }
+
+            fn load_head(path: String) -> Str<32> r [] w [] {
+                loan {
+                    let raw = file_read(path);
+                    return raw.slice(0, 4);
+                }
+                return Str<32>.from("");
+            }
+
+            fn main() -> Int r [Saved] w [Saved] {
+                let fixed: Str<32> = load_head("a.txt");
+                file_write("lit.txt", "literal");
+                file_write("fstr.txt", fixed);
+                brief {
+                    let b = "brief_" + int_to_str(7);
+                    file_write("brief.txt", b);
+                }
+                let mut total = 0;
+                loan {
+                    let raw = file_read("a.txt");
+                    Saved[0].head = raw.slice(0, 4);
+                    total += str_to_int(raw.slice(0, 2));
+                    file_write("loan.txt", raw);
+                }
+                return Saved[0].head.len() + total;
+            }
+        "#;
+        audit_in_memory("game/loan_test.aware", &parse(valid_src), None, &[])
+            .expect("valid loan + file_read + file_write program should pass Stage 3");
     }
 }

@@ -246,7 +246,7 @@ fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
                     .as_ref()
                     .is_some_and(|cb| block_calls_any(cb, symbols))
         }
-        Stmt::Brief { body, .. } => block_calls_any(body, symbols),
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => block_calls_any(body, symbols),
         Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
         Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Fail { message, .. } => message.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
@@ -633,8 +633,11 @@ struct CGenerator<'a> {
     loop_try_depth_stack: Vec<usize>,
     active_brief_frames: Vec<String>,
     loop_brief_depth_stack: Vec<usize>,
+    active_loan_frames: Vec<String>,
+    loop_loan_depth_stack: Vec<usize>,
     try_counter: usize,
     brief_counter: usize,
+    loan_counter: usize,
     match_counter: usize,
     for_counter: usize,
 }
@@ -866,8 +869,11 @@ impl<'a> CGenerator<'a> {
             loop_try_depth_stack: Vec::new(),
             active_brief_frames: Vec::new(),
             loop_brief_depth_stack: Vec::new(),
+            active_loan_frames: Vec::new(),
+            loop_loan_depth_stack: Vec::new(),
             try_counter: 0,
             brief_counter: 0,
+            loan_counter: 0,
             match_counter: 0,
             for_counter: 0,
         };
@@ -882,6 +888,7 @@ impl<'a> CGenerator<'a> {
         self.emit_brief_runtime();
         self.emit_try_runtime();
         self.emit_string_runtime();
+        self.emit_file_io_runtime();
         self.emit_fixed_str_runtime();
         self.emit_list_bounds_helper();
         let mut emitted_arrays: HashSet<String> = HashSet::new();
@@ -923,6 +930,7 @@ impl<'a> CGenerator<'a> {
 #endif
 #include <windows.h>
 #endif
+#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <setjmp.h>
@@ -1287,11 +1295,99 @@ static inline char *aware_brief_alloc(size_t size, const char *file, int line) {
     return ptr;
 }
 
+/* === Stage 4.2d: Scoped Runtime Heap Memory (`loan { ... }`) === */
+typedef struct AwareLoanNode {
+    void *ptr;
+    struct AwareLoanNode *next;
+} AwareLoanNode;
+
+typedef struct AwareLoanFrame {
+    AwareLoanNode *head;
+    struct AwareLoanFrame *prev;
+} AwareLoanFrame;
+
+static AwareLoanFrame *aware_loan_top = NULL;
+
+static inline void aware_loan_push(AwareLoanFrame *frame) {
+    frame->head = NULL;
+    frame->prev = aware_loan_top;
+    aware_loan_top = frame;
+}
+
+static inline void aware_loan_pop(AwareLoanFrame *frame) {
+    AwareLoanNode *cur = frame->head;
+    while (cur != NULL) {
+        AwareLoanNode *next = cur->next;
+        free(cur->ptr);
+        free(cur);
+        cur = next;
+    }
+    frame->head = NULL;
+    aware_loan_top = frame->prev;
+}
+
+static inline void aware_loan_unwind_to(AwareLoanFrame *target) {
+    while (aware_loan_top != NULL && aware_loan_top != target) {
+        aware_loan_pop(aware_loan_top);
+    }
+}
+
+static inline char *aware_loan_alloc(size_t size, const char *file, int line) {
+    size_t req = (size == 0u) ? 1u : size;
+    void *mem = malloc(req);
+    if (mem == NULL) {
+        fprintf(
+            stderr,
+            "aware loan allocation failed at %s:%d: out of memory requesting %zu bytes\n",
+            file,
+            line,
+            size
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    if (aware_loan_top != NULL) {
+        AwareLoanNode *node = (AwareLoanNode *)malloc(sizeof(AwareLoanNode));
+        if (node == NULL) {
+            free(mem);
+            fprintf(
+                stderr,
+                "aware loan allocation failed at %s:%d: out of memory tracking %zu-byte allocation\n",
+                file,
+                line,
+                size
+            );
+            fflush(stderr);
+            exit(1);
+        }
+        node->ptr = mem;
+        node->next = aware_loan_top->head;
+        aware_loan_top->head = node;
+    }
+    return (char *)mem;
+}
+
 static inline char *aware_temp_alloc(size_t size, const char *file, int line) {
     if (aware_brief_depth > 0u) {
         return aware_brief_alloc(size, file, line);
     }
-    return (char *)malloc(size);
+    if (aware_loan_top != NULL) {
+        return aware_loan_alloc(size, file, line);
+    }
+    size_t req = (size == 0u) ? 1u : size;
+    char *ptr = (char *)malloc(req);
+    if (ptr == NULL) {
+        fprintf(
+            stderr,
+            "aware allocation failed at %s:%d: out of memory requesting %zu bytes\n",
+            file,
+            line,
+            size
+        );
+        fflush(stderr);
+        exit(1);
+    }
+    return ptr;
 }
 
 "#,
@@ -1306,6 +1402,7 @@ typedef struct AwareTryFrame {
     AwareString error_msg;
     size_t brief_offset;
     size_t brief_depth;
+    AwareLoanFrame *loan_top;
     struct AwareTryFrame *prev;
 } AwareTryFrame;
 
@@ -1566,6 +1663,202 @@ static inline int64_t aware_str_to_int(AwareString s, int line) {
         return -(int64_t)acc;
     }
     return (int64_t)acc;
+}
+
+"#,
+        );
+    }
+
+    fn emit_file_io_runtime(&mut self) {
+        self.out.push_str(
+            r#"/* === Stage 4.3a1: Scoped File I/O (`file_read` / `file_write`) === */
+static inline AwareString aware_file_read(AwareString path, const char *file, int line) {
+    char stack_path[1024];
+    char *heap_path = NULL;
+    char *cpath = stack_path;
+    if (path.len >= sizeof(stack_path)) {
+        heap_path = (char *)malloc(path.len + 1u);
+        if (heap_path == NULL) {
+            fprintf(
+                stderr,
+                "aware file_read allocation failed at %s:%d: out of memory requesting %zu bytes for path\n",
+                file,
+                line,
+                path.len + 1u
+            );
+            fflush(stderr);
+            exit(1);
+        }
+        cpath = heap_path;
+    }
+    if (path.len > 0u) {
+        memcpy(cpath, path.ptr, path.len);
+    }
+    cpath[path.len] = '\0';
+
+    FILE *fp = fopen(cpath, "rb");
+    if (fp == NULL) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read error at %s:%d: failed to open '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        free(heap_path);
+        exit(1);
+    }
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read error at %s:%d: failed to seek '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        fclose(fp);
+        free(heap_path);
+        exit(1);
+    }
+    long sz = ftell(fp);
+    if (sz < 0L) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read error at %s:%d: failed to determine size of '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        fclose(fp);
+        free(heap_path);
+        exit(1);
+    }
+    if (fseek(fp, 0L, SEEK_SET) != 0) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_read error at %s:%d: failed to rewind '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        fclose(fp);
+        free(heap_path);
+        exit(1);
+    }
+    size_t byte_len = (size_t)sz;
+    char *buf = aware_loan_alloc(byte_len + 1u, file, line);
+    if (byte_len > 0u) {
+        size_t nread = fread(buf, 1u, byte_len, fp);
+        if (nread != byte_len && ferror(fp)) {
+            int err = errno;
+            fprintf(
+                stderr,
+                "aware file_read error at %s:%d: failed to read '%s': %s\n",
+                file,
+                line,
+                cpath,
+                strerror(err)
+            );
+            fflush(stderr);
+            fclose(fp);
+            free(heap_path);
+            exit(1);
+        }
+        byte_len = nread;
+    }
+    buf[byte_len] = '\0';
+    fclose(fp);
+    free(heap_path);
+    AwareString out;
+    out.ptr = buf;
+    out.len = byte_len;
+    return out;
+}
+
+static inline void aware_file_write(AwareString path, AwareString content, const char *file, int line) {
+    char stack_path[1024];
+    char *heap_path = NULL;
+    char *cpath = stack_path;
+    if (path.len >= sizeof(stack_path)) {
+        heap_path = (char *)malloc(path.len + 1u);
+        if (heap_path == NULL) {
+            fprintf(
+                stderr,
+                "aware file_write allocation failed at %s:%d: out of memory requesting %zu bytes for path\n",
+                file,
+                line,
+                path.len + 1u
+            );
+            fflush(stderr);
+            exit(1);
+        }
+        cpath = heap_path;
+    }
+    if (path.len > 0u) {
+        memcpy(cpath, path.ptr, path.len);
+    }
+    cpath[path.len] = '\0';
+
+    FILE *fp = fopen(cpath, "wb");
+    if (fp == NULL) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_write error at %s:%d: failed to open '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        free(heap_path);
+        exit(1);
+    }
+    if (content.len > 0u) {
+        size_t written = fwrite(content.ptr, 1u, content.len, fp);
+        if (written != content.len) {
+            int err = errno;
+            fprintf(
+                stderr,
+                "aware file_write error at %s:%d: failed to write '%s': %s\n",
+                file,
+                line,
+                cpath,
+                strerror(err)
+            );
+            fflush(stderr);
+            fclose(fp);
+            free(heap_path);
+            exit(1);
+        }
+    }
+    if (fclose(fp) != 0) {
+        int err = errno;
+        fprintf(
+            stderr,
+            "aware file_write error at %s:%d: failed to close '%s': %s\n",
+            file,
+            line,
+            cpath,
+            strerror(err)
+        );
+        fflush(stderr);
+        free(heap_path);
+        exit(1);
+    }
+    free(heap_path);
 }
 
 "#,
@@ -1870,7 +2163,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.var_scopes.pop();
                 }
             }
-            Stmt::Brief { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.collect_array_types_in_block(body, seen);
             }
             Stmt::Return { value, .. } => {
@@ -2622,6 +2915,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         self.loop_try_depth_stack.clear();
         self.active_brief_frames.clear();
         self.loop_brief_depth_stack.clear();
+        self.active_loan_frames.clear();
+        self.loop_loan_depth_stack.clear();
         let mut root = HashMap::new();
         for p in &f.params {
             root.insert(p.name.clone(), self.resolve_type(&p.ty));
@@ -2878,7 +3173,10 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.loop_try_depth_stack.push(self.active_try_frames.len());
                 self.loop_brief_depth_stack
                     .push(self.active_brief_frames.len());
+                self.loop_loan_depth_stack
+                    .push(self.active_loan_frames.len());
                 self.emit_block(body)?;
+                self.loop_loan_depth_stack.pop();
                 self.loop_brief_depth_stack.pop();
                 self.loop_try_depth_stack.pop();
                 self.indent -= 1;
@@ -2907,6 +3205,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.loop_try_depth_stack.push(self.active_try_frames.len());
                 self.loop_brief_depth_stack
                     .push(self.active_brief_frames.len());
+                self.loop_loan_depth_stack
+                    .push(self.active_loan_frames.len());
                 self.var_scopes.push(HashMap::new());
                 if let Some(top) = self.var_scopes.last_mut() {
                     top.insert(var.clone(), Type::Int);
@@ -2915,6 +3215,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.emit_stmt(s)?;
                 }
                 self.var_scopes.pop();
+                self.loop_loan_depth_stack.pop();
                 self.loop_brief_depth_stack.pop();
                 self.loop_try_depth_stack.pop();
                 self.indent -= 1;
@@ -2922,12 +3223,14 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.out.push_str("}\n");
             }
             Stmt::Break { .. } => {
+                self.emit_loop_loan_unwind();
                 self.emit_loop_brief_unwind();
                 self.emit_loop_try_unwind();
                 self.write_indent();
                 self.out.push_str("break;\n");
             }
             Stmt::Continue { .. } => {
+                self.emit_loop_loan_unwind();
                 self.emit_loop_brief_unwind();
                 self.emit_loop_try_unwind();
                 self.write_indent();
@@ -3084,6 +3387,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 let _ = writeln!(self.out, "{frame_var}.brief_depth = aware_brief_depth;");
                 self.write_indent();
+                let _ = writeln!(self.out, "{frame_var}.loan_top = aware_loan_top;");
+                self.write_indent();
                 let _ = writeln!(self.out, "{frame_var}.prev = aware_try_top;");
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_try_top = &{frame_var};");
@@ -3116,6 +3421,8 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 let _ = writeln!(self.out, "aware_brief_offset = {frame_var}.brief_offset;");
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_brief_depth = {frame_var}.brief_depth;");
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_loan_unwind_to({frame_var}.loan_top);");
 
                 if *policy == TryPolicy::Rollback {
                     for (snap_var, global_var) in &snaps {
@@ -3187,8 +3494,28 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                 self.write_indent();
                 self.out.push_str("}\n");
             }
+            Stmt::Loan { body, .. } => {
+                let loan_id = self.loan_counter;
+                self.loan_counter += 1;
+                let frame_var = format!("aware_loan_frame_{loan_id}");
+                self.write_indent();
+                let _ = writeln!(self.out, "{{ /* loan */");
+                self.indent += 1;
+                self.write_indent();
+                let _ = writeln!(self.out, "AwareLoanFrame {frame_var};");
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_loan_push(&{frame_var});");
+                self.active_loan_frames.push(frame_var.clone());
+                self.emit_block(body)?;
+                self.active_loan_frames.pop();
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_loan_pop(&{frame_var});");
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
             Stmt::Return { value, span } => {
-                // Evaluate return value BEFORE unwinding active try/brief frames & freeing rollback snapshots.
+                // Evaluate return value BEFORE unwinding active try/brief/loan frames & freeing rollback snapshots.
                 let outer_setjmp_frame = self
                     .active_try_frames
                     .iter()
@@ -3196,7 +3523,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     .cloned();
                 let outer_brief = self.active_brief_frames.first().cloned();
                 let brief_count = self.active_brief_frames.len();
-                let needs_unwind = outer_setjmp_frame.is_some() || outer_brief.is_some();
+                let outer_loan = self.active_loan_frames.first().cloned();
+                let needs_unwind =
+                    outer_setjmp_frame.is_some() || outer_brief.is_some() || outer_loan.is_some();
 
                 let ret_ty_expected = self.current_fn_return_type.clone();
                 if needs_unwind {
@@ -3224,6 +3553,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         self.indent += 1;
                         self.write_indent();
                         let _ = writeln!(self.out, "{c_ty} aware_ret_tmp = {ret_code};");
+                        if let Some(loan_frame) = outer_loan {
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "aware_loan_unwind_to({loan_frame}.prev);"
+                            );
+                        }
                         if let Some(saved_brief) = outer_brief {
                             self.write_indent();
                             let _ = writeln!(self.out, "aware_brief_depth -= {brief_count}u;");
@@ -3248,6 +3584,13 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         self.write_indent();
                         self.out.push_str("}\n");
                     } else {
+                        if let Some(loan_frame) = outer_loan {
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "aware_loan_unwind_to({loan_frame}.prev);"
+                            );
+                        }
                         if let Some(saved_brief) = outer_brief {
                             self.write_indent();
                             let _ = writeln!(self.out, "aware_brief_depth -= {brief_count}u;");
@@ -3643,6 +3986,21 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
                         return Ok(format!("aware_str_to_int({a0}, {})", span.line));
                     }
+                    if name == "file_read" {
+                        let a0 = self.emit_expr_as_aware_string(&args[0])?;
+                        return Ok(format!(
+                            "aware_file_read({a0}, AWARE_SOURCE_FILE, {})",
+                            span.line
+                        ));
+                    }
+                    if name == "file_write" {
+                        let a0 = self.emit_expr_as_aware_string(&args[0])?;
+                        let a1 = self.emit_expr_as_aware_string(&args[1])?;
+                        return Ok(format!(
+                            "aware_file_write({a0}, {a1}, AWARE_SOURCE_FILE, {})",
+                            span.line
+                        ));
+                    }
                     let mut arg_strs = Vec::with_capacity(args.len());
                     if let Some(param_tys) = self.fn_param_types.get(name) {
                         for (idx, arg) in args.iter().enumerate() {
@@ -3941,6 +4299,16 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         }
     }
 
+    fn emit_loop_loan_unwind(&mut self) {
+        let base_depth = self.loop_loan_depth_stack.last().copied().unwrap_or(0);
+        if self.active_loan_frames.len() <= base_depth {
+            return;
+        }
+        let outer_loan = self.active_loan_frames[base_depth].clone();
+        self.write_indent();
+        let _ = writeln!(self.out, "aware_loan_unwind_to({outer_loan}.prev);");
+    }
+
     fn emit_loop_brief_unwind(&mut self) {
         let base_depth = self.loop_brief_depth_stack.last().copied().unwrap_or(0);
         if self.active_brief_frames.len() <= base_depth {
@@ -4139,8 +4507,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             },
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Ident(name, _) => match name.as_str() {
-                    "int_to_str" => Some(Type::String),
+                    "int_to_str" | "file_read" => Some(Type::String),
                     "str_to_int" => Some(Type::Int),
+                    "file_write" => Some(Type::Void),
                     "sqrt" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
@@ -4275,7 +4644,7 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
             block_has_fail_stmt(try_block)
                 || catch_block.as_ref().is_some_and(block_has_fail_stmt)
         }
-        Stmt::Brief { body, .. } => block_has_fail_stmt(body),
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => block_has_fail_stmt(body),
         Stmt::Let { .. }
         | Stmt::Assign { .. }
         | Stmt::Break { .. }
@@ -4481,7 +4850,9 @@ fn collect_list_types_in_stmt(
                 collect_list_types_in_block(cb, const_int_values, seen, out);
             }
         }
-        Stmt::Brief { body, .. } => collect_list_types_in_block(body, const_int_values, seen, out),
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            collect_list_types_in_block(body, const_int_values, seen, out)
+        }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
                 collect_list_types_in_expr(e, const_int_values, seen, out);
@@ -4810,6 +5181,7 @@ mod tests {
         assert!(c_code.contains("Target: x86_64 Windows"));
         assert!(c_code.contains("#ifdef _WIN32"));
         assert!(c_code.contains("#include <windows.h>"));
+        assert!(c_code.contains("#include <errno.h>"));
         assert!(c_code.contains("#include <inttypes.h>"));
         assert!(c_code.contains("PRId64"));
         assert!(c_code.contains("SetConsoleOutputCP(CP_UTF8);"));
@@ -6264,6 +6636,218 @@ mod tests {
                 && stderr.contains("remaining")
                 && stderr.contains("total brief capacity 65536"),
             "expected clear brief overflow diagnostic on stderr, got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_loan_file_read_write_nested_and_unwind() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_loan_file_io_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a >70 KiB text file (larger than the 64 KiB `brief` arena) to prove
+        // `loan { ... }` dynamically sizes and frees buffers of runtime-unknown length.
+        let large_path = dir.join("large_input.txt");
+        let mut large_payload = String::from("HEADER_70K:");
+        for _ in 0..7000 {
+            large_payload.push_str("0123456789");
+        }
+        large_payload.push_str(":END");
+        fs::write(&large_path, &large_payload).unwrap();
+
+        let small_path = dir.join("small.txt");
+        fs::write(&small_path, "42").unwrap();
+
+        let out_lit = dir.join("out_lit.txt");
+        let out_fstr = dir.join("out_fstr.txt");
+        let out_brief = dir.join("out_brief.txt");
+        let out_loan = dir.join("out_loan.txt");
+
+        let src = format!(
+            r#"
+            comp Vault {{
+                tag: Str<16>,
+                count: Int,
+            }}
+
+            fn read_number_early_return(p: String) -> Int r [] w [] {{
+                loan {{
+                    let txt = file_read(p);
+                    loan {{
+                        let nested = file_read(p);
+                        if (nested == txt) {{
+                            return str_to_int(nested);
+                        }}
+                    }}
+                }}
+                return 0;
+            }}
+
+            fn main() -> Int r [Vault] w [Vault, OsConsole] {{
+                // 1. Nested loan + early return unwind
+                let num = read_number_early_return("{small}");
+                Vault[0].count = num;
+
+                // 2. Reading a >70 KiB file of runtime-unknown size inside `loan`, copying header to Str<16>,
+                //    and writing from all four string kinds (literal, Str<N>, brief, loan).
+                file_write("{out_lit}", "literal_ok");
+
+                loan {{
+                    let big = file_read("{large}");
+                    Vault[0].tag = big.slice(0, 10);
+                    file_write("{out_fstr}", Vault[0].tag);
+                    file_write("{out_loan}", big);
+                    os_log("large_len", big.len());
+                }}
+
+                brief {{
+                    let bmsg = "brief_val_" + int_to_str(Vault[0].count);
+                    file_write("{out_brief}", bmsg);
+                }}
+
+                // 3. Loan unwind across break, continue, and try skip fail
+                let mut sum = 0;
+                for i in 0..4 {{
+                    loan {{
+                        let s = file_read("{small}");
+                        if (i == 1) {{
+                            continue;
+                        }}
+                        if (i == 3) {{
+                            break;
+                        }}
+                        sum += str_to_int(s);
+                    }}
+                }}
+
+                try skip (Vault) {{
+                    loan {{
+                        let s = file_read("{small}");
+                        Vault[0].count += str_to_int(s);
+                        fail "abort_inside_loan";
+                    }}
+                }}
+
+                os_log(Vault[0].tag, Vault[0].count + sum);
+                return 0;
+            }}
+        "#,
+            small = escape_c_string(&small_path.display().to_string()),
+            large = escape_c_string(&large_path.display().to_string()),
+            out_lit = escape_c_string(&out_lit.display().to_string()),
+            out_fstr = escape_c_string(&out_fstr.display().to_string()),
+            out_brief = escape_c_string(&out_brief.display().to_string()),
+            out_loan = escape_c_string(&out_loan.display().to_string()),
+        );
+
+        let program = parse(&src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("loan_io_test.aware", &program, Some(&lock), &bridge)
+            .expect("loan + file I/O program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "loan_io_test.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        // Verify deterministic push/pop and unwind helpers are emitted for loan blocks
+        assert!(c_code.contains("aware_loan_push("));
+        assert!(c_code.contains("aware_loan_pop("));
+        assert!(c_code.contains("aware_loan_unwind_to("));
+
+        let bin_path = dir.join("loan_io_bin");
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let expected_len = large_payload.len();
+        assert!(
+            stdout.contains(&format!("[aware] large_len: {expected_len}")),
+            "expected large_len: {expected_len}, got:\n{stdout}"
+        );
+        // Vault[0].count = 42 + 42 (before fail inside try skip) = 84; sum = 42 (i=0) + 42 (i=2) = 84 -> 168
+        assert!(
+            stdout.contains("[aware] HEADER_70K: 168"),
+            "expected HEADER_70K: 168, got:\n{stdout}"
+        );
+
+        // Verify all four written files on disk
+        assert_eq!(fs::read_to_string(&out_lit).unwrap(), "literal_ok");
+        assert_eq!(fs::read_to_string(&out_fstr).unwrap(), "HEADER_70K");
+        assert_eq!(fs::read_to_string(&out_brief).unwrap(), "brief_val_42");
+        assert_eq!(fs::read_to_string(&out_loan).unwrap(), large_payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_read_missing_file_logs_stderr_and_exits_nonzero() {
+        let missing_path = std::env::temp_dir().join(format!(
+            "awarec_definitely_missing_{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing_path);
+
+        let src = format!(
+            r#"
+            fn main() -> Int r [] w [OsConsole] {{
+                loan {{
+                    let raw = file_read("{missing}");
+                    os_log("len", raw.len());
+                }}
+                return 0;
+            }}
+        "#,
+            missing = escape_c_string(&missing_path.display().to_string()),
+        );
+
+        let program = parse(&src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("missing_file_test.aware", &program, Some(&lock), &bridge)
+            .expect("missing-file runtime test should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "missing_file_test.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_missing_file_bin_{}",
+            std::process::id()
+        ));
+        compile_c_to_binary(&c_code, &bin_path, None, TargetPlatform::LinuxX86_64)
+            .expect("C compilation should succeed with zero warnings");
+        let run_out = Command::new(&bin_path)
+            .output()
+            .expect("compiled binary should execute");
+        let _ = fs::remove_file(&bin_path);
+
+        assert!(
+            !run_out.status.success(),
+            "expected non-zero exit when file_read targets a missing file"
+        );
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stderr.contains("aware file_read error")
+                && stderr.contains("missing_file_test.aware:4")
+                && stderr.contains(&missing_path.display().to_string())
+                && stderr.contains("No such file"),
+            "expected clear file_read error diagnostic on stderr, got:\n{stderr}"
         );
     }
 }

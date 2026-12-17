@@ -27,7 +27,7 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 | `Int` | `int64_t` | 64-bit signed integer |
 | `Float` | `double` | 64-bit IEEE-754 floating-point number |
 | `Bool` | `bool` | Boolean (`true` / `false`) |
-| `String` | `AwareString` (`const char*` + `size_t`) | Immutable UTF-8 length-prefixed string view (literals or `brief` arena) |
+| `String` | `AwareString` (`const char*` + `size_t`) | Immutable UTF-8 length-prefixed string view (literals, `brief` arena, or `loan` heap) |
 | `Str<N>` | `AwareStr_<N>` (`char data[N+1]` + `size_t len`) | Fixed-capacity persistent UTF-8 string (zero heap allocations) |
 | `Void` | `void` | Absence of return value (default if omitted) |
 | `[T; N]` | `AwareArray_<T>_<N>` | Fixed-size, bounds-checked stack array (zero heap allocations) |
@@ -262,6 +262,31 @@ for i in 0..1000 {
 - **Strict Escape Analysis:** A `brief`-scoped `String` (or value derived from one) **cannot** escape its `brief` block: returning it from a function, assigning it directly to a `comp` `String` field, assigning it to an outer `let mut` binding, or pushing/setting it into an outer `List<String>` are all **hard compile errors**. To persist temporary text past a `brief` block, copy it into a fixed-size `Str<N>` (e.g., `Player[0].name = tmp;` or `let saved: Str<32> = tmp;`).
 - **Runtime Arena Overflow Diagnostics:** The default `brief` arena capacity is `64 KiB` (customizable at C compile time via `-DAWARE_BRIEF_CAPACITY=<bytes>`). If an allocation inside `brief { ... }` exceeds remaining space, the runtime prints a diagnostic to `stderr` showing the source file/line, requested bytes, remaining bytes, and total `brief` buffer capacity, then exits non-zero.
 
+### 3.9 Scoped Runtime Heap Memory (`loan { ... }`) & File I/O
+When a buffer's size cannot be known at compile time (such as reading a file of arbitrary length), Aware uses deterministic `loan { ... }` scopes backed by tracked `malloc`/`free` allocations with zero garbage collection:
+
+```aware
+comp Config {
+    header: Str<32>,
+    version: Int,
+}
+
+fn load_config(path: String) -> Void r [] w [Config] {
+    loan {
+        let raw = file_read(path);               // exact runtime size allocated in `loan`
+        Config[0].header = raw.slice(0, 8);      // safe checked copy into persistent Str<32>
+        Config[0].version = str_to_int(raw.slice(9, 12));
+    } // every heap allocation created in `loan` is deterministically freed here
+}
+```
+
+- **Deterministic Auto-Free & Unwinding:** Each `loan { ... }` block pushes a tracked allocation frame (`AwareLoanFrame`) and automatically calls `free()` on every allocation created within that block at the closing `}`. Nested `loan` blocks manage independent frames, and early exits via `return`, `break`, `continue`, or `try` `longjmp` unwind and free all active inner `loan` frames with zero leaks.
+- **Strict Escape Analysis:** Just like `brief`, a `loan`-scoped string/buffer **cannot** escape its enclosing `loan { ... }` block: returning it directly from a function, assigning it directly to a `comp` `String` field, assigning it to an outer `let mut` binding, or pushing/setting it into an outer `List<String>` are **hard compile errors**. Persist needed data by copying into a fixed-size `Str<N>` or parsing into non-borrowed types (`Int`, `Float`, `Bool`).
+- **Built-in File I/O (`file_read` / `file_write`):**
+  - `file_read(path) -> String`: opens `path`, measures exact byte length at runtime (`fseek`/`ftell`), allocates an exact null-terminated `size + 1` buffer inside the enclosing `loan { ... }` block, reads the contents, and closes the file handle. Calling `file_read(...)` outside a `loan { ... }` block is a **hard compile error**.
+  - `file_write(path, content) -> Void`: writes a string literal, `Str<N>`, `brief` string, or `loan` string directly to `path` and closes the handle with zero dynamic heap buffer required.
+- **Runtime Allocation & File Error Diagnostics:** If a `loan` allocation (`malloc`) returns `NULL`, the runtime prints the source file/line and requested byte size to `stderr` and exits non-zero. If `file_read` or `file_write` fails to open, seek, size, read, write, or close a file, the runtime prints the exact file path, source file/line, and OS error (`strerror(errno)`) to `stderr` and exits non-zero (no silent failure).
+
 ---
 
 ## 4. Two-Zone OS Bridge Architecture
@@ -419,6 +444,7 @@ stmt           := let_stmt
                 | continue_stmt
                 | match_stmt
                 | brief_stmt
+                | loan_stmt
                 | try_stmt
                 | return_stmt
                 | fail_stmt
@@ -434,6 +460,7 @@ continue_stmt  := "continue" ";" ;
 match_stmt     := "match" expr "{" match_arm* "}" ;
 match_arm      := IDENT ( "::" IDENT )? ( "::" | "." ) IDENT ( "(" IDENT ")" )? "=>" block ","? ;
 brief_stmt     := "brief" block ;
+loan_stmt      := "loan" block ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;
