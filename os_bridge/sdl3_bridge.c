@@ -26,6 +26,7 @@ static SDL_AudioStream *g_wav_stream = NULL;
 static bool g_quit_requested = false;
 static bool g_vsync_enabled = false;
 static bool g_headless_uncapped = false;
+static SDL_BlendMode g_blend_mode = SDL_BLENDMODE_NONE;
 static float g_mouse_x = 0.0f;
 static float g_mouse_y = 0.0f;
 static SDL_MouseButtonFlags g_mouse_buttons = 0u;
@@ -81,6 +82,13 @@ static bool should_skip_present_delay(void) {
     return false;
 }
 
+static void set_blend_mode_cached(SDL_BlendMode mode) {
+    if (g_blend_mode != mode) {
+        SDL_SetRenderDrawBlendMode(g_renderer, mode);
+        g_blend_mode = mode;
+    }
+}
+
 static void destroy_all_textures(void) {
     for (int i = 0; i < AWARE_SDL_MAX_TEXTURES; ++i) {
         if (g_textures[i] != NULL) {
@@ -129,6 +137,8 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
     } else {
         g_vsync_enabled = SDL_SetRenderVSync(g_renderer, 1);
     }
+    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+    g_blend_mode = SDL_BLENDMODE_NONE;
     g_quit_requested = false;
     g_last_delta_ns = SDL_GetTicksNS();
     g_has_delta_stamp = false;
@@ -160,6 +170,7 @@ void aware_sdl_display_draw_rect(
     rect.y = (float)y;
     rect.w = (float)width;
     rect.h = (float)height;
+    set_blend_mode_cached(SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderFillRect(g_renderer, &rect);
 }
@@ -176,6 +187,7 @@ void aware_sdl_display_draw_line(
     if (g_renderer == NULL) {
         return;
     }
+    set_blend_mode_cached(SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(g_renderer, clamp_u8(red), clamp_u8(green), clamp_u8(blue), 255u);
     SDL_RenderLine(g_renderer, (float)x1, (float)y1, (float)x2, (float)y2);
 }
@@ -224,10 +236,7 @@ void aware_sdl_display_draw_filled_triangle(
     verts[2].tex_coord.x = 0.0f;
     verts[2].tex_coord.y = 0.0f;
 
-    SDL_SetRenderDrawBlendMode(
-        g_renderer,
-        (a_u8 < 255u) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE
-    );
+    set_blend_mode_cached((a_u8 < 255u) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
     SDL_RenderGeometry(g_renderer, NULL, verts, 3, NULL, 0);
 }
 
@@ -355,6 +364,7 @@ void aware_sdl_display_close(void) {
     g_quit_requested = false;
     g_vsync_enabled = false;
     g_headless_uncapped = false;
+    g_blend_mode = SDL_BLENDMODE_NONE;
     g_last_delta_ns = 0u;
     g_has_delta_stamp = false;
     SDL_Quit();

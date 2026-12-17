@@ -74,8 +74,27 @@ pub struct Field {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParamMode {
+    #[default]
+    Value,
+    In,
+    InOut,
+}
+
+impl fmt::Display for ParamMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParamMode::Value => write!(f, "value"),
+            ParamMode::In => write!(f, "in"),
+            ParamMode::InOut => write!(f, "inout"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
+    pub mode: ParamMode,
     pub name: String,
     pub ty: Type,
     pub span: Span,
@@ -803,10 +822,19 @@ impl Parser {
     fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.is_at_end() {
-            let (name, start_span) = self.expect_ident("expected parameter name")?;
+            let (mode, mode_span) = if self.check(&TokenKind::In) {
+                (ParamMode::In, Some(self.advance().span))
+            } else if self.check(&TokenKind::Inout) {
+                (ParamMode::InOut, Some(self.advance().span))
+            } else {
+                (ParamMode::Value, None)
+            };
+            let (name, name_span) = self.expect_ident("expected parameter name")?;
+            let start_span = mode_span.unwrap_or(name_span);
             self.expect(&TokenKind::Colon, "expected ':' after parameter name")?;
             let (ty, ty_span) = self.parse_type()?;
             params.push(Param {
+                mode,
                 name,
                 ty,
                 span: start_span.merge(ty_span),
@@ -2437,6 +2465,33 @@ mod tests {
                 assert_eq!(f.params[1].name, "w");
                 assert_eq!(f.reads, vec!["OsFs"]);
                 assert_eq!(f.writes, vec!["OsFs"]);
+            }
+            _ => panic!("expected Fn"),
+        }
+    }
+
+    #[test]
+    fn parses_in_and_inout_parameter_modes() {
+        let src = r#"
+            struct Mesh { count: Int }
+            struct Frame { drawn: Int }
+
+            fn build_frame(in mesh: Mesh, inout frame: Frame, inout buf: [Int; 4], scale: Float) -> Void r [] w [] {
+                frame.drawn = mesh.count + buf[0] + (scale as Int);
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse in and inout parameter modes");
+        match &prog.items[2] {
+            Item::Fn(f) => {
+                assert_eq!(f.params.len(), 4);
+                assert_eq!(f.params[0].mode, ParamMode::In);
+                assert_eq!(f.params[0].name, "mesh");
+                assert_eq!(f.params[1].mode, ParamMode::InOut);
+                assert_eq!(f.params[1].name, "frame");
+                assert_eq!(f.params[2].mode, ParamMode::InOut);
+                assert_eq!(f.params[2].name, "buf");
+                assert_eq!(f.params[3].mode, ParamMode::Value);
+                assert_eq!(f.params[3].name, "scale");
             }
             _ => panic!("expected Fn"),
         }

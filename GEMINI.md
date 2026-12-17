@@ -188,6 +188,33 @@ fn sum_cells(arr: [Int; SLOTS]) -> Int r [] w [] {
 - **Construction & Mutation:** Construct fixed arrays with array literals (`[1, 2, 3, 4]`) or repeat literals (`[0; SLOTS]`), read with `arr[i]`, and mutate elements on `let mut` bindings (`arr[i] = val;`, `grid.cells[i] += 1;`). Mutating an element of an immutable `let` array or using a non-positive/non-`Int` length is a **hard compile error**.
 - **Value Semantics & Bounds Checks:** `[T; N]` lowers to a zero-overhead C11 wrapper struct (`typedef struct { T data[N]; } AwareArray_<T>_<N>;`) so fixed arrays pass and return by value, nest inside value `struct`s, require no `r`/`w` contracts, and perform bounds-checked indexing.
 
+#### Pass-by-Reference Parameters (`in` / `inout`)
+To avoid copying large value `struct`s or fixed-size `[T; N]` arrays across function calls, parameters may be qualified with `in` (read-only pointer) or `inout` (mutable pointer):
+
+```aware
+struct Mesh {
+    verts: [Float; 256],
+    count: Int,
+}
+
+struct FrameBuf {
+    tris: [Int; 256],
+    drawn: Int,
+}
+
+fn build_frame(in mesh: Mesh, inout frame: FrameBuf) -> Void r [] w [] {
+    frame.tris[0] = mesh.count;
+    frame.drawn += 1;
+}
+```
+
+- **Zero-Copy C11 Lowering:** `in name: T` emits `const T *` and `inout name: T` emits `T *` in C11. Callers pass arguments with normal call syntax (`build_frame(mesh, frame)`); `awarec` takes the address automatically (or forwards existing `in`/`inout` pointers directly) with zero copies.
+- **Eligible Types & Zero Contract Overhead:** `in` and `inout` apply to value `struct`s and fixed-size `[T; N]` arrays (using them on primitives is a **hard compile error**). Passing local data by `in`/`inout` requires **no** extra `r [...]` or `w [...]` contracts.
+- **Compile-Time Mutability & Aliasing Rules:**
+  - Mutating an `in` parameter (assigning to it, mutating a field/element, or passing it to an `inout` parameter) is a **hard compile error**.
+  - Passing an argument to an `inout` parameter requires a mutable local binding (`let mut`) or another `inout` parameter; passing an immutable binding, `in` parameter, or temporary expression is a **hard compile error**.
+  - **No Mutable Aliasing:** Passing the same variable to two `inout` parameters, or as both `in` and `inout`, in the same function call is a **hard compile error**. Passing the same variable to multiple read-only `in` parameters is permitted.
+
 ### 3.5 Tagged `enum`s & Exhaustive `match`
 Algebraic sum types are declared with `enum` and support both unit variants and single-payload variants:
 
@@ -437,7 +464,7 @@ fn_sig_tail    := ( "->" type )? contract* ( "->" type )? ;
 contract       := ( "r" | "w" ) "[" ident_list? "]" ;
 
 param_list     := param ( "," param )* ","? ;
-param          := IDENT ":" type ;
+param          := ( "in" | "inout" )? IDENT ":" type ;
 ident_list     := IDENT ( "," IDENT )* ","? ;
 
 type           := "Int" | "Float" | "Bool" | "String" | "Str" "<" ( INT | qualified_ident ) ">" | "Void" | "List" "<" type ">" | "[" type ";" ( INT | qualified_ident ) "]" | qualified_ident ;

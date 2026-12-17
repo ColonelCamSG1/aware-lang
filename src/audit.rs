@@ -6,7 +6,7 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 use crate::lexer::{Lexer, Span};
 use crate::parser::{
     ArrayLen, AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl, Item,
-    Parser, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    ParamMode, Parser, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 /// The AI-Audit hard compile error rules enforced in Stage 3.
@@ -3764,6 +3764,25 @@ impl<'a> Auditor<'a> {
                             ),
                         );
                     }
+                    if let Some(callee_decl) = self.fn_decls.get(callee_name).copied() {
+                        for (param, arg) in callee_decl.params.iter().zip(args.iter()) {
+                            if param.mode == ParamMode::InOut {
+                                if let Some(root) = root_ident_name(arg) {
+                                    if outer_locals.contains(root) && !inner_locals.contains(root) {
+                                        self.push_error(
+                                            AuditRule::TryCatchPurity,
+                                            self.source_path.clone(),
+                                            Some(arg.span()),
+                                            format!(
+                                                "cannot pass outer variable '{root}' to 'inout' parameter '{}' inside 'try {policy} ({comps_display})'",
+                                                param.name
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let mut foreign = BTreeSet::new();
                     if let Some(rs) = self.effective_reads.get(callee_name) {
                         for c in rs {
@@ -4492,17 +4511,44 @@ impl<'a> Auditor<'a> {
                 }
                 Item::ExternFn(e) => {
                     for p in &e.params {
+                        if p.mode != ParamMode::Value {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(p.span),
+                                format!(
+                                    "'{}' parameter mode is not supported on extern fn '{}'",
+                                    p.mode, e.name
+                                ),
+                            );
+                        }
                         self.validate_type_array_lens(&p.ty, p.span);
                     }
                     self.validate_type_array_lens(&e.return_type, e.span);
                 }
                 Item::Fn(f) => {
                     self.current_file = self.fn_source_file(&f.name);
+                    let mut env = self.make_type_env(f);
                     for p in &f.params {
                         self.validate_type_array_lens(&p.ty, p.span);
+                        if p.mode != ParamMode::Value {
+                            let resolved = env.resolve_type(&p.ty);
+                            let is_ref_eligible = matches!(&resolved, Type::Array(_, _))
+                                || matches!(&resolved, Type::Named(sn) if self.structs.contains_key(sn));
+                            if !is_ref_eligible {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(p.span),
+                                    format!(
+                                        "'{}' parameter '{}' must have a value struct or fixed-size array type, found '{resolved}'",
+                                        p.mode, p.name
+                                    ),
+                                );
+                            }
+                        }
                     }
                     self.validate_type_array_lens(&f.return_type, f.span);
-                    let mut env = self.make_type_env(f);
                     self.check_list_types_block(&f.body, &f.return_type, &mut env);
                 }
                 Item::Import(_) | Item::Const(_) => {}
@@ -6384,8 +6430,9 @@ impl<'a> Auditor<'a> {
                 root_scope.insert(
                     p.name.clone(),
                     LocalBinding {
-                        mutable: false,
+                        mutable: p.mode == ParamMode::InOut,
                         is_param: true,
+                        param_mode: p.mode,
                         ty: Some(p.ty.clone()),
                     },
                 );
@@ -6427,6 +6474,7 @@ impl<'a> Auditor<'a> {
                 value,
                 ..
             } => {
+                self.check_ref_calls_in_expr(value, locals, env);
                 let resolved = ty.clone().or_else(|| env.infer_expr_type(value));
                 if let Some(t) = &resolved {
                     env.insert(name.clone(), t.clone());
@@ -6437,12 +6485,20 @@ impl<'a> Auditor<'a> {
                         LocalBinding {
                             mutable: *mutable,
                             is_param: false,
+                            param_mode: ParamMode::Value,
                             ty: resolved,
                         },
                     );
                 }
             }
-            Stmt::Assign { target, span, .. } => {
+            Stmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                self.check_ref_calls_in_expr(target, locals, env);
+                self.check_ref_calls_in_expr(value, locals, env);
                 if let Some(root) = root_ident_name(target) {
                     let binding = locals.iter().rev().find_map(|s| s.get(root)).cloned();
                     match binding {
@@ -6459,7 +6515,9 @@ impl<'a> Auditor<'a> {
                         Some(b) => match target {
                             Expr::Ident(_, _) => {
                                 if !b.mutable {
-                                    let msg = if b.is_param {
+                                    let msg = if b.param_mode == ParamMode::In {
+                                        format!("cannot mutate read-only 'in' parameter '{root}'")
+                                    } else if b.is_param {
                                         format!("cannot assign to immutable parameter '{root}'")
                                     } else {
                                         format!(
@@ -6484,7 +6542,11 @@ impl<'a> Auditor<'a> {
                                     let kind = if is_fixed_array { "array" } else { "struct" };
                                     let target_noun =
                                         if is_fixed_array { "element" } else { "field" };
-                                    let msg = if b.is_param {
+                                    let msg = if b.param_mode == ParamMode::In {
+                                        format!(
+                                            "cannot mutate {target_noun} of read-only 'in' {kind} parameter '{root}'"
+                                        )
+                                    } else if b.is_param {
                                         format!(
                                             "cannot mutate {target_noun} of immutable {kind} parameter '{root}'"
                                         )
@@ -6526,16 +6588,28 @@ impl<'a> Auditor<'a> {
                     );
                 }
             }
-            Stmt::While { body, .. } => {
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.check_ref_calls_in_expr(condition, locals, env);
                 self.check_loop_and_const_in_block(body, loop_depth + 1, locals, env);
             }
-            Stmt::ForRange { var, body, .. } => {
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.check_ref_calls_in_expr(start, locals, env);
+                self.check_ref_calls_in_expr(end, locals, env);
                 let mut scope = HashMap::new();
                 scope.insert(
                     var.clone(),
                     LocalBinding {
                         mutable: false,
                         is_param: false,
+                        param_mode: ParamMode::Value,
                         ty: Some(Type::Int),
                     },
                 );
@@ -6549,18 +6623,22 @@ impl<'a> Auditor<'a> {
                 locals.pop();
             }
             Stmt::IfAlive {
+                target,
                 then_branch,
                 else_branch,
                 ..
             } => {
+                self.check_ref_calls_in_expr(target, locals, env);
                 self.check_loop_and_const_in_block(then_branch, loop_depth, locals, env);
                 self.check_loop_and_const_in_block(else_branch, loop_depth, locals, env);
             }
             Stmt::If {
+                condition,
                 then_branch,
                 else_branch,
                 ..
             } => {
+                self.check_ref_calls_in_expr(condition, locals, env);
                 self.check_loop_and_const_in_block(then_branch, loop_depth, locals, env);
                 if let Some(eb) = else_branch {
                     match eb {
@@ -6573,7 +6651,10 @@ impl<'a> Auditor<'a> {
                     }
                 }
             }
-            Stmt::Match { arms, .. } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.check_ref_calls_in_expr(scrutinee, locals, env);
                 for arm in arms {
                     let mut scope = HashMap::new();
                     env.push_scope();
@@ -6590,6 +6671,7 @@ impl<'a> Auditor<'a> {
                             LocalBinding {
                                 mutable: false,
                                 is_param: false,
+                                param_mode: ParamMode::Value,
                                 ty: pty,
                             },
                         );
@@ -6619,6 +6701,7 @@ impl<'a> Auditor<'a> {
                             LocalBinding {
                                 mutable: false,
                                 is_param: false,
+                                param_mode: ParamMode::Value,
                                 ty: Some(Type::String),
                             },
                         );
@@ -6634,8 +6717,18 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.check_loop_and_const_in_block(body, loop_depth, locals, env);
             }
-            Stmt::Return { .. } | Stmt::Fail { .. } => {}
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.check_ref_calls_in_expr(e, locals, env);
+                }
+            }
+            Stmt::Fail { message, .. } => {
+                if let Some(e) = message {
+                    self.check_ref_calls_in_expr(e, locals, env);
+                }
+            }
             Stmt::Expr { expr, .. } => {
+                self.check_ref_calls_in_expr(expr, locals, env);
                 if let Expr::Call { callee, span, .. } = expr {
                     if let Expr::FieldAccess { object, field, .. } = callee.as_ref() {
                         if field == "copy"
@@ -6646,7 +6739,11 @@ impl<'a> Auditor<'a> {
                                     locals.iter().rev().find_map(|s| s.get(root)).cloned()
                                 {
                                     if !b.mutable {
-                                        let msg = if b.is_param {
+                                        let msg = if b.param_mode == ParamMode::In {
+                                            format!(
+                                                "cannot mutate read-only 'in' parameter '{root}' via '.copy()'"
+                                            )
+                                        } else if b.is_param {
                                             format!(
                                                 "cannot mutate immutable parameter '{root}' via '.copy()'"
                                             )
@@ -6668,6 +6765,162 @@ impl<'a> Auditor<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn check_ref_calls_in_expr(
+        &mut self,
+        expr: &Expr,
+        locals: &[HashMap<String, LocalBinding>],
+        env: &TypeEnv,
+    ) {
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(callee_name, _) = callee.as_ref() {
+                    if let Some(callee_decl) = self.fn_decls.get(callee_name).copied() {
+                        let callee_disp = self.display_fn_name(callee_name);
+                        let mut seen_in: HashSet<String> = HashSet::new();
+                        let mut seen_inout: HashSet<String> = HashSet::new();
+
+                        for (param, arg) in callee_decl.params.iter().zip(args.iter()) {
+                            match param.mode {
+                                ParamMode::Value => {}
+                                ParamMode::In => {
+                                    if is_local_place_expr(arg) {
+                                        if let Some(root) = root_ident_name(arg) {
+                                            if locals.iter().rev().any(|s| s.contains_key(root)) {
+                                                if seen_inout.contains(root) {
+                                                    self.push_error(
+                                                        AuditRule::TypeSafety,
+                                                        self.source_path.clone(),
+                                                        Some(arg.span()),
+                                                        format!(
+                                                            "aliasing error in call to '{callee_disp}': variable '{root}' cannot be passed as both 'in' and 'inout' in the same call"
+                                                        ),
+                                                    );
+                                                }
+                                                seen_in.insert(root.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                ParamMode::InOut => {
+                                    let place_root = if is_local_place_expr(arg) {
+                                        root_ident_name(arg)
+                                    } else {
+                                        None
+                                    };
+                                    let binding = place_root.and_then(|root| {
+                                        locals
+                                            .iter()
+                                            .rev()
+                                            .find_map(|s| s.get(root))
+                                            .map(|b| (root, b.clone()))
+                                    });
+                                    match binding {
+                                        None => {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(arg.span()),
+                                                format!(
+                                                    "'inout' parameter '{}' of '{callee_disp}' requires a mutable local binding or 'inout' parameter",
+                                                    param.name
+                                                ),
+                                            );
+                                        }
+                                        Some((root, b)) => {
+                                            if !b.mutable {
+                                                let msg = if b.param_mode == ParamMode::In {
+                                                    format!(
+                                                        "cannot pass read-only 'in' parameter '{root}' to 'inout' parameter '{}' of '{callee_disp}'",
+                                                        param.name
+                                                    )
+                                                } else if b.is_param {
+                                                    format!(
+                                                        "cannot pass immutable parameter '{root}' to 'inout' parameter '{}' of '{callee_disp}'",
+                                                        param.name
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "cannot pass immutable binding '{root}' to 'inout' parameter '{}' of '{callee_disp}'; declare it with 'let mut {root}'",
+                                                        param.name
+                                                    )
+                                                };
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    msg,
+                                                );
+                                            }
+                                            if seen_inout.contains(root) {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    format!(
+                                                        "aliasing error in call to '{callee_disp}': variable '{root}' cannot be passed to multiple 'inout' parameters in the same call"
+                                                    ),
+                                                );
+                                            } else if seen_in.contains(root) {
+                                                self.push_error(
+                                                    AuditRule::TypeSafety,
+                                                    self.source_path.clone(),
+                                                    Some(arg.span()),
+                                                    format!(
+                                                        "aliasing error in call to '{callee_disp}': variable '{root}' cannot be passed as both 'in' and 'inout' in the same call"
+                                                    ),
+                                                );
+                                            }
+                                            seen_inout.insert(root.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.check_ref_calls_in_expr(callee, locals, env);
+                for arg in args {
+                    self.check_ref_calls_in_expr(arg, locals, env);
+                }
+            }
+            Expr::FieldAccess { object, .. }
+            | Expr::Unary {
+                operand: object, ..
+            }
+            | Expr::Cast { expr: object, .. }
+            | Expr::Alive { target: object, .. }
+            | Expr::ArrayRepeat { value: object, .. }
+            | Expr::StrFrom { value: object, .. } => {
+                self.check_ref_calls_in_expr(object, locals, env);
+            }
+            Expr::Index { object, index, .. } => {
+                self.check_ref_calls_in_expr(object, locals, env);
+                self.check_ref_calls_in_expr(index, locals, env);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.check_ref_calls_in_expr(left, locals, env);
+                self.check_ref_calls_in_expr(right, locals, env);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, val, _) in fields {
+                    self.check_ref_calls_in_expr(val, locals, env);
+                }
+            }
+            Expr::ArrayLit { elements, .. } => {
+                for e in elements {
+                    self.check_ref_calls_in_expr(e, locals, env);
+                }
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StringLit(_, _)
+            | Expr::Ident(_, _)
+            | Expr::Path { .. }
+            | Expr::ListNew { .. } => {}
         }
     }
 
@@ -7580,7 +7833,18 @@ struct BriefVarInfo {
 struct LocalBinding {
     mutable: bool,
     is_param: bool,
+    param_mode: ParamMode,
     ty: Option<Type>,
+}
+
+fn is_local_place_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_, _) => true,
+        Expr::FieldAccess { object, .. } | Expr::Index { object, .. } => {
+            is_local_place_expr(object)
+        }
+        _ => false,
+    }
 }
 
 fn collect_user_type_deps(
@@ -8048,11 +8312,13 @@ struct LivenessTracker<'a> {
     components: &'a HashSet<String>,
     structs: &'a HashMap<String, &'a StructDecl>,
     enum_variants: &'a HashMap<(String, String), Option<Type>>,
+    fn_decls: &'a HashMap<String, &'a FnDecl>,
     effective_reads: &'a HashMap<String, BTreeSet<String>>,
 
     type_env: TypeEnv,
     var_scopes: Vec<HashMap<String, VarId>>,
     vars: Vec<LocalVarInfo>,
+    inout_param_ids: HashSet<VarId>,
     writes: Vec<WriteRecord>,
 
     /// Maps an AST span to its allocated WriteId so 2-pass `while` analysis reuses IDs.
@@ -8092,6 +8358,7 @@ impl<'a> LivenessTracker<'a> {
             components,
             structs,
             enum_variants,
+            fn_decls,
             effective_reads,
             type_env: TypeEnv::from_fn(
                 func,
@@ -8105,6 +8372,7 @@ impl<'a> LivenessTracker<'a> {
             ),
             var_scopes: vec![HashMap::new()],
             vars: Vec::new(),
+            inout_param_ids: HashSet::new(),
             writes: Vec::new(),
             write_id_by_span: HashMap::new(),
             var_id_by_span: HashMap::new(),
@@ -8121,6 +8389,9 @@ impl<'a> LivenessTracker<'a> {
 
         for param in &func.params {
             let vid = tracker.alloc_var(param.name.clone(), true, param.span);
+            if param.mode == ParamMode::InOut {
+                tracker.inout_param_ids.insert(vid);
+            }
             if let Some(top) = tracker.var_scopes.last_mut() {
                 top.insert(param.name.clone(), vid);
             }
@@ -8175,8 +8446,18 @@ impl<'a> LivenessTracker<'a> {
             return;
         }
         for (k, wids) in &state.live {
-            if matches!(k, WriteKey::Field(_)) {
-                self.escaped_field_writes.extend(wids.iter().copied());
+            match k {
+                WriteKey::Field(_) => {
+                    self.escaped_field_writes.extend(wids.iter().copied());
+                }
+                WriteKey::Local(vid) if self.inout_param_ids.contains(vid) => {
+                    self.used_writes.extend(wids.iter().copied());
+                }
+                WriteKey::StructField(vid, _) if self.inout_param_ids.contains(vid) => {
+                    self.used_writes.extend(wids.iter().copied());
+                    self.escaped_struct_writes.extend(wids.iter().copied());
+                }
+                _ => {}
             }
         }
     }
@@ -8284,6 +8565,9 @@ impl<'a> LivenessTracker<'a> {
                         }
                         self.analyze_expr(value, state);
                         if let Some(v) = vid {
+                            if self.inout_param_ids.contains(&v) {
+                                self.ever_read_vars.insert(v);
+                            }
                             // Mutating an index variable flushes live writes keyed by that index var.
                             self.flush_indexed_var_fields(v, state);
                             let wid = self.alloc_write(
@@ -8299,6 +8583,9 @@ impl<'a> LivenessTracker<'a> {
                     _ => {
                         // Check user struct field assignment (direct `v.x = ...` or nested `r.pos.x = ...`)
                         if let Some((vid, var_name, path)) = self.resolve_struct_field_chain(target) {
+                            if self.inout_param_ids.contains(&vid) {
+                                self.ever_read_vars.insert(vid);
+                            }
                             if *op != AssignOp::Assign {
                                 self.mark_struct_path_read(vid, &path, state);
                             }
@@ -8346,6 +8633,9 @@ impl<'a> LivenessTracker<'a> {
                                 if let Some((vid, var_name, path)) =
                                     self.resolve_struct_prefix_before_index(target)
                                 {
+                                    if self.inout_param_ids.contains(&vid) {
+                                        self.ever_read_vars.insert(vid);
+                                    }
                                     let (leaf_struct, leaf_field) = path.last().unwrap().clone();
                                     let wid = self.alloc_write(
                                         WriteOrigin::StructFieldAssign {
@@ -8362,6 +8652,9 @@ impl<'a> LivenessTracker<'a> {
                                         .or_default()
                                         .insert(wid);
                                 } else if let Some(vid) = self.lookup_var(root_name) {
+                                    if self.inout_param_ids.contains(&vid) {
+                                        self.ever_read_vars.insert(vid);
+                                    }
                                     let wid = self.alloc_write(
                                         WriteOrigin::LocalAssign {
                                             var_id: vid,
@@ -8763,6 +9056,28 @@ impl<'a> LivenessTracker<'a> {
                     self.analyze_expr(arg, state);
                 }
                 if let Expr::Ident(callee_name, _) = callee.as_ref() {
+                    // Passing a place to an `inout` parameter may read & mutate its root binding/fields.
+                    if let Some(callee_decl) = self.fn_decls.get(callee_name).copied() {
+                        for (param, arg) in callee_decl.params.iter().zip(args.iter()) {
+                            if param.mode == ParamMode::InOut {
+                                if let Some(root) = root_ident_name(arg) {
+                                    if let Some(vid) = self.lookup_var(root) {
+                                        self.mark_var_read(vid, state);
+                                        let mut escaped: Vec<WriteId> = Vec::new();
+                                        for (k, wids) in &state.live {
+                                            if matches!(k, WriteKey::StructField(v, _) if *v == vid) {
+                                                escaped.extend(wids.iter().copied());
+                                            }
+                                        }
+                                        for wid in escaped {
+                                            self.used_writes.insert(wid);
+                                            self.escaped_struct_writes.insert(wid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Any component read by the callee consumes live writes to that component.
                     if let Some(read_comps) = self.effective_reads.get(callee_name) {
                         for (k, wids) in &state.live {
@@ -12083,6 +12398,177 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.rule == AuditRule::UnreadOrDeadWrite),
             "expected unread/dead write when out is never read after match, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn in_and_inout_params_enforce_mutability_aliasing_and_types() {
+        // 1. Valid: `in` struct, `inout` struct & array, pointer forwarding, shared `in`+`in`, zero r/w contracts
+        let valid_src = r#"
+            struct Mesh { verts: [Int; 8], count: Int }
+            struct Frame { tris: [Int; 8], drawn: Int }
+
+            fn sum_pair(in a: Mesh, in b: Mesh) -> Int r [] w [] {
+                return a.count + b.count + a.verts[0] + b.verts[0];
+            }
+
+            fn write_slot(inout arr: [Int; 8], idx: Int, val: Int) -> Void r [] w [] {
+                arr[idx] = val;
+            }
+
+            fn build_frame(in mesh: Mesh, inout frame: Frame) -> Void r [] w [] {
+                let s = sum_pair(mesh, mesh);
+                write_slot(frame.tris, 0, s);
+                frame.drawn += 1;
+            }
+
+            fn main() -> Int r [] w [] {
+                let mesh = Mesh { verts: [1, 2, 3, 4, 5, 6, 7, 8], count: 8 };
+                let mut frame = Frame { tris: [0; 8], drawn: 0 };
+                build_frame(mesh, frame);
+                return frame.tris[0] + frame.drawn;
+            }
+        "#;
+        audit_in_memory("game/ref_ok.aware", &parse(valid_src), None, &[])
+            .expect("valid in/inout program should pass Stage 3");
+
+        // 2. Reject mutating an `in` parameter inside callee
+        let mutate_in = r#"
+            struct Box { w: Int }
+            fn bad_mutate(in b: Box) -> Void r [] w [] {
+                b.w = 99;
+            }
+            fn main() -> Int r [] w [] {
+                let b = Box { w: 1 };
+                bad_mutate(b);
+                return b.w;
+            }
+        "#;
+        let errs = audit_in_memory("game/ref_bad.aware", &parse(mutate_in), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("cannot mutate field of read-only 'in' struct parameter 'b'")
+            }),
+            "expected read-only in mutation error, got: {errs:?}"
+        );
+
+        // 3. Reject passing immutable `let` binding to `inout`
+        let immut_to_inout = r#"
+            struct Box { w: Int }
+            fn grow(inout b: Box) -> Void r [] w [] {
+                b.w += 1;
+            }
+            fn main() -> Int r [] w [] {
+                let b = Box { w: 1 };
+                grow(b);
+                return b.w;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/ref_bad.aware", &parse(immut_to_inout), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("cannot pass immutable binding 'b' to 'inout' parameter 'b'")
+            }),
+            "expected immutable binding to inout error, got: {errs:?}"
+        );
+
+        // 4. Reject passing `in` param to `inout` param
+        let in_to_inout = r#"
+            struct Box { w: Int }
+            fn grow(inout b: Box) -> Void r [] w [] {
+                b.w += 1;
+            }
+            fn forward(in b: Box) -> Void r [] w [] {
+                grow(b);
+            }
+            fn main() -> Int r [] w [] {
+                let b = Box { w: 1 };
+                forward(b);
+                return b.w;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/ref_bad.aware", &parse(in_to_inout), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("cannot pass read-only 'in' parameter 'b' to 'inout' parameter")
+            }),
+            "expected in-to-inout rejection, got: {errs:?}"
+        );
+
+        // 5. Reject aliasing same variable twice as `inout`
+        let alias_inout_inout = r#"
+            struct Box { w: Int }
+            fn swap_w(inout a: Box, inout b: Box) -> Void r [] w [] {
+                let tmp = a.w;
+                a.w = b.w;
+                b.w = tmp;
+            }
+            fn main() -> Int r [] w [] {
+                let mut x = Box { w: 5 };
+                swap_w(x, x);
+                return x.w;
+            }
+        "#;
+        let errs = audit_in_memory("game/ref_bad.aware", &parse(alias_inout_inout), None, &[])
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("aliasing error in call to 'swap_w'")
+                    && e.message.contains("multiple 'inout' parameters")
+            }),
+            "expected inout+inout aliasing error, got: {errs:?}"
+        );
+
+        // 6. Reject aliasing same variable as both `in` and `inout` (both orders)
+        let alias_in_inout = r#"
+            struct Box { w: Int }
+            fn add_from(in src: Box, inout dst: Box) -> Void r [] w [] {
+                dst.w += src.w;
+            }
+            fn add_rev(inout dst: Box, in src: Box) -> Void r [] w [] {
+                dst.w += src.w;
+            }
+            fn main() -> Int r [] w [] {
+                let mut x = Box { w: 5 };
+                add_from(x, x);
+                add_rev(x, x);
+                return x.w;
+            }
+        "#;
+        let errs =
+            audit_in_memory("game/ref_bad.aware", &parse(alias_in_inout), None, &[]).unwrap_err();
+        assert!(
+            errs.iter()
+                .filter(|e| e.message.contains("both 'in' and 'inout'"))
+                .count()
+                >= 2,
+            "expected in+inout aliasing errors for both orders, got: {errs:?}"
+        );
+
+        // 7. Reject `in` / `inout` on primitive types
+        let bad_prim = r#"
+            fn bump(inout x: Int) -> Void r [] w [] {
+                x += 1;
+            }
+            fn main() -> Int r [] w [] {
+                let mut v = 1;
+                bump(v);
+                return v;
+            }
+        "#;
+        let errs = audit_in_memory("game/ref_bad.aware", &parse(bad_prim), None, &[]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("'inout' parameter 'x' must have a value struct or fixed-size array type")
+            }),
+            "expected primitive inout type error, got: {errs:?}"
         );
     }
 }

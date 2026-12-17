@@ -7,7 +7,7 @@ use std::process::{self, Command};
 
 use crate::parser::{
     ArrayLen, AssignOp, BinaryOp, Block, ComponentDecl, ConstDecl, ElseBranch, EnumDecl, Expr,
-    ExternFnDecl, FnDecl, Item, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    ExternFnDecl, FnDecl, Item, ParamMode, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,12 +638,14 @@ struct CGenerator<'a> {
     enum_variants: HashMap<(String, String), Option<Type>>,
     fn_return_types: HashMap<String, Type>,
     fn_param_types: HashMap<String, Vec<Type>>,
+    fn_param_modes: HashMap<String, Vec<ParamMode>>,
     list_elem_types: Vec<Type>,
     array_types: Vec<(Type, usize)>,
     fixed_str_caps: Vec<usize>,
 
     /// Per-function state during body emission.
     var_scopes: Vec<HashMap<String, Type>>,
+    ref_params: HashMap<String, ParamMode>,
     current_fn_return_type: Type,
     active_try_frames: Vec<ActiveTryFrame>,
     loop_try_depth_stack: Vec<usize>,
@@ -688,6 +690,7 @@ impl<'a> CGenerator<'a> {
         let mut enum_variants = HashMap::new();
         let mut fn_return_types = HashMap::new();
         let mut fn_param_types = HashMap::new();
+        let mut fn_param_modes = HashMap::new();
 
         // Collect from bridge modules first.
         for (_, bprog) in bridge_modules {
@@ -746,6 +749,10 @@ impl<'a> CGenerator<'a> {
                                 e.name.clone(),
                                 e.params.iter().map(|p| p.ty.clone()).collect(),
                             );
+                            fn_param_modes.insert(
+                                e.name.clone(),
+                                e.params.iter().map(|p| p.mode).collect(),
+                            );
                             extern_fns.push(e);
                         }
                     }
@@ -755,6 +762,10 @@ impl<'a> CGenerator<'a> {
                             fn_param_types.insert(
                                 f.name.clone(),
                                 f.params.iter().map(|p| p.ty.clone()).collect(),
+                            );
+                            fn_param_modes.insert(
+                                f.name.clone(),
+                                f.params.iter().map(|p| p.mode).collect(),
                             );
                             bridge_fns.push(f);
                         }
@@ -819,6 +830,10 @@ impl<'a> CGenerator<'a> {
                             e.name.clone(),
                             e.params.iter().map(|p| p.ty.clone()).collect(),
                         );
+                        fn_param_modes.insert(
+                            e.name.clone(),
+                            e.params.iter().map(|p| p.mode).collect(),
+                        );
                         extern_fns.push(e);
                     }
                 }
@@ -828,6 +843,10 @@ impl<'a> CGenerator<'a> {
                         fn_param_types.insert(
                             f.name.clone(),
                             f.params.iter().map(|p| p.ty.clone()).collect(),
+                        );
+                        fn_param_modes.insert(
+                            f.name.clone(),
+                            f.params.iter().map(|p| p.mode).collect(),
                         );
                         core_fns.push(f);
                     }
@@ -879,10 +898,12 @@ impl<'a> CGenerator<'a> {
             enum_variants,
             fn_return_types,
             fn_param_types,
+            fn_param_modes,
             list_elem_types,
             array_types: Vec::new(),
             fixed_str_caps: Vec::new(),
             var_scopes: Vec::new(),
+            ref_params: HashMap::new(),
             current_fn_return_type: Type::Void,
             active_try_frames: Vec::new(),
             loop_try_depth_stack: Vec::new(),
@@ -3193,6 +3214,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             .cloned()
             .unwrap_or_else(|| self.source_file.clone());
         self.var_scopes.clear();
+        self.ref_params.clear();
         self.current_fn_return_type = self.resolve_type(&f.return_type);
         self.active_try_frames.clear();
         self.loop_try_depth_stack.clear();
@@ -3203,6 +3225,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         let mut root = HashMap::new();
         for p in &f.params {
             root.insert(p.name.clone(), self.resolve_type(&p.ty));
+            if p.mode != ParamMode::Value {
+                self.ref_params.insert(p.name.clone(), p.mode);
+            }
         }
         self.var_scopes.push(root);
 
@@ -3213,6 +3238,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         self.indent = 0;
 
         self.var_scopes.clear();
+        self.ref_params.clear();
         self.out.push_str("}\n\n");
         Ok(())
     }
@@ -3945,7 +3971,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             Expr::BoolLit(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
             Expr::StringLit(s, _) => Ok(format!("aware_str(\"{}\")", escape_c_string(s))),
             Expr::Ident(name, _) => {
-                if self.lookup_local_var_type(name).is_some() {
+                if self.param_ref_mode(name).is_some() {
+                    Ok(format!("(*aware_v_{name})"))
+                } else if self.lookup_local_var_type(name).is_some() {
                     Ok(format!("aware_v_{name}"))
                 } else if self.const_types.contains_key(name) {
                     Ok(format!("aware_c_{name}"))
@@ -4358,16 +4386,52 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                         }
                     }
                     let mut arg_strs = Vec::with_capacity(args.len());
+                    let param_modes = self.fn_param_modes.get(name);
                     if let Some(param_tys) = self.fn_param_types.get(name) {
                         for (idx, arg) in args.iter().enumerate() {
+                            let mode = param_modes
+                                .and_then(|ms| ms.get(idx).copied())
+                                .unwrap_or(ParamMode::Value);
                             if let Some(pty) = param_tys.get(idx) {
                                 let resolved_pty = self.resolve_type(pty);
-                                arg_strs.push(self.emit_expr_as_type(
-                                    arg,
-                                    &resolved_pty,
-                                    &format!("{name}(arg{idx})"),
-                                    arg.span().line,
-                                )?);
+                                match mode {
+                                    ParamMode::Value => {
+                                        arg_strs.push(self.emit_expr_as_type(
+                                            arg,
+                                            &resolved_pty,
+                                            &format!("{name}(arg{idx})"),
+                                            arg.span().line,
+                                        )?);
+                                    }
+                                    ParamMode::In | ParamMode::InOut => {
+                                        if let Expr::Ident(aname, _) = arg {
+                                            if self.param_ref_mode(aname).is_some() {
+                                                arg_strs.push(format!("aware_v_{aname}"));
+                                                continue;
+                                            }
+                                        }
+                                        if matches!(
+                                            arg,
+                                            Expr::Ident(_, _)
+                                                | Expr::FieldAccess { .. }
+                                                | Expr::Index { .. }
+                                        ) {
+                                            let lval = self.emit_expr(arg)?;
+                                            arg_strs.push(format!("&({lval})"));
+                                        } else {
+                                            let c_ty = self.c_type(&resolved_pty);
+                                            let rval = self.emit_expr_as_type(
+                                                arg,
+                                                &resolved_pty,
+                                                &format!("{name}(arg{idx})"),
+                                                arg.span().line,
+                                            )?;
+                                            arg_strs.push(format!(
+                                                "&((const {c_ty}[]){{ {rval} }}[0])"
+                                            ));
+                                        }
+                                    }
+                                }
                             } else {
                                 arg_strs.push(self.emit_expr(arg)?);
                             }
@@ -4493,6 +4557,9 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                             ));
                         }
                         if self.struct_names.contains(ty_name) {
+                            if self.param_ref_mode(name).is_some() {
+                                return Ok(format!("aware_v_{name}->f_{field}"));
+                            }
                             return Ok(format!("aware_v_{name}.f_{field}"));
                         }
                         if self.soa_names.contains(ty_name) {
@@ -4773,13 +4840,26 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         }
     }
 
+    fn param_ref_mode(&self, name: &str) -> Option<ParamMode> {
+        for scope in self.var_scopes.iter().skip(1) {
+            if scope.contains_key(name) {
+                return None;
+            }
+        }
+        self.ref_params.get(name).copied()
+    }
+
     fn format_c_params(&self, params: &[crate::parser::Param]) -> String {
         if params.is_empty() {
             return "void".to_string();
         }
         params
             .iter()
-            .map(|p| format!("{} aware_v_{}", self.c_type(&p.ty), p.name))
+            .map(|p| match p.mode {
+                ParamMode::Value => format!("{} aware_v_{}", self.c_type(&p.ty), p.name),
+                ParamMode::In => format!("const {} *aware_v_{}", self.c_type(&p.ty), p.name),
+                ParamMode::InOut => format!("{} *aware_v_{}", self.c_type(&p.ty), p.name),
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -8047,6 +8127,129 @@ mod tests {
         assert!(
             stderr.contains("game/synth.aware:11") && !stderr.contains("main.aware"),
             "expected runtime crash to report actual imported file 'game/synth.aware:11', got:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn compiles_and_executes_in_and_inout_large_struct_and_array_params_zero_warnings() {
+        let src = r#"
+            const BIG_N: Int = 256;
+
+            struct Mesh {
+                xs: [Float; BIG_N],
+                count: Int,
+            }
+
+            struct FrameBuf {
+                tris: [Int; BIG_N],
+                drawn: Int,
+            }
+
+            fn project_tri(in mesh: Mesh, idx: Int) -> Int r [] w [] {
+                return (mesh.xs[idx] as Int) + mesh.count;
+            }
+
+            fn fill_slot(inout slots: [Int; BIG_N], idx: Int, val: Int) -> Void r [] w [] {
+                slots[idx] = val;
+            }
+
+            fn build_frame(in mesh: Mesh, inout frame: FrameBuf) -> Void r [] w [] {
+                for i in 0..4 {
+                    let p = project_tri(mesh, i);
+                    fill_slot(frame.tris, i, p);
+                    frame.drawn += 1;
+                }
+            }
+
+            fn main() -> Int r [] w [OsConsole] {
+                let mut mesh = Mesh { xs: [0.0; BIG_N], count: 100 };
+                mesh.xs[0] = 10.0;
+                mesh.xs[1] = 20.0;
+                mesh.xs[2] = 30.0;
+                mesh.xs[3] = 40.0;
+
+                let mut frame = FrameBuf { tris: [0; BIG_N], drawn: 0 };
+                build_frame(mesh, frame);
+
+                let sum = frame.tris[0] + frame.tris[1] + frame.tris[2] + frame.tris[3];
+                os_log("drawn", frame.drawn);
+                os_log("sum", sum);
+                return 0;
+            }
+        "#;
+
+        let program = parse(src);
+        let (lock, bridge) = bridge_fixture();
+        audit_in_memory("ref_params.aware", &program, Some(&lock), &bridge)
+            .expect("in/inout large struct & array program should pass Stage 3");
+        let c_code = generate_c_with_file(
+            "ref_params.aware",
+            &program,
+            &bridge,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("Stage 4 codegen should succeed");
+
+        // Verify C11 emits `const T *` for `in` and `T *` for `inout` (zero value copies!)
+        assert!(
+            c_code.contains("const AwareStruct_Mesh *aware_v_mesh"),
+            "expected const pointer param for 'in mesh', got:\n{c_code}"
+        );
+        assert!(
+            c_code.contains("AwareStruct_FrameBuf *aware_v_frame"),
+            "expected mutable pointer param for 'inout frame', got:\n{c_code}"
+        );
+        assert!(
+            c_code.contains("AwareArray_Int_256 *aware_v_slots"),
+            "expected mutable pointer param for 'inout slots', got:\n{c_code}"
+        );
+
+        let bin_path = std::env::temp_dir().join(format!(
+            "awarec_ref_params_{}",
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            extra_link_flags: vec!["-Werror".to_string()],
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("in/inout generated C11 must compile with zero warnings (-Werror)");
+
+        let run_out = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            run_out.status.success(),
+            "binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(stdout.contains("[aware] drawn: 4"), "got:\n{stdout}");
+        // (10+100) + (20+100) + (30+100) + (40+100) = 500
+        assert!(stdout.contains("[aware] sum: 500"), "got:\n{stdout}");
+    }
+
+    #[test]
+    fn sdl3_bridge_caches_blend_mode_state() {
+        let bridge_c = include_str!("../os_bridge/sdl3_bridge.c");
+        assert!(bridge_c.contains("static SDL_BlendMode g_blend_mode"));
+        assert!(bridge_c.contains("set_blend_mode_cached("));
+        let tri_start = bridge_c
+            .find("void aware_sdl_display_draw_filled_triangle(")
+            .expect("aware_sdl_display_draw_filled_triangle should exist");
+        let tri_end = bridge_c[tri_start..]
+            .find("int64_t aware_sdl_display_load_bmp(")
+            .expect("load_bmp should follow");
+        let tri_body = &bridge_c[tri_start..tri_start + tri_end];
+        assert!(
+            tri_body.contains("set_blend_mode_cached(")
+                && !tri_body.contains("SDL_SetRenderDrawBlendMode("),
+            "display_draw_filled_triangle must use cached blend mode helper:\n{tri_body}"
         );
     }
 }
