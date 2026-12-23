@@ -107,6 +107,42 @@ pub fn generate_c_with_files(
     Ok(cg.out)
 }
 
+/// Hardware 3D graphics backend selected for `os_bridge/gfx3d.aware`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gfx3dBackend {
+    #[default]
+    OpenGl,
+    Vulkan,
+}
+
+impl Gfx3dBackend {
+    pub fn parse(value: &str) -> Result<Self, CodegenError> {
+        match value.to_ascii_lowercase().as_str() {
+            "opengl" | "gl" => Ok(Gfx3dBackend::OpenGl),
+            "vulkan" | "vk" => Ok(Gfx3dBackend::Vulkan),
+            other => Err(CodegenError {
+                message: format!(
+                    "unsupported --gfx3d backend '{other}' (expected 'opengl' or 'vulkan')"
+                ),
+            }),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Gfx3dBackend::OpenGl => "OpenGL 4.6 Core",
+            Gfx3dBackend::Vulkan => "Vulkan 1.4",
+        }
+    }
+
+    pub fn bridge_c_filename(self) -> &'static str {
+        match self {
+            Gfx3dBackend::OpenGl => "gfx3d_gl_bridge.c",
+            Gfx3dBackend::Vulkan => "gfx3d_vk_bridge.c",
+        }
+    }
+}
+
 /// Additional native build inputs and linker options for Stage 4 C11 linking.
 #[derive(Debug, Clone, Default)]
 pub struct BuildOptions {
@@ -115,6 +151,7 @@ pub struct BuildOptions {
     pub extra_link_flags: Vec<String>,
     pub requires_sdl3: bool,
     pub requires_gfx3d: bool,
+    pub gfx3d_backend: Gfx3dBackend,
     pub sdl3_dll_path: Option<PathBuf>,
 }
 
@@ -202,17 +239,19 @@ pub fn program_uses_sdl3(
     used
 }
 
-/// Checks whether a program requires the 3D OpenGL bridge (`os_bridge/gfx3d.aware`) and `-lGL`.
+/// Checks whether a program requires the 3D graphics bridge (`os_bridge/gfx3d.aware`).
 pub fn program_uses_gfx3d(
     program: &Program,
     imported_files: &[String],
     bridge_modules: &[(String, Program)],
     extra_link_flags: &[String],
 ) -> bool {
-    if extra_link_flags
-        .iter()
-        .any(|f| f == "-lGL" || f.eq_ignore_ascii_case("-lopengl32"))
-    {
+    if extra_link_flags.iter().any(|f| {
+        f == "-lGL"
+            || f.eq_ignore_ascii_case("-lopengl32")
+            || f == "-lvulkan"
+            || f.eq_ignore_ascii_case("-lvulkan-1")
+    }) {
         return true;
     }
     if imported_files.iter().any(|p| p == "os_bridge/gfx3d.aware") {
@@ -389,10 +428,12 @@ pub fn compile_c_to_binary_with_options(
     let cc = find_c_compiler(target)?;
 
     let needs_gfx3d = options.requires_gfx3d
-        || options
-            .extra_link_flags
-            .iter()
-            .any(|f| f == "-lGL" || f.eq_ignore_ascii_case("-lopengl32"));
+        || options.extra_link_flags.iter().any(|f| {
+            f == "-lGL"
+                || f.eq_ignore_ascii_case("-lopengl32")
+                || f == "-lvulkan"
+                || f.eq_ignore_ascii_case("-lvulkan-1")
+        });
     let needs_sdl3 = options.requires_sdl3
         || needs_gfx3d
         || options
@@ -401,6 +442,16 @@ pub fn compile_c_to_binary_with_options(
             .any(|f| f == "-lSDL3" || f.eq_ignore_ascii_case("-lsdl3"));
     let sdl3_pkg_flags = if needs_sdl3 {
         check_sdl3_available(
+            &cc,
+            target,
+            &options.extra_include_dirs,
+            &options.extra_link_flags,
+        )?
+    } else {
+        Vec::new()
+    };
+    let vulkan_pkg_flags = if needs_gfx3d && options.gfx3d_backend == Gfx3dBackend::Vulkan {
+        check_vulkan_available(
             &cc,
             target,
             &options.extra_include_dirs,
@@ -462,7 +513,11 @@ pub fn compile_c_to_binary_with_options(
     // Separate compile flags (-I, -D, etc.) before sources and link flags after sources.
     let mut pre_flags: Vec<String> = Vec::new();
     let mut post_flags: Vec<String> = Vec::new();
-    for flag in sdl3_pkg_flags.iter().chain(options.extra_link_flags.iter()) {
+    for flag in sdl3_pkg_flags
+        .iter()
+        .chain(vulkan_pkg_flags.iter())
+        .chain(options.extra_link_flags.iter())
+    {
         if flag.starts_with("-I") || flag.starts_with("-D") || flag == "-nostdinc" {
             if !pre_flags.contains(flag) {
                 pre_flags.push(flag.clone());
@@ -479,15 +534,17 @@ pub fn compile_c_to_binary_with_options(
         post_flags.push("-lSDL3".to_string());
     }
     if needs_gfx3d {
-        let gl_flag = match target {
-            TargetPlatform::LinuxX86_64 => "-lGL",
-            TargetPlatform::WindowsX86_64 => "-lopengl32",
+        let gfx_flag = match (options.gfx3d_backend, target) {
+            (Gfx3dBackend::OpenGl, TargetPlatform::LinuxX86_64) => "-lGL",
+            (Gfx3dBackend::OpenGl, TargetPlatform::WindowsX86_64) => "-lopengl32",
+            (Gfx3dBackend::Vulkan, TargetPlatform::LinuxX86_64) => "-lvulkan",
+            (Gfx3dBackend::Vulkan, TargetPlatform::WindowsX86_64) => "-lvulkan-1",
         };
         if !post_flags
             .iter()
-            .any(|f| f == gl_flag || f.eq_ignore_ascii_case(gl_flag))
+            .any(|f| f == gfx_flag || f.eq_ignore_ascii_case(gfx_flag))
         {
-            post_flags.push(gl_flag.to_string());
+            post_flags.push(gfx_flag.to_string());
         }
     }
     if needs_sdl3
@@ -638,6 +695,90 @@ fn missing_sdl3_error(target: TargetPlatform) -> CodegenError {
         }
         TargetPlatform::WindowsX86_64 => {
             "Missing SDL3 development library for Windows cross-compilation: install MinGW SDL3 development headers/libs and pass `-I<include_dir> -L<lib_dir> -lSDL3`"
+        }
+    };
+    CodegenError {
+        message: msg.to_string(),
+    }
+}
+
+/// Pre-flight check confirming Vulkan headers (`<vulkan/vulkan.h>`) and linkable
+/// `libvulkan` exist when compiling with `--gfx3d=vulkan`.
+pub fn check_vulkan_available(
+    cc: &str,
+    target: TargetPlatform,
+    include_dirs: &[PathBuf],
+    extra_flags: &[String],
+) -> Result<Vec<String>, CodegenError> {
+    let mut pkg_flags: Vec<String> = Vec::new();
+    if target == TargetPlatform::LinuxX86_64 && !extra_flags.iter().any(|f| f == "-nostdinc") {
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--cflags", "--libs", "vulkan"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                pkg_flags.extend(text.split_whitespace().map(ToString::to_string));
+            }
+        }
+    }
+
+    static VK_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = process::id();
+    let seq = VK_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe_c = env::temp_dir().join(format!("awarec_vulkan_probe_{pid}_{seq}.c"));
+    let probe_out = env::temp_dir().join(format!("awarec_vulkan_probe_{pid}_{seq}.out"));
+    let probe_src = "#include <vulkan/vulkan.h>\nint main(void) { uint32_t v = 0; (void)vkEnumerateInstanceVersion(&v); return 0; }\n";
+    fs::write(&probe_c, probe_src).map_err(|err| CodegenError {
+        message: format!("failed to write Vulkan dependency probe: {err}"),
+    })?;
+
+    let vk_flag = match target {
+        TargetPlatform::LinuxX86_64 => "-lvulkan",
+        TargetPlatform::WindowsX86_64 => "-lvulkan-1",
+    };
+
+    let mut cmd = Command::new(cc);
+    cmd.arg("-std=c11");
+    for inc in include_dirs {
+        cmd.arg("-I").arg(inc);
+    }
+    let mut link_tail: Vec<String> = Vec::new();
+    for flag in pkg_flags.iter().chain(extra_flags.iter()) {
+        if flag.starts_with("-I") || flag.starts_with("-D") || flag == "-nostdinc" {
+            cmd.arg(flag);
+        } else if flag != "-mwindows" {
+            link_tail.push(flag.clone());
+        }
+    }
+    cmd.arg(&probe_c).arg("-o").arg(&probe_out);
+    for f in &link_tail {
+        cmd.arg(f);
+    }
+    if !link_tail
+        .iter()
+        .any(|f| f == vk_flag || f.eq_ignore_ascii_case(vk_flag))
+    {
+        cmd.arg(vk_flag);
+    }
+
+    let probe_res = cmd.output();
+    let _ = fs::remove_file(&probe_c);
+    let _ = fs::remove_file(&probe_out);
+
+    match probe_res {
+        Ok(out) if out.status.success() => Ok(pkg_flags),
+        _ => Err(missing_vulkan_error(target)),
+    }
+}
+
+fn missing_vulkan_error(target: TargetPlatform) -> CodegenError {
+    let msg = match target {
+        TargetPlatform::LinuxX86_64 => {
+            "Missing Vulkan development library: install `vulkan-headers` and `vulkan-loader-devel` on Fedora (`sudo dnf install vulkan-headers vulkan-loader-devel`) or `libvulkan-dev` on Debian/Ubuntu (`sudo apt install libvulkan-dev`)"
+        }
+        TargetPlatform::WindowsX86_64 => {
+            "Missing Vulkan development library for Windows cross-compilation: install Vulkan SDK headers/libs and pass `-I<include_dir> -L<lib_dir> -lvulkan-1`"
         }
     };
     CodegenError {
@@ -10588,5 +10729,207 @@ mod tests {
             stdout.contains("[aware] OpenGL 4.6 Core: 15"),
             "expected backend name 'OpenGL 4.6 Core', got:\n{stdout}"
         );
+    }
+
+    #[test]
+    fn gfx3d_backend_flag_parsing() {
+        assert_eq!(Gfx3dBackend::default(), Gfx3dBackend::OpenGl);
+        assert_eq!(Gfx3dBackend::parse("opengl").unwrap(), Gfx3dBackend::OpenGl);
+        assert_eq!(Gfx3dBackend::parse("GL").unwrap(), Gfx3dBackend::OpenGl);
+        assert_eq!(Gfx3dBackend::parse("vulkan").unwrap(), Gfx3dBackend::Vulkan);
+        assert_eq!(Gfx3dBackend::parse("VK").unwrap(), Gfx3dBackend::Vulkan);
+        assert!(Gfx3dBackend::parse("dx12").is_err());
+        assert_eq!(Gfx3dBackend::OpenGl.bridge_c_filename(), "gfx3d_gl_bridge.c");
+        assert_eq!(Gfx3dBackend::Vulkan.bridge_c_filename(), "gfx3d_vk_bridge.c");
+    }
+
+    #[test]
+    fn gfx3d_vulkan14_bridge_compiles_pedantic_zero_warnings_and_smoke_tests() {
+        let Ok(cc) = find_c_compiler(TargetPlatform::LinuxX86_64) else {
+            return;
+        };
+        if check_sdl3_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[],
+            &["-lSDL3".to_string()],
+        )
+        .is_err()
+        {
+            return;
+        }
+        if check_vulkan_available(
+            &cc,
+            TargetPlatform::LinuxX86_64,
+            &[],
+            &["-lvulkan".to_string()],
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_gfx3d_vk14_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(
+            dir.join("os_bridge/io.aware"),
+            include_str!("../os_bridge/io.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/fs.aware"),
+            include_str!("../os_bridge/fs.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/proc.aware"),
+            include_str!("../os_bridge/proc.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/sdl3.aware"),
+            include_str!("../os_bridge/sdl3.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d.aware"),
+            include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_vk_bridge.h"),
+            include_str!("../os_bridge/gfx3d_vk_bridge.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_vk_bridge.c"),
+            include_str!("../os_bridge/gfx3d_vk_bridge.c"),
+        )
+        .unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        let main_path = dir.join("main.aware");
+        let src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [Display, Input, Time] w [Display, OsConsole] {
+                let backend = gfx3d_backend_name();
+                os_log(backend, backend.len());
+                let ok = gfx3d_open("Aware Vulkan 1.4 Smoke", 320, 200);
+                if (ok == 0) {
+                    os_log("vk_context_unavailable", 0);
+                    return 0;
+                }
+                let ver = gfx3d_version_string();
+                os_log(ver, ver.len());
+
+                let verts = [
+                    0.0,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.3, 0.2,
+                   -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.3,
+                    0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.4, 1.0
+                ];
+                let idx = [0, 1, 2];
+                let model = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0
+                ];
+                let mesh = gfx3d_mesh_create(verts, idx);
+                gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
+                gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
+
+                let dt = gfx3d_time_delta();
+                let quit = gfx3d_poll_event();
+                if (quit == 0 && mesh >= 0) {
+                    gfx3d_begin_frame(0.05, 0.08, 0.12);
+                    gfx3d_draw_mesh(mesh, model);
+                    gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
+                    // Trigger invalid handle diagnostic loudly on stderr
+                    gfx3d_draw_mesh(999, model);
+                    gfx3d_end_frame();
+                    os_log("vk_frame_rendered", 1);
+                }
+                gfx3d_mesh_destroy(-1);
+                gfx3d_mesh_destroy(mesh);
+                gfx3d_close();
+                return 0;
+            }
+        "#;
+        fs::write(&main_path, src).unwrap();
+
+        let audited = crate::audit::audit_project_file(&main_path, &parse(src))
+            .expect("gfx3d Vulkan 1.4 program should pass Stage 3");
+        assert!(
+            program_uses_gfx3d(
+                &audited.merged_program,
+                &audited.imported_files,
+                &audited.bridge_modules,
+                &[],
+            ),
+            "program_uses_gfx3d must detect os_bridge/gfx3d.aware automatically"
+        );
+
+        let c_code = generate_c_with_file(
+            "main.aware",
+            &audited.merged_program,
+            &audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("gfx3d C11 codegen should succeed");
+
+        let bin_path = dir.join("gfx3d_vk_smoke");
+        // Zero manual `-lvulkan` or `-lSDL3` flags: auto-linked via `requires_gfx3d` + `Gfx3dBackend::Vulkan`.
+        let opts = BuildOptions {
+            extra_c_sources: vec![dir.join("os_bridge/gfx3d_vk_bridge.c")],
+            extra_include_dirs: vec![dir.join("os_bridge")],
+            extra_link_flags: vec!["-Werror".to_string(), "-pedantic".to_string()],
+            requires_gfx3d: true,
+            gfx3d_backend: Gfx3dBackend::Vulkan,
+            ..Default::default()
+        };
+        compile_c_to_binary_with_options(
+            &c_code,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &opts,
+        )
+        .expect("gfx3d Vulkan 1.4 bridge must compile and link cleanly with -Werror -pedantic");
+
+        let run_out = Command::new(&bin_path)
+            .env("SDL_VIDEODRIVER", "dummy")
+            .output()
+            .expect("failed to run gfx3d Vulkan smoke binary");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            run_out.status.success(),
+            "gfx3d Vulkan smoke binary failed: stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            stdout.contains("[aware] Vulkan 1.4: 10"),
+            "expected backend name 'Vulkan 1.4', got:\n{stdout}"
+        );
+        if stdout.contains("[aware] vk_frame_rendered: 1") {
+            assert!(
+                stdout.contains("[aware] Vulkan "),
+                "expected Vulkan version string in stdout, got:\n{stdout}"
+            );
+            assert!(
+                stderr.contains("invalid mesh handle 999"),
+                "expected invalid mesh handle 999 diagnostic on stderr, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_mesh_destroy invalid mesh handle -1"),
+                "expected invalid mesh handle -1 diagnostic on stderr, got:\n{stderr}"
+            );
+        }
     }
 }

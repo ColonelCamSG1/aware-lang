@@ -46,9 +46,12 @@ fn cli_help_flags_print_usage_and_exit_zero() {
         assert!(
             stdout.contains("Usage:")
                 && stdout.contains("awarec --help | -h")
+                && stdout.contains("--gfx3d")
+                && stdout.contains("gfx3d_vk_bridge.c")
+                && stdout.contains("-lvulkan")
                 && stdout.contains("os_bridge/sdl3_bridge.c")
                 && stdout.contains("-lSDL3"),
-            "expected usage text and SDL3 auto-link note on stdout for '{flag}', got:\n{stdout}"
+            "expected usage text and SDL3/gfx3d auto-link notes on stdout for '{flag}', got:\n{stdout}"
         );
         assert!(
             out.stderr.is_empty(),

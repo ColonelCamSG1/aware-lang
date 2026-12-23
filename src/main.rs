@@ -11,7 +11,8 @@ use std::process;
 use audit::{audit_project_file, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c_with_files, program_uses_gfx3d, program_uses_sdl3, BuildOptions, TargetPlatform,
+    generate_c_with_files, program_uses_gfx3d, program_uses_sdl3, BuildOptions, Gfx3dBackend,
+    TargetPlatform,
 };
 use lexer::Lexer;
 use parser::{Item, Parser};
@@ -25,6 +26,8 @@ const EMBED_SDL3_BRIDGE_C: &str = include_str!("../os_bridge/sdl3_bridge.c");
 const EMBED_GFX3D_AWARE: &str = include_str!("../os_bridge/gfx3d.aware");
 const EMBED_GFX3D_GL_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_gl_bridge.h");
 const EMBED_GFX3D_GL_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_gl_bridge.c");
+const EMBED_GFX3D_VK_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_vk_bridge.h");
+const EMBED_GFX3D_VK_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_vk_bridge.c");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
 const EMBED_GEMINI_MD: &str = include_str!("../GEMINI.md");
 
@@ -220,6 +223,8 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("os_bridge/gfx3d.aware", EMBED_GFX3D_AWARE),
         ("os_bridge/gfx3d_gl_bridge.h", EMBED_GFX3D_GL_BRIDGE_H),
         ("os_bridge/gfx3d_gl_bridge.c", EMBED_GFX3D_GL_BRIDGE_C),
+        ("os_bridge/gfx3d_vk_bridge.h", EMBED_GFX3D_VK_BRIDGE_H),
+        ("os_bridge/gfx3d_vk_bridge.c", EMBED_GFX3D_VK_BRIDGE_C),
         ("bridge.lock", EMBED_BRIDGE_LOCK),
         ("GEMINI.md", EMBED_GEMINI_MD),
         ("main.aware", TEMPLATE_MAIN_AWARE),
@@ -266,6 +271,7 @@ fn compile_command(args: &[String]) {
     let mut show_ast = false;
     let mut emit_c = false;
     let mut target = TargetPlatform::LinuxX86_64;
+    let mut gfx3d_backend = Gfx3dBackend::OpenGl;
     let mut output_path: Option<PathBuf> = None;
     let mut file_path: Option<String> = None;
     let mut extra_link_flags: Vec<String> = Vec::new();
@@ -316,6 +322,31 @@ fn compile_command(args: &[String]) {
                 let val = &arg["--target=".len()..];
                 target = match TargetPlatform::parse(val) {
                     Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("awarec: {err}");
+                        process::exit(1);
+                    }
+                };
+            }
+            "--gfx3d" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("awarec: '--gfx3d' requires a backend ('opengl' or 'vulkan')");
+                    print_usage();
+                    process::exit(1);
+                }
+                gfx3d_backend = match Gfx3dBackend::parse(&args[idx]) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("awarec: {err}");
+                        process::exit(1);
+                    }
+                };
+            }
+            _ if arg.starts_with("--gfx3d=") => {
+                let val = &arg["--gfx3d=".len()..];
+                gfx3d_backend = match Gfx3dBackend::parse(val) {
+                    Ok(b) => b,
                     Err(err) => {
                         eprintln!("awarec: {err}");
                         process::exit(1);
@@ -516,16 +547,61 @@ fn compile_command(args: &[String]) {
             }
         }
     }
+    let mut temp_gfx3d_dir: Option<PathBuf> = None;
     if requires_gfx3d {
+        let bridge_file = gfx3d_backend.bridge_c_filename();
+        let mut found_on_disk = false;
         if let Some(root) = &audited.project_root {
-            let gfx_c = root.join("os_bridge").join("gfx3d_gl_bridge.c");
-            if gfx_c.is_file() && !extra_c_sources.contains(&gfx_c) {
-                extra_c_sources.push(gfx_c);
+            let gfx_c = root.join("os_bridge").join(bridge_file);
+            if gfx_c.is_file() {
+                if !extra_c_sources.contains(&gfx_c) {
+                    extra_c_sources.push(gfx_c);
+                }
+                found_on_disk = true;
             }
             let bridge_inc = root.join("os_bridge");
             if bridge_inc.is_dir() && !extra_include_dirs.contains(&bridge_inc) {
                 extra_include_dirs.push(bridge_inc);
             }
+        }
+        let user_supplied_bridge = extra_c_sources.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == bridge_file)
+        });
+        if !found_on_disk && !user_supplied_bridge {
+            // Fallback for pre-v0.20.0 projects that haven't scaffolded the selected backend yet:
+            // materialize the embedded bridge header + C source into a temporary directory.
+            let tmp_dir = env::temp_dir().join(format!("awarec_gfx3d_bridge_{}", process::id()));
+            if let Err(err) = fs::create_dir_all(&tmp_dir) {
+                eprintln!(
+                    "awarec: failed to prepare embedded {bridge_file} in '{}': {err}",
+                    tmp_dir.display()
+                );
+                process::exit(1);
+            }
+            let (h_name, h_src, c_src) = match gfx3d_backend {
+                Gfx3dBackend::OpenGl => (
+                    "gfx3d_gl_bridge.h",
+                    EMBED_GFX3D_GL_BRIDGE_H,
+                    EMBED_GFX3D_GL_BRIDGE_C,
+                ),
+                Gfx3dBackend::Vulkan => (
+                    "gfx3d_vk_bridge.h",
+                    EMBED_GFX3D_VK_BRIDGE_H,
+                    EMBED_GFX3D_VK_BRIDGE_C,
+                ),
+            };
+            let h_path = tmp_dir.join(h_name);
+            let c_path = tmp_dir.join(bridge_file);
+            if let Err(err) = fs::write(&h_path, h_src).and_then(|_| fs::write(&c_path, c_src)) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                eprintln!("awarec: failed to write embedded {bridge_file}: {err}");
+                process::exit(1);
+            }
+            extra_c_sources.push(c_path);
+            extra_include_dirs.push(tmp_dir.clone());
+            temp_gfx3d_dir = Some(tmp_dir);
         }
     }
 
@@ -535,19 +611,24 @@ fn compile_command(args: &[String]) {
         extra_link_flags,
         requires_sdl3: requires_sdl3 || requires_gfx3d,
         requires_gfx3d,
+        gfx3d_backend,
         sdl3_dll_path: None,
     };
     if (requires_sdl3 || requires_gfx3d) && target == TargetPlatform::WindowsX86_64 {
         configure_windows_sdl3_options(audited.project_root.as_deref(), &mut build_opts);
     }
 
-    let compiler_used = match compile_c_to_binary_with_options(
+    let compile_result = compile_c_to_binary_with_options(
         &c_source,
         &out_bin,
         c_out_path.as_deref(),
         target,
         &build_opts,
-    ) {
+    );
+    if let Some(tmp_dir) = temp_gfx3d_dir {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    let compiler_used = match compile_result {
         Ok(cc) => cc,
         Err(err) => {
             eprintln!("awarec: {err}");
@@ -581,6 +662,9 @@ fn compile_command(args: &[String]) {
             target.label()
         );
     }
+    if requires_gfx3d {
+        println!("  3D Backend:         {}", gfx3d_backend.label());
+    }
     if target == TargetPlatform::WindowsX86_64 && requires_sdl3 && build_opts.sdl3_dll_path.is_some()
     {
         let dll_dir = match out_bin.parent() {
@@ -601,11 +685,11 @@ fn usage_text() -> &'static str {
         "  awarec --help | -h\n",
         "  awarec init [dir] [--force]\n",
         "  awarec lock [dir]\n",
-        "  awarec <file.aware> [--target linux|windows] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]\n",
+        "  awarec <file.aware> [--target linux|windows] [--gfx3d opengl|vulkan] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]\n",
         "\n",
         "Notes:\n",
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
-        "  Importing \"os_bridge/gfx3d.aware\" automatically compiles os_bridge/gfx3d_gl_bridge.c and links -lGL (or -lopengl32 on Windows) plus -lSDL3.\n",
+        "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3).\n",
         "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )
 }
@@ -624,7 +708,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 13);
+        assert_eq!(report.written.len(), 15);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -639,6 +723,8 @@ mod tests {
             "os_bridge/gfx3d.aware",
             "os_bridge/gfx3d_gl_bridge.h",
             "os_bridge/gfx3d_gl_bridge.c",
+            "os_bridge/gfx3d_vk_bridge.h",
+            "os_bridge/gfx3d_vk_bridge.c",
             "os_bridge/win32/include/SDL3/SDL.h",
             "os_bridge/win32/lib/libSDL3.dll.a",
             "os_bridge/win32/bin/SDL3.dll",
@@ -656,12 +742,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 13);
+        assert_eq!(second.skipped.len(), 15);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 13);
+        assert_eq!(forced.written.len(), 15);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock

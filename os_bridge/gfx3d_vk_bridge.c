@@ -1,0 +1,2447 @@
+/* Aware Official 3D Graphics OS Bridge Implementation (Zone 1 — Vulkan 1.4 Backend)
+ *
+ * Implements the exact same `os_bridge/gfx3d.aware` contract as `gfx3d_gl_bridge.c`
+ * using:
+ *   - SDL3 windowing (`SDL_WINDOW_VULKAN`, `SDL_Vulkan_CreateSurface`) with automatic
+ *     `VK_EXT_headless_surface` fallback for headless software testing (e.g. lavapipe)
+ *   - Vulkan 1.4 (`VK_API_VERSION_1_4`) instance, physical/logical device, graphics +
+ *     present queues, swapchain, hardware depth buffer (`D32_SFLOAT` with fallback),
+ *     render pass, framebuffers, graphics pipeline, and 2-frames-in-flight sync
+ *   - Embedded precompiled SPIR-V bytecode matching the OpenGL GLSL 4.60 vertex/fragment
+ *     shaders (MVP transform, directional diffuse + ambient lighting, per-vertex RGB color)
+ *     with 128-byte push constants (zero runtime shader-compiler dependency)
+ *   - Fixed 512-slot mesh table (vertex + index buffers) with loud file:line diagnostics
+ *     and clean swapchain resize + deterministic `vkDeviceWaitIdle` teardown
+ */
+#include "gfx3d_vk_bridge.h"
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <vulkan/vulkan.h>
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef AWARE_PI
+#define AWARE_PI 3.14159265358979323846
+#endif
+
+#ifndef VK_API_VERSION_1_4
+#define VK_API_VERSION_1_4 VK_MAKE_API_VERSION(0, 1, 4, 0)
+#endif
+
+#define AWARE_GFX3D_MAX_MESHES 512
+#define AWARE_GFX3D_VERTEX_STRIDE 9 /* px, py, pz, nx, ny, nz, r, g, b */
+#define AWARE_VK_MAX_FRAMES_IN_FLIGHT 2
+#define AWARE_VK_MAX_SWAP_IMAGES 16
+
+/* 128-byte push constant layout (guaranteed minimum across all Vulkan devices). */
+typedef struct {
+    float mvp[16];        /* offset 0..64:   mat4 u_mvp */
+    float normal_col0[4]; /* offset 64..80:  xyz = model col 0, w = light_dir.x */
+    float normal_col1[4]; /* offset 80..96:  xyz = model col 1, w = light_dir.y */
+    float normal_col2[4]; /* offset 96..112: xyz = model col 2, w = light_dir.z */
+    float light_color[4]; /* offset 112..128: xyz = light_color.rgb, w = 0.0 */
+} AwareVkPushConstants;
+
+typedef struct {
+    bool active;
+    VkBuffer vbuf;
+    VkDeviceMemory vmem;
+    VkBuffer ibuf;
+    VkDeviceMemory imem;
+    uint32_t index_count;
+} AwareVkMeshSlot;
+
+/* Precompiled SPIR-V 1.3 bytecode (matches GLSL 4.60 Core vertex + fragment shaders). */
+static const uint32_t k_aware_vk_vert_spv[393] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x00000043u, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x000b000fu, 0x00000000u,
+    0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00000005u,
+    0x00000006u, 0x00000007u, 0x00000008u, 0x00040047u, 0x00000003u, 0x0000001eu,
+    0x00000000u, 0x00040047u, 0x00000004u, 0x0000001eu, 0x00000001u, 0x00040047u,
+    0x00000005u, 0x0000001eu, 0x00000002u, 0x00040047u, 0x00000006u, 0x0000000bu,
+    0x00000000u, 0x00040047u, 0x00000007u, 0x0000001eu, 0x00000000u, 0x00040047u,
+    0x00000008u, 0x0000001eu, 0x00000001u, 0x00030047u, 0x00000011u, 0x00000002u,
+    0x00040048u, 0x00000011u, 0x00000000u, 0x00000005u, 0x00050048u, 0x00000011u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000011u, 0x00000000u,
+    0x00000007u, 0x00000010u, 0x00050048u, 0x00000011u, 0x00000001u, 0x00000023u,
+    0x00000040u, 0x00050048u, 0x00000011u, 0x00000002u, 0x00000023u, 0x00000050u,
+    0x00050048u, 0x00000011u, 0x00000003u, 0x00000023u, 0x00000060u, 0x00050048u,
+    0x00000011u, 0x00000004u, 0x00000023u, 0x00000070u, 0x00020013u, 0x0000000au,
+    0x00030021u, 0x0000000bu, 0x0000000au, 0x00030016u, 0x0000000cu, 0x00000020u,
+    0x00040017u, 0x0000000du, 0x0000000cu, 0x00000003u, 0x00040017u, 0x0000000eu,
+    0x0000000cu, 0x00000004u, 0x00040018u, 0x0000000fu, 0x0000000eu, 0x00000004u,
+    0x00040015u, 0x00000010u, 0x00000020u, 0x00000000u, 0x0007001eu, 0x00000011u,
+    0x0000000fu, 0x0000000eu, 0x0000000eu, 0x0000000eu, 0x0000000eu, 0x00040020u,
+    0x00000012u, 0x00000001u, 0x0000000du, 0x00040020u, 0x00000013u, 0x00000003u,
+    0x0000000du, 0x00040020u, 0x00000014u, 0x00000003u, 0x0000000eu, 0x00040020u,
+    0x00000015u, 0x00000009u, 0x00000011u, 0x00040020u, 0x00000016u, 0x00000009u,
+    0x0000000fu, 0x00040020u, 0x00000017u, 0x00000009u, 0x0000000eu, 0x0004002bu,
+    0x0000000cu, 0x00000018u, 0x3f800000u, 0x0004002bu, 0x00000010u, 0x00000019u,
+    0x00000000u, 0x0004002bu, 0x00000010u, 0x0000001au, 0x00000001u, 0x0004002bu,
+    0x00000010u, 0x0000001bu, 0x00000002u, 0x0004002bu, 0x00000010u, 0x0000001cu,
+    0x00000003u, 0x0004003bu, 0x00000012u, 0x00000003u, 0x00000001u, 0x0004003bu,
+    0x00000012u, 0x00000004u, 0x00000001u, 0x0004003bu, 0x00000012u, 0x00000005u,
+    0x00000001u, 0x0004003bu, 0x00000014u, 0x00000006u, 0x00000003u, 0x0004003bu,
+    0x00000013u, 0x00000007u, 0x00000003u, 0x0004003bu, 0x00000013u, 0x00000008u,
+    0x00000003u, 0x0004003bu, 0x00000015u, 0x00000009u, 0x00000009u, 0x00050036u,
+    0x0000000au, 0x00000002u, 0x00000000u, 0x0000000bu, 0x000200f8u, 0x0000001du,
+    0x00050041u, 0x00000016u, 0x0000001eu, 0x00000009u, 0x00000019u, 0x0004003du,
+    0x0000000fu, 0x0000001fu, 0x0000001eu, 0x0004003du, 0x0000000du, 0x00000020u,
+    0x00000003u, 0x00050051u, 0x0000000cu, 0x00000021u, 0x00000020u, 0x00000000u,
+    0x00050051u, 0x0000000cu, 0x00000022u, 0x00000020u, 0x00000001u, 0x00050051u,
+    0x0000000cu, 0x00000023u, 0x00000020u, 0x00000002u, 0x00070050u, 0x0000000eu,
+    0x00000024u, 0x00000021u, 0x00000022u, 0x00000023u, 0x00000018u, 0x00050091u,
+    0x0000000eu, 0x00000025u, 0x0000001fu, 0x00000024u, 0x0003003eu, 0x00000006u,
+    0x00000025u, 0x0004003du, 0x0000000du, 0x00000026u, 0x00000004u, 0x00050051u,
+    0x0000000cu, 0x00000027u, 0x00000026u, 0x00000000u, 0x00050051u, 0x0000000cu,
+    0x00000028u, 0x00000026u, 0x00000001u, 0x00050051u, 0x0000000cu, 0x00000029u,
+    0x00000026u, 0x00000002u, 0x00050041u, 0x00000017u, 0x0000002au, 0x00000009u,
+    0x0000001au, 0x0004003du, 0x0000000eu, 0x0000002bu, 0x0000002au, 0x00050051u,
+    0x0000000cu, 0x0000002cu, 0x0000002bu, 0x00000000u, 0x00050051u, 0x0000000cu,
+    0x0000002du, 0x0000002bu, 0x00000001u, 0x00050051u, 0x0000000cu, 0x0000002eu,
+    0x0000002bu, 0x00000002u, 0x00060050u, 0x0000000du, 0x0000002fu, 0x0000002cu,
+    0x0000002du, 0x0000002eu, 0x0005008eu, 0x0000000du, 0x00000030u, 0x0000002fu,
+    0x00000027u, 0x00050041u, 0x00000017u, 0x00000031u, 0x00000009u, 0x0000001bu,
+    0x0004003du, 0x0000000eu, 0x00000032u, 0x00000031u, 0x00050051u, 0x0000000cu,
+    0x00000033u, 0x00000032u, 0x00000000u, 0x00050051u, 0x0000000cu, 0x00000034u,
+    0x00000032u, 0x00000001u, 0x00050051u, 0x0000000cu, 0x00000035u, 0x00000032u,
+    0x00000002u, 0x00060050u, 0x0000000du, 0x00000036u, 0x00000033u, 0x00000034u,
+    0x00000035u, 0x0005008eu, 0x0000000du, 0x00000037u, 0x00000036u, 0x00000028u,
+    0x00050041u, 0x00000017u, 0x00000038u, 0x00000009u, 0x0000001cu, 0x0004003du,
+    0x0000000eu, 0x00000039u, 0x00000038u, 0x00050051u, 0x0000000cu, 0x0000003au,
+    0x00000039u, 0x00000000u, 0x00050051u, 0x0000000cu, 0x0000003bu, 0x00000039u,
+    0x00000001u, 0x00050051u, 0x0000000cu, 0x0000003cu, 0x00000039u, 0x00000002u,
+    0x00060050u, 0x0000000du, 0x0000003du, 0x0000003au, 0x0000003bu, 0x0000003cu,
+    0x0005008eu, 0x0000000du, 0x0000003eu, 0x0000003du, 0x00000029u, 0x00050081u,
+    0x0000000du, 0x0000003fu, 0x00000030u, 0x00000037u, 0x00050081u, 0x0000000du,
+    0x00000040u, 0x0000003fu, 0x0000003eu, 0x0006000cu, 0x0000000du, 0x00000041u,
+    0x00000001u, 0x00000045u, 0x00000040u, 0x0003003eu, 0x00000007u, 0x00000041u,
+    0x0004003du, 0x0000000du, 0x00000042u, 0x00000005u, 0x0003003eu, 0x00000008u,
+    0x00000042u, 0x000100fdu, 0x00010038u
+};
+
+static const uint32_t k_aware_vk_frag_spv[344] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x0000003cu, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0008000fu, 0x00000004u,
+    0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00000005u,
+    0x00030010u, 0x00000002u, 0x00000007u, 0x00040047u, 0x00000003u, 0x0000001eu,
+    0x00000000u, 0x00040047u, 0x00000004u, 0x0000001eu, 0x00000001u, 0x00040047u,
+    0x00000005u, 0x0000001eu, 0x00000000u, 0x00030047u, 0x0000000eu, 0x00000002u,
+    0x00040048u, 0x0000000eu, 0x00000000u, 0x00000005u, 0x00050048u, 0x0000000eu,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000eu, 0x00000000u,
+    0x00000007u, 0x00000010u, 0x00050048u, 0x0000000eu, 0x00000001u, 0x00000023u,
+    0x00000040u, 0x00050048u, 0x0000000eu, 0x00000002u, 0x00000023u, 0x00000050u,
+    0x00050048u, 0x0000000eu, 0x00000003u, 0x00000023u, 0x00000060u, 0x00050048u,
+    0x0000000eu, 0x00000004u, 0x00000023u, 0x00000070u, 0x00020013u, 0x00000007u,
+    0x00030021u, 0x00000008u, 0x00000007u, 0x00030016u, 0x00000009u, 0x00000020u,
+    0x00040017u, 0x0000000au, 0x00000009u, 0x00000003u, 0x00040017u, 0x0000000bu,
+    0x00000009u, 0x00000004u, 0x00040018u, 0x0000000cu, 0x0000000bu, 0x00000004u,
+    0x00040015u, 0x0000000du, 0x00000020u, 0x00000000u, 0x0007001eu, 0x0000000eu,
+    0x0000000cu, 0x0000000bu, 0x0000000bu, 0x0000000bu, 0x0000000bu, 0x00040020u,
+    0x0000000fu, 0x00000001u, 0x0000000au, 0x00040020u, 0x00000010u, 0x00000003u,
+    0x0000000bu, 0x00040020u, 0x00000011u, 0x00000009u, 0x0000000eu, 0x00040020u,
+    0x00000012u, 0x00000009u, 0x0000000bu, 0x0004002bu, 0x00000009u, 0x00000013u,
+    0x00000000u, 0x0004002bu, 0x00000009u, 0x00000014u, 0x3f800000u, 0x0004002bu,
+    0x00000009u, 0x00000015u, 0x3e3851ecu, 0x0004002bu, 0x00000009u, 0x00000016u,
+    0x3e4ccccdu, 0x0004002bu, 0x00000009u, 0x00000017u, 0x3e75c28fu, 0x0006002cu,
+    0x0000000au, 0x00000018u, 0x00000015u, 0x00000016u, 0x00000017u, 0x0004002bu,
+    0x0000000du, 0x00000019u, 0x00000001u, 0x0004002bu, 0x0000000du, 0x0000001au,
+    0x00000002u, 0x0004002bu, 0x0000000du, 0x0000001bu, 0x00000003u, 0x0004002bu,
+    0x0000000du, 0x0000001cu, 0x00000004u, 0x0004003bu, 0x0000000fu, 0x00000003u,
+    0x00000001u, 0x0004003bu, 0x0000000fu, 0x00000004u, 0x00000001u, 0x0004003bu,
+    0x00000010u, 0x00000005u, 0x00000003u, 0x0004003bu, 0x00000011u, 0x00000006u,
+    0x00000009u, 0x00050036u, 0x00000007u, 0x00000002u, 0x00000000u, 0x00000008u,
+    0x000200f8u, 0x0000001du, 0x0004003du, 0x0000000au, 0x0000001eu, 0x00000003u,
+    0x0006000cu, 0x0000000au, 0x0000001fu, 0x00000001u, 0x00000045u, 0x0000001eu,
+    0x00050041u, 0x00000012u, 0x00000020u, 0x00000006u, 0x00000019u, 0x0004003du,
+    0x0000000bu, 0x00000021u, 0x00000020u, 0x00050051u, 0x00000009u, 0x00000022u,
+    0x00000021u, 0x00000003u, 0x00050041u, 0x00000012u, 0x00000023u, 0x00000006u,
+    0x0000001au, 0x0004003du, 0x0000000bu, 0x00000024u, 0x00000023u, 0x00050051u,
+    0x00000009u, 0x00000025u, 0x00000024u, 0x00000003u, 0x00050041u, 0x00000012u,
+    0x00000026u, 0x00000006u, 0x0000001bu, 0x0004003du, 0x0000000bu, 0x00000027u,
+    0x00000026u, 0x00050051u, 0x00000009u, 0x00000028u, 0x00000027u, 0x00000003u,
+    0x00060050u, 0x0000000au, 0x00000029u, 0x00000022u, 0x00000025u, 0x00000028u,
+    0x0004007fu, 0x0000000au, 0x0000002au, 0x00000029u, 0x0006000cu, 0x0000000au,
+    0x0000002bu, 0x00000001u, 0x00000045u, 0x0000002au, 0x00050094u, 0x00000009u,
+    0x0000002cu, 0x0000001fu, 0x0000002bu, 0x0007000cu, 0x00000009u, 0x0000002du,
+    0x00000001u, 0x00000028u, 0x0000002cu, 0x00000013u, 0x00050041u, 0x00000012u,
+    0x0000002eu, 0x00000006u, 0x0000001cu, 0x0004003du, 0x0000000bu, 0x0000002fu,
+    0x0000002eu, 0x00050051u, 0x00000009u, 0x00000030u, 0x0000002fu, 0x00000000u,
+    0x00050051u, 0x00000009u, 0x00000031u, 0x0000002fu, 0x00000001u, 0x00050051u,
+    0x00000009u, 0x00000032u, 0x0000002fu, 0x00000002u, 0x00060050u, 0x0000000au,
+    0x00000033u, 0x00000030u, 0x00000031u, 0x00000032u, 0x0005008eu, 0x0000000au,
+    0x00000034u, 0x00000033u, 0x0000002du, 0x00050081u, 0x0000000au, 0x00000035u,
+    0x00000018u, 0x00000034u, 0x0004003du, 0x0000000au, 0x00000036u, 0x00000004u,
+    0x00050085u, 0x0000000au, 0x00000037u, 0x00000036u, 0x00000035u, 0x00050051u,
+    0x00000009u, 0x00000038u, 0x00000037u, 0x00000000u, 0x00050051u, 0x00000009u,
+    0x00000039u, 0x00000037u, 0x00000001u, 0x00050051u, 0x00000009u, 0x0000003au,
+    0x00000037u, 0x00000002u, 0x00070050u, 0x0000000bu, 0x0000003bu, 0x00000038u,
+    0x00000039u, 0x0000003au, 0x00000014u, 0x0003003eu, 0x00000005u, 0x0000003bu,
+    0x000100fdu, 0x00010038u
+};
+
+/* --- Global Vulkan State --- */
+static SDL_Window *g_vk_window = NULL;
+static bool g_vk_headless = false;
+static bool g_vk_initialized = false;
+
+static VkInstance g_vk_instance = VK_NULL_HANDLE;
+static VkSurfaceKHR g_vk_surface = VK_NULL_HANDLE;
+static VkPhysicalDevice g_vk_phys = VK_NULL_HANDLE;
+static VkDevice g_vk_device = VK_NULL_HANDLE;
+static uint32_t g_vk_gfx_family = 0u;
+static uint32_t g_vk_present_family = 0u;
+static VkQueue g_vk_gfx_queue = VK_NULL_HANDLE;
+static VkQueue g_vk_present_queue = VK_NULL_HANDLE;
+
+static VkSwapchainKHR g_vk_swapchain = VK_NULL_HANDLE;
+static VkFormat g_vk_swap_format = VK_FORMAT_B8G8R8A8_UNORM;
+static VkExtent2D g_vk_extent = { 800u, 600u };
+static uint32_t g_vk_swap_count = 0u;
+static VkImage g_vk_swap_images[AWARE_VK_MAX_SWAP_IMAGES];
+static VkImageView g_vk_swap_views[AWARE_VK_MAX_SWAP_IMAGES];
+static VkFramebuffer g_vk_framebuffers[AWARE_VK_MAX_SWAP_IMAGES];
+static VkSemaphore g_vk_render_finished[AWARE_VK_MAX_SWAP_IMAGES];
+
+static VkFormat g_vk_depth_format = VK_FORMAT_D32_SFLOAT;
+static VkImage g_vk_depth_image = VK_NULL_HANDLE;
+static VkDeviceMemory g_vk_depth_mem = VK_NULL_HANDLE;
+static VkImageView g_vk_depth_view = VK_NULL_HANDLE;
+
+static VkRenderPass g_vk_render_pass = VK_NULL_HANDLE;
+static VkPipelineLayout g_vk_pipeline_layout = VK_NULL_HANDLE;
+static VkPipeline g_vk_pipeline = VK_NULL_HANDLE;
+static VkCommandPool g_vk_cmd_pool = VK_NULL_HANDLE;
+
+static VkCommandBuffer g_vk_cmd_bufs[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+static VkSemaphore g_vk_image_available[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+static VkFence g_vk_in_flight[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+
+static uint32_t g_vk_cur_frame = 0u;
+static uint32_t g_vk_cur_image_idx = 0u;
+static bool g_vk_in_frame = false;
+static bool g_vk_need_resize = false;
+
+static AwareVkMeshSlot g_vk_meshes[AWARE_GFX3D_MAX_MESHES];
+
+static int g_fb_width = 800;
+static int g_fb_height = 600;
+static bool g_quit_requested = false;
+static float g_mouse_x = 0.0f;
+static float g_mouse_y = 0.0f;
+static SDL_MouseButtonFlags g_mouse_buttons = 0u;
+static Uint64 g_last_delta_ns = 0u;
+static bool g_has_delta_stamp = false;
+
+/* Camera & light state */
+static float g_eye[3] = { 0.0f, 1.5f, 4.0f };
+static float g_target[3] = { 0.0f, 0.0f, 0.0f };
+static float g_fov_deg = 60.0f;
+static float g_near_z = 0.1f;
+static float g_far_z = 1000.0f;
+static float g_view_mat[16];
+static float g_proj_mat[16];
+static float g_view_proj_mat[16];
+
+static float g_light_dir[3] = { -0.45f, -0.75f, -0.48f };
+static float g_light_color[3] = { 1.0f, 0.98f, 0.95f };
+
+static char g_version_buf[320] = "uninitialized";
+static size_t g_version_len = 13u;
+
+/* --- Helpers --- */
+
+static const char *vk_cstr_view(AwareString s, char *stack_buf, size_t stack_cap) {
+    if (s.ptr == NULL || s.len == 0u) {
+        return "";
+    }
+    if (s.ptr[s.len] == '\0') {
+        return s.ptr;
+    }
+    if (stack_buf == NULL || stack_cap == 0u) {
+        return "";
+    }
+    size_t n = (s.len < stack_cap - 1u) ? s.len : (stack_cap - 1u);
+    memcpy(stack_buf, s.ptr, n);
+    stack_buf[n] = '\0';
+    return stack_buf;
+}
+
+static bool vk_is_uncapped(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (driver != NULL && (strcmp(driver, "dummy") == 0 || strcmp(driver, "offscreen") == 0)) {
+        return true;
+    }
+    const char *env_driver = getenv("SDL_VIDEODRIVER");
+    if (env_driver != NULL &&
+        (strcmp(env_driver, "dummy") == 0 || strcmp(env_driver, "offscreen") == 0)) {
+        return true;
+    }
+    const char *uncapped = getenv("AWARE_UNCAPPED");
+    if (uncapped != NULL && uncapped[0] != '\0' && strcmp(uncapped, "0") != 0) {
+        return true;
+    }
+    return false;
+}
+
+static void mat4_identity(float out[16]) {
+    memset(out, 0, sizeof(float) * 16u);
+    out[0] = 1.0f;
+    out[5] = 1.0f;
+    out[10] = 1.0f;
+    out[15] = 1.0f;
+}
+
+static void mat4_mul(const float a[16], const float b[16], float out[16]) {
+    float res[16];
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            res[col * 4 + row] = sum;
+        }
+    }
+    memcpy(out, res, sizeof(res));
+}
+
+/* Right-handed perspective with Vulkan [0, 1] depth range (Y flipped via negative viewport height). */
+static void mat4_perspective_vk(
+    float fov_deg,
+    float aspect,
+    float znear,
+    float zfar,
+    float out[16]
+) {
+    memset(out, 0, sizeof(float) * 16u);
+    if (fov_deg < 1.0f) {
+        fov_deg = 1.0f;
+    } else if (fov_deg > 175.0f) {
+        fov_deg = 175.0f;
+    }
+    if (aspect <= 0.0001f) {
+        aspect = 1.0f;
+    }
+    if (znear <= 0.0001f) {
+        znear = 0.01f;
+    }
+    if (zfar <= znear + 0.001f) {
+        zfar = znear + 100.0f;
+    }
+    float half_rad = (fov_deg * (float)AWARE_PI / 180.0f) * 0.5f;
+    float f = 1.0f / tanf(half_rad);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = zfar / (znear - zfar);
+    out[11] = -1.0f;
+    out[14] = (zfar * znear) / (znear - zfar);
+}
+
+static void mat4_look_at(const float eye[3], const float target[3], float out[16]) {
+    float fx = target[0] - eye[0];
+    float fy = target[1] - eye[1];
+    float fz = target[2] - eye[2];
+    float flen = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (flen < 1e-6f) {
+        fx = 0.0f;
+        fy = 0.0f;
+        fz = -1.0f;
+    } else {
+        fx /= flen;
+        fy /= flen;
+        fz /= flen;
+    }
+
+    float ux = 0.0f;
+    float uy = 1.0f;
+    float uz = 0.0f;
+    if (fabsf(fy) > 0.999f) {
+        ux = 0.0f;
+        uy = 0.0f;
+        uz = 1.0f;
+    }
+
+    float sx = fy * uz - fz * uy;
+    float sy = fz * ux - fx * uz;
+    float sz = fx * uy - fy * ux;
+    float slen = sqrtf(sx * sx + sy * sy + sz * sz);
+    if (slen < 1e-6f) {
+        sx = 1.0f;
+        sy = 0.0f;
+        sz = 0.0f;
+    } else {
+        sx /= slen;
+        sy /= slen;
+        sz /= slen;
+    }
+
+    float tx = sy * fz - sz * fy;
+    float ty = sz * fx - sx * fz;
+    float tz = sx * fy - sy * fx;
+
+    mat4_identity(out);
+    out[0] = sx;
+    out[4] = sy;
+    out[8] = sz;
+    out[12] = -(sx * eye[0] + sy * eye[1] + sz * eye[2]);
+
+    out[1] = tx;
+    out[5] = ty;
+    out[9] = tz;
+    out[13] = -(tx * eye[0] + ty * eye[1] + tz * eye[2]);
+
+    out[2] = -fx;
+    out[6] = -fy;
+    out[10] = -fz;
+    out[14] = (fx * eye[0] + fy * eye[1] + fz * eye[2]);
+}
+
+static void rebuild_camera_matrices(void) {
+    float aspect = (g_vk_extent.height > 0u)
+        ? ((float)g_vk_extent.width / (float)g_vk_extent.height)
+        : 1.0f;
+    mat4_look_at(g_eye, g_target, g_view_mat);
+    mat4_perspective_vk(g_fov_deg, aspect, g_near_z, g_far_z, g_proj_mat);
+    mat4_mul(g_proj_mat, g_view_mat, g_view_proj_mat);
+}
+
+static uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags props) {
+    VkPhysicalDeviceMemoryProperties mem_props;
+    vkGetPhysicalDeviceMemoryProperties(g_vk_phys, &mem_props);
+    for (uint32_t i = 0u; i < mem_props.memoryTypeCount; ++i) {
+        if ((type_filter & (1u << i)) != 0u &&
+            (mem_props.memoryTypes[i].propertyFlags & props) == props) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static VkFormat choose_depth_format(VkPhysicalDevice phys) {
+    const VkFormat candidates[3] = {
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_D32_SFLOAT_S8_UINT,
+        VK_FORMAT_D24_UNORM_S8_UINT
+    };
+    for (int i = 0; i < 3; ++i) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(phys, candidates[i], &props);
+        if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u) {
+            return candidates[i];
+        }
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+static bool has_instance_extension(const char *ext_name) {
+    uint32_t count = 0u;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || count == 0u) {
+        return false;
+    }
+    VkExtensionProperties *exts =
+        (VkExtensionProperties *)malloc((size_t)count * sizeof(VkExtensionProperties));
+    if (exts == NULL) {
+        return false;
+    }
+    bool found = false;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, exts) == VK_SUCCESS) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (strcmp(exts[i].extensionName, ext_name) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    free(exts);
+    return found;
+}
+
+static bool device_supports_swapchain(VkPhysicalDevice phys) {
+    uint32_t count = 0u;
+    if (vkEnumerateDeviceExtensionProperties(phys, NULL, &count, NULL) != VK_SUCCESS ||
+        count == 0u) {
+        return false;
+    }
+    VkExtensionProperties *exts =
+        (VkExtensionProperties *)malloc((size_t)count * sizeof(VkExtensionProperties));
+    if (exts == NULL) {
+        return false;
+    }
+    bool found = false;
+    if (vkEnumerateDeviceExtensionProperties(phys, NULL, &count, exts) == VK_SUCCESS) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (strcmp(exts[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    free(exts);
+    return found;
+}
+
+static bool find_queue_families(
+    VkPhysicalDevice phys,
+    VkSurfaceKHR surface,
+    uint32_t *out_gfx,
+    uint32_t *out_present
+) {
+    uint32_t count = 0u;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, NULL);
+    if (count == 0u) {
+        return false;
+    }
+    VkQueueFamilyProperties *props =
+        (VkQueueFamilyProperties *)malloc((size_t)count * sizeof(VkQueueFamilyProperties));
+    if (props == NULL) {
+        return false;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, props);
+
+    bool has_gfx = false;
+    bool has_present = false;
+    uint32_t gfx_idx = 0u;
+    uint32_t pres_idx = 0u;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        VkBool32 pres = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, surface, &pres);
+        bool is_gfx = (props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0u;
+        if (is_gfx && pres == VK_TRUE) {
+            gfx_idx = i;
+            pres_idx = i;
+            has_gfx = true;
+            has_present = true;
+            break;
+        }
+        if (is_gfx && !has_gfx) {
+            gfx_idx = i;
+            has_gfx = true;
+        }
+        if (pres == VK_TRUE && !has_present) {
+            pres_idx = i;
+            has_present = true;
+        }
+    }
+    free(props);
+    if (!has_gfx || !has_present) {
+        return false;
+    }
+    *out_gfx = gfx_idx;
+    *out_present = pres_idx;
+    return true;
+}
+
+static void destroy_swapchain_resources(void) {
+    for (uint32_t i = 0u; i < g_vk_swap_count; ++i) {
+        if (g_vk_framebuffers[i] != VK_NULL_HANDLE) {
+            vkDestroyFramebuffer(g_vk_device, g_vk_framebuffers[i], NULL);
+            g_vk_framebuffers[i] = VK_NULL_HANDLE;
+        }
+        if (g_vk_swap_views[i] != VK_NULL_HANDLE) {
+            vkDestroyImageView(g_vk_device, g_vk_swap_views[i], NULL);
+            g_vk_swap_views[i] = VK_NULL_HANDLE;
+        }
+        if (g_vk_render_finished[i] != VK_NULL_HANDLE) {
+            vkDestroySemaphore(g_vk_device, g_vk_render_finished[i], NULL);
+            g_vk_render_finished[i] = VK_NULL_HANDLE;
+        }
+        g_vk_swap_images[i] = VK_NULL_HANDLE;
+    }
+    g_vk_swap_count = 0u;
+
+    if (g_vk_depth_view != VK_NULL_HANDLE) {
+        vkDestroyImageView(g_vk_device, g_vk_depth_view, NULL);
+        g_vk_depth_view = VK_NULL_HANDLE;
+    }
+    if (g_vk_depth_image != VK_NULL_HANDLE) {
+        vkDestroyImage(g_vk_device, g_vk_depth_image, NULL);
+        g_vk_depth_image = VK_NULL_HANDLE;
+    }
+    if (g_vk_depth_mem != VK_NULL_HANDLE) {
+        vkFreeMemory(g_vk_device, g_vk_depth_mem, NULL);
+        g_vk_depth_mem = VK_NULL_HANDLE;
+    }
+    if (g_vk_swapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(g_vk_device, g_vk_swapchain, NULL);
+        g_vk_swapchain = VK_NULL_HANDLE;
+    }
+}
+
+static bool create_depth_resources(void) {
+    VkImageCreateInfo img_info;
+    memset(&img_info, 0, sizeof(img_info));
+    img_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    img_info.imageType = VK_IMAGE_TYPE_2D;
+    img_info.extent.width = g_vk_extent.width;
+    img_info.extent.height = g_vk_extent.height;
+    img_info.extent.depth = 1u;
+    img_info.mipLevels = 1u;
+    img_info.arrayLayers = 1u;
+    img_info.format = g_vk_depth_format;
+    img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult vr = vkCreateImage(g_vk_device, &img_info, NULL, &g_vk_depth_image);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateImage(depth) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkMemoryRequirements mem_req;
+    vkGetImageMemoryRequirements(g_vk_device, g_vk_depth_image, &mem_req);
+    uint32_t mem_idx = find_memory_type(mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_idx == UINT32_MAX) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): no device-local memory type for depth buffer\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkMemoryAllocateInfo alloc_info;
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = mem_req.size;
+    alloc_info.memoryTypeIndex = mem_idx;
+
+    vr = vkAllocateMemory(g_vk_device, &alloc_info, NULL, &g_vk_depth_mem);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateMemory(depth) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    vr = vkBindImageMemory(g_vk_device, g_vk_depth_image, g_vk_depth_mem, 0u);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkBindImageMemory(depth) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkImageViewCreateInfo view_info;
+    memset(&view_info, 0, sizeof(view_info));
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = g_vk_depth_image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = g_vk_depth_format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    view_info.subresourceRange.baseMipLevel = 0u;
+    view_info.subresourceRange.levelCount = 1u;
+    view_info.subresourceRange.baseArrayLayer = 0u;
+    view_info.subresourceRange.layerCount = 1u;
+
+    vr = vkCreateImageView(g_vk_device, &view_info, NULL, &g_vk_depth_view);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateImageView(depth) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+static bool create_render_pass(void) {
+    VkAttachmentDescription attachments[2];
+    memset(attachments, 0, sizeof(attachments));
+
+    attachments[0].format = g_vk_swap_format;
+    attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    attachments[1].format = g_vk_depth_format;
+    attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference color_ref;
+    color_ref.attachment = 0u;
+    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference depth_ref;
+    depth_ref.attachment = 1u;
+    depth_ref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass;
+    memset(&subpass, 0, sizeof(subpass));
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1u;
+    subpass.pColorAttachments = &color_ref;
+    subpass.pDepthStencilAttachment = &depth_ref;
+
+    VkSubpassDependency dep;
+    memset(&dep, 0, sizeof(dep));
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0u;
+    dep.srcStageMask =
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dep.dstStageMask =
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dep.srcAccessMask = 0u;
+    dep.dstAccessMask =
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+    VkRenderPassCreateInfo rp_info;
+    memset(&rp_info, 0, sizeof(rp_info));
+    rp_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp_info.attachmentCount = 2u;
+    rp_info.pAttachments = attachments;
+    rp_info.subpassCount = 1u;
+    rp_info.pSubpasses = &subpass;
+    rp_info.dependencyCount = 1u;
+    rp_info.pDependencies = &dep;
+
+    VkResult vr = vkCreateRenderPass(g_vk_device, &rp_info, NULL, &g_vk_render_pass);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateRenderPass failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+static bool create_swapchain_and_framebuffers(void) {
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult vr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk_phys, g_vk_surface, &caps);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    uint32_t fmt_count = 0u;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk_phys, g_vk_surface, &fmt_count, NULL);
+    if (fmt_count == 0u) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): surface reported 0 supported formats\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return false;
+    }
+    VkSurfaceFormatKHR *fmts =
+        (VkSurfaceFormatKHR *)malloc((size_t)fmt_count * sizeof(VkSurfaceFormatKHR));
+    if (fmts == NULL) {
+        return false;
+    }
+    vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk_phys, g_vk_surface, &fmt_count, fmts);
+
+    VkSurfaceFormatKHR chosen_fmt = fmts[0];
+    for (uint32_t i = 0u; i < fmt_count; ++i) {
+        if ((fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+             fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) &&
+            fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosen_fmt = fmts[i];
+            break;
+        }
+    }
+    free(fmts);
+    g_vk_swap_format = chosen_fmt.format;
+
+    VkPresentModeKHR chosen_mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (vk_is_uncapped()) {
+        uint32_t pm_count = 0u;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk_phys, g_vk_surface, &pm_count, NULL);
+        if (pm_count > 0u) {
+            VkPresentModeKHR *pms =
+                (VkPresentModeKHR *)malloc((size_t)pm_count * sizeof(VkPresentModeKHR));
+            if (pms != NULL) {
+                vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk_phys, g_vk_surface, &pm_count, pms);
+                for (uint32_t i = 0u; i < pm_count; ++i) {
+                    if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                        chosen_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                        break;
+                    }
+                }
+                free(pms);
+            }
+        }
+    }
+
+    if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.height != UINT32_MAX) {
+        g_vk_extent = caps.currentExtent;
+    } else {
+        int pw = g_fb_width;
+        int ph = g_fb_height;
+        if (g_vk_window != NULL) {
+            int win_pw = 0;
+            int win_ph = 0;
+            if (SDL_GetWindowSizeInPixels(g_vk_window, &win_pw, &win_ph) && win_pw > 0 && win_ph > 0) {
+                pw = win_pw;
+                ph = win_ph;
+            }
+        }
+        uint32_t w = (pw > 0) ? (uint32_t)pw : 800u;
+        uint32_t h = (ph > 0) ? (uint32_t)ph : 600u;
+        if (w < caps.minImageExtent.width) {
+            w = caps.minImageExtent.width;
+        }
+        if (w > caps.maxImageExtent.width) {
+            w = caps.maxImageExtent.width;
+        }
+        if (h < caps.minImageExtent.height) {
+            h = caps.minImageExtent.height;
+        }
+        if (h > caps.maxImageExtent.height) {
+            h = caps.maxImageExtent.height;
+        }
+        g_vk_extent.width = w;
+        g_vk_extent.height = h;
+    }
+    if (g_vk_extent.width == 0u) {
+        g_vk_extent.width = 1u;
+    }
+    if (g_vk_extent.height == 0u) {
+        g_vk_extent.height = 1u;
+    }
+    g_fb_width = (int)g_vk_extent.width;
+    g_fb_height = (int)g_vk_extent.height;
+
+    uint32_t img_count = caps.minImageCount + 1u;
+    if (caps.maxImageCount > 0u && img_count > caps.maxImageCount) {
+        img_count = caps.maxImageCount;
+    }
+    if (img_count > AWARE_VK_MAX_SWAP_IMAGES) {
+        img_count = AWARE_VK_MAX_SWAP_IMAGES;
+    }
+
+    VkSwapchainCreateInfoKHR sc_info;
+    memset(&sc_info, 0, sizeof(sc_info));
+    sc_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sc_info.surface = g_vk_surface;
+    sc_info.minImageCount = img_count;
+    sc_info.imageFormat = chosen_fmt.format;
+    sc_info.imageColorSpace = chosen_fmt.colorSpace;
+    sc_info.imageExtent = g_vk_extent;
+    sc_info.imageArrayLayers = 1u;
+    sc_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    uint32_t qfamilies[2] = { g_vk_gfx_family, g_vk_present_family };
+    if (g_vk_gfx_family != g_vk_present_family) {
+        sc_info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        sc_info.queueFamilyIndexCount = 2u;
+        sc_info.pQueueFamilyIndices = qfamilies;
+    } else {
+        sc_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+
+    sc_info.preTransform =
+        (caps.currentTransform != 0u) ? caps.currentTransform : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    sc_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0u) {
+        if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
+            sc_info.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        }
+    }
+    sc_info.presentMode = chosen_mode;
+    sc_info.clipped = VK_TRUE;
+    sc_info.oldSwapchain = VK_NULL_HANDLE;
+
+    vr = vkCreateSwapchainKHR(g_vk_device, &sc_info, NULL, &g_vk_swapchain);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateSwapchainKHR failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    uint32_t actual_count = 0u;
+    vkGetSwapchainImagesKHR(g_vk_device, g_vk_swapchain, &actual_count, NULL);
+    if (actual_count == 0u || actual_count > AWARE_VK_MAX_SWAP_IMAGES) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): unsupported swapchain image count %u\n",
+            __FILE__,
+            __LINE__,
+            actual_count
+        );
+        fflush(stderr);
+        return false;
+    }
+    g_vk_swap_count = actual_count;
+    vkGetSwapchainImagesKHR(g_vk_device, g_vk_swapchain, &g_vk_swap_count, g_vk_swap_images);
+
+    if (g_vk_render_pass == VK_NULL_HANDLE) {
+        if (!create_render_pass()) {
+            return false;
+        }
+    }
+
+    if (!create_depth_resources()) {
+        return false;
+    }
+
+    VkSemaphoreCreateInfo sem_info;
+    memset(&sem_info, 0, sizeof(sem_info));
+    sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+    for (uint32_t i = 0u; i < g_vk_swap_count; ++i) {
+        VkImageViewCreateInfo iv_info;
+        memset(&iv_info, 0, sizeof(iv_info));
+        iv_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        iv_info.image = g_vk_swap_images[i];
+        iv_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        iv_info.format = g_vk_swap_format;
+        iv_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        iv_info.subresourceRange.baseMipLevel = 0u;
+        iv_info.subresourceRange.levelCount = 1u;
+        iv_info.subresourceRange.baseArrayLayer = 0u;
+        iv_info.subresourceRange.layerCount = 1u;
+
+        vr = vkCreateImageView(g_vk_device, &iv_info, NULL, &g_vk_swap_views[i]);
+        if (vr != VK_SUCCESS) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): vkCreateImageView(swap %u) failed (VkResult=%d)\n",
+                __FILE__,
+                __LINE__,
+                i,
+                (int)vr
+            );
+            fflush(stderr);
+            return false;
+        }
+
+        VkImageView fb_attachments[2] = { g_vk_swap_views[i], g_vk_depth_view };
+        VkFramebufferCreateInfo fb_info;
+        memset(&fb_info, 0, sizeof(fb_info));
+        fb_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_info.renderPass = g_vk_render_pass;
+        fb_info.attachmentCount = 2u;
+        fb_info.pAttachments = fb_attachments;
+        fb_info.width = g_vk_extent.width;
+        fb_info.height = g_vk_extent.height;
+        fb_info.layers = 1u;
+
+        vr = vkCreateFramebuffer(g_vk_device, &fb_info, NULL, &g_vk_framebuffers[i]);
+        if (vr != VK_SUCCESS) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): vkCreateFramebuffer(%u) failed (VkResult=%d)\n",
+                __FILE__,
+                __LINE__,
+                i,
+                (int)vr
+            );
+            fflush(stderr);
+            return false;
+        }
+
+        vr = vkCreateSemaphore(g_vk_device, &sem_info, NULL, &g_vk_render_finished[i]);
+        if (vr != VK_SUCCESS) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): vkCreateSemaphore(render_finished %u) failed (VkResult=%d)\n",
+                __FILE__,
+                __LINE__,
+                i,
+                (int)vr
+            );
+            fflush(stderr);
+            return false;
+        }
+    }
+
+    rebuild_camera_matrices();
+    return true;
+}
+
+static bool recreate_swapchain(void) {
+    if (g_vk_device == VK_NULL_HANDLE) {
+        return false;
+    }
+    vkDeviceWaitIdle(g_vk_device);
+    destroy_swapchain_resources();
+    g_vk_need_resize = false;
+    return create_swapchain_and_framebuffers();
+}
+
+static bool create_graphics_pipeline(void) {
+    VkShaderModuleCreateInfo vs_info;
+    memset(&vs_info, 0, sizeof(vs_info));
+    vs_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vs_info.codeSize = sizeof(k_aware_vk_vert_spv);
+    vs_info.pCode = k_aware_vk_vert_spv;
+
+    VkShaderModule vs_mod = VK_NULL_HANDLE;
+    VkResult vr = vkCreateShaderModule(g_vk_device, &vs_info, NULL, &vs_mod);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateShaderModule(vertex) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkShaderModuleCreateInfo fs_info;
+    memset(&fs_info, 0, sizeof(fs_info));
+    fs_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fs_info.codeSize = sizeof(k_aware_vk_frag_spv);
+    fs_info.pCode = k_aware_vk_frag_spv;
+
+    VkShaderModule fs_mod = VK_NULL_HANDLE;
+    vr = vkCreateShaderModule(g_vk_device, &fs_info, NULL, &fs_mod);
+    if (vr != VK_SUCCESS) {
+        vkDestroyShaderModule(g_vk_device, vs_mod, NULL);
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateShaderModule(fragment) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding;
+    binding.binding = 0u;
+    binding.stride = (uint32_t)(AWARE_GFX3D_VERTEX_STRIDE * sizeof(float));
+    binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+    VkVertexInputAttributeDescription attrs[3];
+    attrs[0].location = 0u;
+    attrs[0].binding = 0u;
+    attrs[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+    attrs[0].offset = 0u;
+
+    attrs[1].location = 1u;
+    attrs[1].binding = 0u;
+    attrs[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+    attrs[1].offset = (uint32_t)(3u * sizeof(float));
+
+    attrs[2].location = 2u;
+    attrs[2].binding = 0u;
+    attrs[2].format = VK_FORMAT_R32G32B32_SFLOAT;
+    attrs[2].offset = (uint32_t)(6u * sizeof(float));
+
+    VkPipelineVertexInputStateCreateInfo vi_info;
+    memset(&vi_info, 0, sizeof(vi_info));
+    vi_info.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi_info.vertexBindingDescriptionCount = 1u;
+    vi_info.pVertexBindingDescriptions = &binding;
+    vi_info.vertexAttributeDescriptionCount = 3u;
+    vi_info.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ia_info;
+    memset(&ia_info, 0, sizeof(ia_info));
+    ia_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia_info.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ia_info.primitiveRestartEnable = VK_FALSE;
+
+    VkPipelineViewportStateCreateInfo vp_info;
+    memset(&vp_info, 0, sizeof(vp_info));
+    vp_info.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp_info.viewportCount = 1u;
+    vp_info.scissorCount = 1u;
+
+    VkPipelineRasterizationStateCreateInfo rs_info;
+    memset(&rs_info, 0, sizeof(rs_info));
+    rs_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs_info.depthClampEnable = VK_FALSE;
+    rs_info.rasterizerDiscardEnable = VK_FALSE;
+    rs_info.polygonMode = VK_POLYGON_MODE_FILL;
+    rs_info.lineWidth = 1.0f;
+    rs_info.cullMode = VK_CULL_MODE_BACK_BIT;
+    rs_info.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs_info.depthBiasEnable = VK_FALSE;
+
+    VkPipelineMultisampleStateCreateInfo ms_info;
+    memset(&ms_info, 0, sizeof(ms_info));
+    ms_info.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms_info.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms_info.sampleShadingEnable = VK_FALSE;
+
+    VkPipelineDepthStencilStateCreateInfo ds_info;
+    memset(&ds_info, 0, sizeof(ds_info));
+    ds_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds_info.depthTestEnable = VK_TRUE;
+    ds_info.depthWriteEnable = VK_TRUE;
+    ds_info.depthCompareOp = VK_COMPARE_OP_LESS;
+    ds_info.depthBoundsTestEnable = VK_FALSE;
+    ds_info.stencilTestEnable = VK_FALSE;
+
+    VkPipelineColorBlendAttachmentState cb_att;
+    memset(&cb_att, 0, sizeof(cb_att));
+    cb_att.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    cb_att.blendEnable = VK_FALSE;
+
+    VkPipelineColorBlendStateCreateInfo cb_info;
+    memset(&cb_info, 0, sizeof(cb_info));
+    cb_info.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb_info.logicOpEnable = VK_FALSE;
+    cb_info.attachmentCount = 1u;
+    cb_info.pAttachments = &cb_att;
+
+    VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn_info;
+    memset(&dyn_info, 0, sizeof(dyn_info));
+    dyn_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn_info.dynamicStateCount = 2u;
+    dyn_info.pDynamicStates = dyn_states;
+
+    VkPushConstantRange pc_range;
+    pc_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pc_range.offset = 0u;
+    pc_range.size = (uint32_t)sizeof(AwareVkPushConstants);
+
+    VkPipelineLayoutCreateInfo pl_info;
+    memset(&pl_info, 0, sizeof(pl_info));
+    pl_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_info.pushConstantRangeCount = 1u;
+    pl_info.pPushConstantRanges = &pc_range;
+
+    vr = vkCreatePipelineLayout(g_vk_device, &pl_info, NULL, &g_vk_pipeline_layout);
+    if (vr != VK_SUCCESS) {
+        vkDestroyShaderModule(g_vk_device, vs_mod, NULL);
+        vkDestroyShaderModule(g_vk_device, fs_mod, NULL);
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreatePipelineLayout failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkGraphicsPipelineCreateInfo gp_info;
+    memset(&gp_info, 0, sizeof(gp_info));
+    gp_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_info.stageCount = 2u;
+    gp_info.pStages = stages;
+    gp_info.pVertexInputState = &vi_info;
+    gp_info.pInputAssemblyState = &ia_info;
+    gp_info.pViewportState = &vp_info;
+    gp_info.pRasterizationState = &rs_info;
+    gp_info.pMultisampleState = &ms_info;
+    gp_info.pDepthStencilState = &ds_info;
+    gp_info.pColorBlendState = &cb_info;
+    gp_info.pDynamicState = &dyn_info;
+    gp_info.layout = g_vk_pipeline_layout;
+    gp_info.renderPass = g_vk_render_pass;
+    gp_info.subpass = 0u;
+
+    vr = vkCreateGraphicsPipelines(g_vk_device, VK_NULL_HANDLE, 1u, &gp_info, NULL, &g_vk_pipeline);
+    vkDestroyShaderModule(g_vk_device, vs_mod, NULL);
+    vkDestroyShaderModule(g_vk_device, fs_mod, NULL);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateGraphicsPipelines failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+static bool create_buffer_and_upload(
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    const void *src_data,
+    VkBuffer *out_buf,
+    VkDeviceMemory *out_mem
+) {
+    VkBufferCreateInfo buf_info;
+    memset(&buf_info, 0, sizeof(buf_info));
+    buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buf_info.size = size;
+    buf_info.usage = usage;
+    buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult vr = vkCreateBuffer(g_vk_device, &buf_info, NULL, out_buf);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateBuffer failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkMemoryRequirements mem_req;
+    vkGetBufferMemoryRequirements(g_vk_device, *out_buf, &mem_req);
+    uint32_t mem_idx = find_memory_type(
+        mem_req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    );
+    if (mem_idx == UINT32_MAX) {
+        vkDestroyBuffer(g_vk_device, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): no host-visible coherent memory type for buffer\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkMemoryAllocateInfo alloc_info;
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = mem_req.size;
+    alloc_info.memoryTypeIndex = mem_idx;
+
+    vr = vkAllocateMemory(g_vk_device, &alloc_info, NULL, out_mem);
+    if (vr != VK_SUCCESS) {
+        vkDestroyBuffer(g_vk_device, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateMemory failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    vr = vkBindBufferMemory(g_vk_device, *out_buf, *out_mem, 0u);
+    if (vr != VK_SUCCESS) {
+        vkFreeMemory(g_vk_device, *out_mem, NULL);
+        vkDestroyBuffer(g_vk_device, *out_buf, NULL);
+        *out_mem = VK_NULL_HANDLE;
+        *out_buf = VK_NULL_HANDLE;
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkBindBufferMemory failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    void *mapped = NULL;
+    vr = vkMapMemory(g_vk_device, *out_mem, 0u, size, 0u, &mapped);
+    if (vr != VK_SUCCESS || mapped == NULL) {
+        vkFreeMemory(g_vk_device, *out_mem, NULL);
+        vkDestroyBuffer(g_vk_device, *out_buf, NULL);
+        *out_mem = VK_NULL_HANDLE;
+        *out_buf = VK_NULL_HANDLE;
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkMapMemory failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+    memcpy(mapped, src_data, (size_t)size);
+    vkUnmapMemory(g_vk_device, *out_mem);
+    return true;
+}
+
+static void destroy_all_meshes(void) {
+    for (int i = 0; i < AWARE_GFX3D_MAX_MESHES; ++i) {
+        if (g_vk_meshes[i].active) {
+            if (g_vk_device != VK_NULL_HANDLE) {
+                if (g_vk_meshes[i].ibuf != VK_NULL_HANDLE) {
+                    vkDestroyBuffer(g_vk_device, g_vk_meshes[i].ibuf, NULL);
+                }
+                if (g_vk_meshes[i].imem != VK_NULL_HANDLE) {
+                    vkFreeMemory(g_vk_device, g_vk_meshes[i].imem, NULL);
+                }
+                if (g_vk_meshes[i].vbuf != VK_NULL_HANDLE) {
+                    vkDestroyBuffer(g_vk_device, g_vk_meshes[i].vbuf, NULL);
+                }
+                if (g_vk_meshes[i].vmem != VK_NULL_HANDLE) {
+                    vkFreeMemory(g_vk_device, g_vk_meshes[i].vmem, NULL);
+                }
+            }
+            memset(&g_vk_meshes[i], 0, sizeof(g_vk_meshes[i]));
+        }
+    }
+}
+
+/* === Public Zone 1 C-FFI Functions === */
+
+int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
+    if (g_vk_initialized || g_vk_instance != VK_NULL_HANDLE || g_vk_window != NULL) {
+        aware_gfx3d_close();
+    }
+
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): SDL_Init(VIDEO) failed: %s\n",
+                __FILE__,
+                __LINE__,
+                SDL_GetError()
+            );
+            fflush(stderr);
+            return 0;
+        }
+    }
+
+    uint32_t loader_ver = VK_API_VERSION_1_0;
+    if (vkEnumerateInstanceVersion(&loader_ver) == VK_SUCCESS) {
+        if (loader_ver < VK_API_VERSION_1_4) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): Vulkan loader version is %u.%u.%u (requires Vulkan 1.4)\n",
+                __FILE__,
+                __LINE__,
+                VK_API_VERSION_MAJOR(loader_ver),
+                VK_API_VERSION_MINOR(loader_ver),
+                VK_API_VERSION_PATCH(loader_ver)
+            );
+            fflush(stderr);
+            return 0;
+        }
+    }
+
+    int w = (width > 0 && width <= 16384) ? (int)width : 800;
+    int h = (height > 0 && height <= 16384) ? (int)height : 600;
+    g_fb_width = w;
+    g_fb_height = h;
+    char title_buf[256];
+    const char *win_title =
+        (title.len > 0u) ? vk_cstr_view(title, title_buf, sizeof(title_buf)) : "Aware 3D (Vulkan 1.4)";
+
+    g_vk_headless = false;
+    g_vk_window = SDL_CreateWindow(
+        win_title,
+        w,
+        h,
+        SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE
+    );
+
+    Uint32 sdl_ext_count = 0u;
+    const char *const *sdl_exts = NULL;
+    if (g_vk_window != NULL) {
+        sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_ext_count);
+    }
+
+    const char *inst_exts[16];
+    uint32_t inst_ext_count = 0u;
+
+    if (g_vk_window != NULL && sdl_exts != NULL && sdl_ext_count > 0u) {
+        for (Uint32 i = 0u; i < sdl_ext_count && inst_ext_count < 16u; ++i) {
+            inst_exts[inst_ext_count++] = sdl_exts[i];
+        }
+    } else if (
+        has_instance_extension(VK_KHR_SURFACE_EXTENSION_NAME) &&
+        has_instance_extension("VK_EXT_headless_surface")
+    ) {
+        g_vk_headless = true;
+        inst_exts[inst_ext_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        inst_exts[inst_ext_count++] = "VK_EXT_headless_surface";
+    } else {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): SDL_CreateWindow(VULKAN)/SDL_Vulkan_GetInstanceExtensions failed (%s) and VK_EXT_headless_surface is unavailable\n",
+            __FILE__,
+            __LINE__,
+            SDL_GetError()
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    VkApplicationInfo app_info;
+    memset(&app_info, 0, sizeof(app_info));
+    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app_info.pApplicationName = win_title;
+    app_info.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+    app_info.pEngineName = "Aware gfx3d Vulkan 1.4";
+    app_info.engineVersion = VK_MAKE_VERSION(0, 20, 0);
+    app_info.apiVersion = VK_API_VERSION_1_4;
+
+    VkInstanceCreateInfo ic_info;
+    memset(&ic_info, 0, sizeof(ic_info));
+    ic_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ic_info.pApplicationInfo = &app_info;
+    ic_info.enabledExtensionCount = inst_ext_count;
+    ic_info.ppEnabledExtensionNames = inst_exts;
+
+    VkResult vr = vkCreateInstance(&ic_info, NULL, &g_vk_instance);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateInstance(VK_API_VERSION_1_4) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    if (g_vk_headless) {
+        PFN_vkCreateHeadlessSurfaceEXT pfn_headless =
+            (PFN_vkCreateHeadlessSurfaceEXT)vkGetInstanceProcAddr(
+                g_vk_instance,
+                "vkCreateHeadlessSurfaceEXT"
+            );
+        if (pfn_headless == NULL) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): failed to resolve vkCreateHeadlessSurfaceEXT\n",
+                __FILE__,
+                __LINE__
+            );
+            fflush(stderr);
+            aware_gfx3d_close();
+            return 0;
+        }
+        VkHeadlessSurfaceCreateInfoEXT hs_info;
+        memset(&hs_info, 0, sizeof(hs_info));
+        hs_info.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
+        vr = pfn_headless(g_vk_instance, &hs_info, NULL, &g_vk_surface);
+        if (vr != VK_SUCCESS) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): vkCreateHeadlessSurfaceEXT failed (VkResult=%d)\n",
+                __FILE__,
+                __LINE__,
+                (int)vr
+            );
+            fflush(stderr);
+            aware_gfx3d_close();
+            return 0;
+        }
+    } else {
+        if (!SDL_Vulkan_CreateSurface(g_vk_window, g_vk_instance, NULL, &g_vk_surface)) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): SDL_Vulkan_CreateSurface failed: %s\n",
+                __FILE__,
+                __LINE__,
+                SDL_GetError()
+            );
+            fflush(stderr);
+            aware_gfx3d_close();
+            return 0;
+        }
+    }
+
+    /* Select physical device supporting Vulkan 1.4, swapchain, graphics+present, and depth. */
+    uint32_t dev_count = 0u;
+    vr = vkEnumeratePhysicalDevices(g_vk_instance, &dev_count, NULL);
+    if (vr != VK_SUCCESS || dev_count == 0u) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): no Vulkan physical devices found (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    VkPhysicalDevice *devs = (VkPhysicalDevice *)malloc((size_t)dev_count * sizeof(VkPhysicalDevice));
+    if (devs == NULL) {
+        aware_gfx3d_close();
+        return 0;
+    }
+    vkEnumeratePhysicalDevices(g_vk_instance, &dev_count, devs);
+
+    VkPhysicalDevice chosen = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties chosen_props;
+    memset(&chosen_props, 0, sizeof(chosen_props));
+    uint32_t chosen_gfx = 0u;
+    uint32_t chosen_pres = 0u;
+    VkFormat chosen_depth = VK_FORMAT_UNDEFINED;
+    int best_score = -1;
+    uint32_t max_seen_api = 0u;
+
+    for (uint32_t i = 0u; i < dev_count; ++i) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(devs[i], &props);
+        if (props.apiVersion > max_seen_api) {
+            max_seen_api = props.apiVersion;
+        }
+        if (props.apiVersion < VK_API_VERSION_1_4) {
+            continue;
+        }
+        if (!device_supports_swapchain(devs[i])) {
+            continue;
+        }
+        uint32_t gf = 0u;
+        uint32_t pf = 0u;
+        if (!find_queue_families(devs[i], g_vk_surface, &gf, &pf)) {
+            continue;
+        }
+        VkFormat df = choose_depth_format(devs[i]);
+        if (df == VK_FORMAT_UNDEFINED) {
+            continue;
+        }
+        int score = 10;
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            score = 100;
+        } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+            score = 50;
+        } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            score = 20;
+        }
+        if (score > best_score) {
+            best_score = score;
+            chosen = devs[i];
+            chosen_props = props;
+            chosen_gfx = gf;
+            chosen_pres = pf;
+            chosen_depth = df;
+        }
+    }
+    free(devs);
+
+    if (chosen == VK_NULL_HANDLE) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): no suitable Vulkan 1.4 physical device found (highest detected API version: %u.%u.%u)\n",
+            __FILE__,
+            __LINE__,
+            VK_API_VERSION_MAJOR(max_seen_api),
+            VK_API_VERSION_MINOR(max_seen_api),
+            VK_API_VERSION_PATCH(max_seen_api)
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    g_vk_phys = chosen;
+    g_vk_gfx_family = chosen_gfx;
+    g_vk_present_family = chosen_pres;
+    g_vk_depth_format = chosen_depth;
+
+    float q_prio = 1.0f;
+    VkDeviceQueueCreateInfo q_infos[2];
+    memset(q_infos, 0, sizeof(q_infos));
+    uint32_t q_info_count = 1u;
+    q_infos[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    q_infos[0].queueFamilyIndex = g_vk_gfx_family;
+    q_infos[0].queueCount = 1u;
+    q_infos[0].pQueuePriorities = &q_prio;
+    if (g_vk_present_family != g_vk_gfx_family) {
+        q_infos[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        q_infos[1].queueFamilyIndex = g_vk_present_family;
+        q_infos[1].queueCount = 1u;
+        q_infos[1].pQueuePriorities = &q_prio;
+        q_info_count = 2u;
+    }
+
+    const char *dev_exts[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    VkPhysicalDeviceFeatures features;
+    memset(&features, 0, sizeof(features));
+
+    VkDeviceCreateInfo dc_info;
+    memset(&dc_info, 0, sizeof(dc_info));
+    dc_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dc_info.queueCreateInfoCount = q_info_count;
+    dc_info.pQueueCreateInfos = q_infos;
+    dc_info.enabledExtensionCount = 1u;
+    dc_info.ppEnabledExtensionNames = dev_exts;
+    dc_info.pEnabledFeatures = &features;
+
+    vr = vkCreateDevice(g_vk_phys, &dc_info, NULL, &g_vk_device);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateDevice failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    vkGetDeviceQueue(g_vk_device, g_vk_gfx_family, 0u, &g_vk_gfx_queue);
+    vkGetDeviceQueue(g_vk_device, g_vk_present_family, 0u, &g_vk_present_queue);
+
+    if (!create_swapchain_and_framebuffers()) {
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    if (!create_graphics_pipeline()) {
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    VkCommandPoolCreateInfo cp_info;
+    memset(&cp_info, 0, sizeof(cp_info));
+    cp_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cp_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cp_info.queueFamilyIndex = g_vk_gfx_family;
+
+    vr = vkCreateCommandPool(g_vk_device, &cp_info, NULL, &g_vk_cmd_pool);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateCommandPool failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    VkCommandBufferAllocateInfo cb_alloc;
+    memset(&cb_alloc, 0, sizeof(cb_alloc));
+    cb_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_alloc.commandPool = g_vk_cmd_pool;
+    cb_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_alloc.commandBufferCount = AWARE_VK_MAX_FRAMES_IN_FLIGHT;
+
+    vr = vkAllocateCommandBuffers(g_vk_device, &cb_alloc, g_vk_cmd_bufs);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateCommandBuffers failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        aware_gfx3d_close();
+        return 0;
+    }
+
+    VkSemaphoreCreateInfo sem_info;
+    memset(&sem_info, 0, sizeof(sem_info));
+    sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+    VkFenceCreateInfo fence_info;
+    memset(&fence_info, 0, sizeof(fence_info));
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+    for (int i = 0; i < AWARE_VK_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (vkCreateSemaphore(g_vk_device, &sem_info, NULL, &g_vk_image_available[i]) != VK_SUCCESS ||
+            vkCreateFence(g_vk_device, &fence_info, NULL, &g_vk_in_flight[i]) != VK_SUCCESS) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): failed to create frame synchronization primitives\n",
+                __FILE__,
+                __LINE__
+            );
+            fflush(stderr);
+            aware_gfx3d_close();
+            return 0;
+        }
+    }
+
+    snprintf(
+        g_version_buf,
+        sizeof(g_version_buf),
+        "Vulkan %u.%u.%u | %s",
+        VK_API_VERSION_MAJOR(chosen_props.apiVersion),
+        VK_API_VERSION_MINOR(chosen_props.apiVersion),
+        VK_API_VERSION_PATCH(chosen_props.apiVersion),
+        chosen_props.deviceName
+    );
+    g_version_len = strlen(g_version_buf);
+
+    g_eye[0] = 0.0f;
+    g_eye[1] = 1.5f;
+    g_eye[2] = 4.0f;
+    g_target[0] = 0.0f;
+    g_target[1] = 0.0f;
+    g_target[2] = 0.0f;
+    g_fov_deg = 60.0f;
+    g_near_z = 0.1f;
+    g_far_z = 1000.0f;
+    rebuild_camera_matrices();
+
+    g_light_dir[0] = -0.45f;
+    g_light_dir[1] = -0.75f;
+    g_light_dir[2] = -0.48f;
+    g_light_color[0] = 1.0f;
+    g_light_color[1] = 0.98f;
+    g_light_color[2] = 0.95f;
+
+    g_vk_cur_frame = 0u;
+    g_vk_in_frame = false;
+    g_vk_need_resize = false;
+    g_quit_requested = false;
+    g_last_delta_ns = SDL_GetTicksNS();
+    g_has_delta_stamp = false;
+    g_vk_initialized = true;
+    return 1;
+}
+
+void aware_gfx3d_close(void) {
+    if (g_vk_device != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(g_vk_device);
+    }
+    destroy_all_meshes();
+
+    for (int i = 0; i < AWARE_VK_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (g_vk_device != VK_NULL_HANDLE) {
+            if (g_vk_in_flight[i] != VK_NULL_HANDLE) {
+                vkDestroyFence(g_vk_device, g_vk_in_flight[i], NULL);
+            }
+            if (g_vk_image_available[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(g_vk_device, g_vk_image_available[i], NULL);
+            }
+        }
+        g_vk_in_flight[i] = VK_NULL_HANDLE;
+        g_vk_image_available[i] = VK_NULL_HANDLE;
+        g_vk_cmd_bufs[i] = VK_NULL_HANDLE;
+    }
+
+    if (g_vk_device != VK_NULL_HANDLE) {
+        if (g_vk_cmd_pool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(g_vk_device, g_vk_cmd_pool, NULL);
+            g_vk_cmd_pool = VK_NULL_HANDLE;
+        }
+        if (g_vk_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(g_vk_device, g_vk_pipeline, NULL);
+            g_vk_pipeline = VK_NULL_HANDLE;
+        }
+        if (g_vk_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(g_vk_device, g_vk_pipeline_layout, NULL);
+            g_vk_pipeline_layout = VK_NULL_HANDLE;
+        }
+        destroy_swapchain_resources();
+        if (g_vk_render_pass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(g_vk_device, g_vk_render_pass, NULL);
+            g_vk_render_pass = VK_NULL_HANDLE;
+        }
+        vkDestroyDevice(g_vk_device, NULL);
+        g_vk_device = VK_NULL_HANDLE;
+    }
+
+    if (g_vk_instance != VK_NULL_HANDLE) {
+        if (g_vk_surface != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(g_vk_instance, g_vk_surface, NULL);
+            g_vk_surface = VK_NULL_HANDLE;
+        }
+        vkDestroyInstance(g_vk_instance, NULL);
+        g_vk_instance = VK_NULL_HANDLE;
+    }
+
+    if (g_vk_window != NULL) {
+        SDL_DestroyWindow(g_vk_window);
+        g_vk_window = NULL;
+    }
+
+    g_vk_phys = VK_NULL_HANDLE;
+    g_vk_gfx_queue = VK_NULL_HANDLE;
+    g_vk_present_queue = VK_NULL_HANDLE;
+    g_vk_initialized = false;
+    g_vk_headless = false;
+    g_vk_in_frame = false;
+    g_vk_need_resize = false;
+    g_quit_requested = false;
+    g_last_delta_ns = 0u;
+    g_has_delta_stamp = false;
+    snprintf(g_version_buf, sizeof(g_version_buf), "uninitialized");
+    g_version_len = strlen(g_version_buf);
+    SDL_Quit();
+}
+
+void aware_gfx3d_begin_frame(double r, double g, double b) {
+    if (!g_vk_initialized || g_vk_device == VK_NULL_HANDLE) {
+        return;
+    }
+    if (g_vk_need_resize) {
+        if (!recreate_swapchain()) {
+            return;
+        }
+    }
+
+    VkFence fence = g_vk_in_flight[g_vk_cur_frame];
+    vkWaitForFences(g_vk_device, 1u, &fence, VK_TRUE, UINT64_MAX);
+
+    VkResult vr = vkAcquireNextImageKHR(
+        g_vk_device,
+        g_vk_swapchain,
+        UINT64_MAX,
+        g_vk_image_available[g_vk_cur_frame],
+        VK_NULL_HANDLE,
+        &g_vk_cur_image_idx
+    );
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (!recreate_swapchain()) {
+            return;
+        }
+        vr = vkAcquireNextImageKHR(
+            g_vk_device,
+            g_vk_swapchain,
+            UINT64_MAX,
+            g_vk_image_available[g_vk_cur_frame],
+            VK_NULL_HANDLE,
+            &g_vk_cur_image_idx
+        );
+    }
+    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAcquireNextImageKHR failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return;
+    }
+
+    vkResetFences(g_vk_device, 1u, &fence);
+    VkCommandBuffer cmd = g_vk_cmd_bufs[g_vk_cur_frame];
+    vkResetCommandBuffer(cmd, 0u);
+
+    VkCommandBufferBeginInfo beg_info;
+    memset(&beg_info, 0, sizeof(beg_info));
+    beg_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beg_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &beg_info) != VK_SUCCESS) {
+        return;
+    }
+
+    VkClearValue clears[2];
+    memset(clears, 0, sizeof(clears));
+    clears[0].color.float32[0] = (float)r;
+    clears[0].color.float32[1] = (float)g;
+    clears[0].color.float32[2] = (float)b;
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    clears[1].depthStencil.stencil = 0u;
+
+    VkRenderPassBeginInfo rp_beg;
+    memset(&rp_beg, 0, sizeof(rp_beg));
+    rp_beg.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rp_beg.renderPass = g_vk_render_pass;
+    rp_beg.framebuffer = g_vk_framebuffers[g_vk_cur_image_idx];
+    rp_beg.renderArea.offset.x = 0;
+    rp_beg.renderArea.offset.y = 0;
+    rp_beg.renderArea.extent = g_vk_extent;
+    rp_beg.clearValueCount = 2u;
+    rp_beg.pClearValues = clears;
+
+    vkCmdBeginRenderPass(cmd, &rp_beg, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk_pipeline);
+
+    /* Negative viewport height flips Y to match OpenGL's Y-up clip space with CCW winding. */
+    VkViewport vp;
+    vp.x = 0.0f;
+    vp.y = (float)g_vk_extent.height;
+    vp.width = (float)g_vk_extent.width;
+    vp.height = -(float)g_vk_extent.height;
+    vp.minDepth = 0.0f;
+    vp.maxDepth = 1.0f;
+    vkCmdSetViewport(cmd, 0u, 1u, &vp);
+
+    VkRect2D scissor;
+    scissor.offset.x = 0;
+    scissor.offset.y = 0;
+    scissor.extent = g_vk_extent;
+    vkCmdSetScissor(cmd, 0u, 1u, &scissor);
+
+    g_vk_in_frame = true;
+}
+
+void aware_gfx3d_end_frame(void) {
+    if (!g_vk_initialized || !g_vk_in_frame) {
+        return;
+    }
+    VkCommandBuffer cmd = g_vk_cmd_bufs[g_vk_cur_frame];
+    vkCmdEndRenderPass(cmd);
+    VkResult vr = vkEndCommandBuffer(cmd);
+    g_vk_in_frame = false;
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkEndCommandBuffer failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return;
+    }
+
+    VkSemaphore wait_sems[1] = { g_vk_image_available[g_vk_cur_frame] };
+    VkPipelineStageFlags wait_stages[1] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
+    VkSemaphore sig_sems[1] = { g_vk_render_finished[g_vk_cur_image_idx] };
+
+    VkSubmitInfo submit;
+    memset(&submit, 0, sizeof(submit));
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount = 1u;
+    submit.pWaitSemaphores = wait_sems;
+    submit.pWaitDstStageMask = wait_stages;
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &cmd;
+    submit.signalSemaphoreCount = 1u;
+    submit.pSignalSemaphores = sig_sems;
+
+    vr = vkQueueSubmit(g_vk_gfx_queue, 1u, &submit, g_vk_in_flight[g_vk_cur_frame]);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkQueueSubmit failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return;
+    }
+
+    VkPresentInfoKHR present;
+    memset(&present, 0, sizeof(present));
+    present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present.waitSemaphoreCount = 1u;
+    present.pWaitSemaphores = sig_sems;
+    present.swapchainCount = 1u;
+    present.pSwapchains = &g_vk_swapchain;
+    present.pImageIndices = &g_vk_cur_image_idx;
+
+    vr = vkQueuePresentKHR(g_vk_present_queue, &present);
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) {
+        g_vk_need_resize = true;
+    } else if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkQueuePresentKHR failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+    }
+
+    g_vk_cur_frame = (g_vk_cur_frame + 1u) % AWARE_VK_MAX_FRAMES_IN_FLIGHT;
+    if (!g_has_delta_stamp) {
+        g_last_delta_ns = SDL_GetTicksNS();
+    }
+}
+
+void aware_gfx3d_set_camera(
+    double eye_x,
+    double eye_y,
+    double eye_z,
+    double target_x,
+    double target_y,
+    double target_z,
+    double fov_deg,
+    double near_z,
+    double far_z
+) {
+    g_eye[0] = (float)eye_x;
+    g_eye[1] = (float)eye_y;
+    g_eye[2] = (float)eye_z;
+    g_target[0] = (float)target_x;
+    g_target[1] = (float)target_y;
+    g_target[2] = (float)target_z;
+    g_fov_deg = (float)fov_deg;
+    g_near_z = (float)near_z;
+    g_far_z = (float)far_z;
+    rebuild_camera_matrices();
+}
+
+void aware_gfx3d_set_light(
+    double dir_x,
+    double dir_y,
+    double dir_z,
+    double r,
+    double g,
+    double b
+) {
+    float dx = (float)dir_x;
+    float dy = (float)dir_y;
+    float dz = (float)dir_z;
+    float len = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (len < 1e-6f) {
+        dx = 0.0f;
+        dy = -1.0f;
+        dz = 0.0f;
+    } else {
+        dx /= len;
+        dy /= len;
+        dz /= len;
+    }
+    g_light_dir[0] = dx;
+    g_light_dir[1] = dy;
+    g_light_dir[2] = dz;
+    g_light_color[0] = (float)r;
+    g_light_color[1] = (float)g;
+    g_light_color[2] = (float)b;
+}
+
+int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices) {
+    if (!g_vk_initialized || g_vk_device == VK_NULL_HANDLE) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): gfx3d_mesh_create called before gfx3d_open\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return -1;
+    }
+    if (verts.ptr == NULL || verts.len <= 0 || (verts.len % AWARE_GFX3D_VERTEX_STRIDE) != 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): invalid vertex slice length %lld (must be positive multiple of %d: px,py,pz,nx,ny,nz,r,g,b)\n",
+            __FILE__,
+            __LINE__,
+            (long long)verts.len,
+            AWARE_GFX3D_VERTEX_STRIDE
+        );
+        fflush(stderr);
+        return -1;
+    }
+    if (indices.ptr == NULL || indices.len <= 0 || (indices.len % 3) != 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): invalid index slice length %lld (must be positive multiple of 3)\n",
+            __FILE__,
+            __LINE__,
+            (long long)indices.len
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < AWARE_GFX3D_MAX_MESHES; ++i) {
+        if (!g_vk_meshes[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): mesh table full (max %d)\n",
+            __FILE__,
+            __LINE__,
+            AWARE_GFX3D_MAX_MESHES
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    int64_t vertex_count = verts.len / AWARE_GFX3D_VERTEX_STRIDE;
+    for (int64_t i = 0; i < indices.len; ++i) {
+        int64_t idx = indices.ptr[i];
+        if (idx < 0 || idx >= vertex_count) {
+            fprintf(
+                stderr,
+                "aware gfx3d_vk (%s:%d): mesh index[%lld]=%lld out of bounds (vertex_count=%lld)\n",
+                __FILE__,
+                __LINE__,
+                (long long)i,
+                (long long)idx,
+                (long long)vertex_count
+            );
+            fflush(stderr);
+            return -1;
+        }
+    }
+
+    size_t vbytes = (size_t)verts.len * sizeof(float);
+    size_t ibytes = (size_t)indices.len * sizeof(uint32_t);
+    float *vdata = (float *)malloc(vbytes);
+    uint32_t *idata = (uint32_t *)malloc(ibytes);
+    if (vdata == NULL || idata == NULL) {
+        free(vdata);
+        free(idata);
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): out of memory staging mesh buffers\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return -1;
+    }
+    for (int64_t i = 0; i < verts.len; ++i) {
+        vdata[i] = (float)verts.ptr[i];
+    }
+    for (int64_t i = 0; i < indices.len; ++i) {
+        idata[i] = (uint32_t)indices.ptr[i];
+    }
+
+    VkBuffer vbuf = VK_NULL_HANDLE;
+    VkDeviceMemory vmem = VK_NULL_HANDLE;
+    VkBuffer ibuf = VK_NULL_HANDLE;
+    VkDeviceMemory imem = VK_NULL_HANDLE;
+
+    bool ok = create_buffer_and_upload(
+        (VkDeviceSize)vbytes,
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        vdata,
+        &vbuf,
+        &vmem
+    );
+    if (ok) {
+        ok = create_buffer_and_upload(
+            (VkDeviceSize)ibytes,
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            idata,
+            &ibuf,
+            &imem
+        );
+    }
+    free(vdata);
+    free(idata);
+
+    if (!ok) {
+        if (ibuf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(g_vk_device, ibuf, NULL);
+        }
+        if (imem != VK_NULL_HANDLE) {
+            vkFreeMemory(g_vk_device, imem, NULL);
+        }
+        if (vbuf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(g_vk_device, vbuf, NULL);
+        }
+        if (vmem != VK_NULL_HANDLE) {
+            vkFreeMemory(g_vk_device, vmem, NULL);
+        }
+        return -1;
+    }
+
+    g_vk_meshes[slot].active = true;
+    g_vk_meshes[slot].vbuf = vbuf;
+    g_vk_meshes[slot].vmem = vmem;
+    g_vk_meshes[slot].ibuf = ibuf;
+    g_vk_meshes[slot].imem = imem;
+    g_vk_meshes[slot].index_count = (uint32_t)indices.len;
+    return (int64_t)slot;
+}
+
+void aware_gfx3d_mesh_destroy(int64_t handle) {
+    if (handle < 0 || handle >= AWARE_GFX3D_MAX_MESHES) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): gfx3d_mesh_destroy invalid mesh handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        return;
+    }
+    AwareVkMeshSlot *slot = &g_vk_meshes[handle];
+    if (!slot->active) {
+        return;
+    }
+    if (g_vk_device != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(g_vk_device);
+        if (slot->ibuf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(g_vk_device, slot->ibuf, NULL);
+        }
+        if (slot->imem != VK_NULL_HANDLE) {
+            vkFreeMemory(g_vk_device, slot->imem, NULL);
+        }
+        if (slot->vbuf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(g_vk_device, slot->vbuf, NULL);
+        }
+        if (slot->vmem != VK_NULL_HANDLE) {
+            vkFreeMemory(g_vk_device, slot->vmem, NULL);
+        }
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
+    if (!g_vk_initialized || !g_vk_in_frame) {
+        return;
+    }
+    if (handle < 0 || handle >= AWARE_GFX3D_MAX_MESHES || !g_vk_meshes[handle].active) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): invalid mesh handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        return;
+    }
+
+    AwareVkPushConstants pc;
+    mat4_mul(g_view_proj_mat, model, pc.mvp);
+    pc.normal_col0[0] = model[0];
+    pc.normal_col0[1] = model[1];
+    pc.normal_col0[2] = model[2];
+    pc.normal_col0[3] = g_light_dir[0];
+
+    pc.normal_col1[0] = model[4];
+    pc.normal_col1[1] = model[5];
+    pc.normal_col1[2] = model[6];
+    pc.normal_col1[3] = g_light_dir[1];
+
+    pc.normal_col2[0] = model[8];
+    pc.normal_col2[1] = model[9];
+    pc.normal_col2[2] = model[10];
+    pc.normal_col2[3] = g_light_dir[2];
+
+    pc.light_color[0] = g_light_color[0];
+    pc.light_color[1] = g_light_color[1];
+    pc.light_color[2] = g_light_color[2];
+    pc.light_color[3] = 0.0f;
+
+    VkCommandBuffer cmd = g_vk_cmd_bufs[g_vk_cur_frame];
+    vkCmdPushConstants(
+        cmd,
+        g_vk_pipeline_layout,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        0u,
+        (uint32_t)sizeof(AwareVkPushConstants),
+        &pc
+    );
+    VkDeviceSize offset = 0u;
+    vkCmdBindVertexBuffers(cmd, 0u, 1u, &g_vk_meshes[handle].vbuf, &offset);
+    vkCmdBindIndexBuffer(cmd, g_vk_meshes[handle].ibuf, 0u, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(cmd, g_vk_meshes[handle].index_count, 1u, 0u, 0, 0u);
+}
+
+void aware_gfx3d_draw_mesh(int64_t handle, AwareConstSlice_Float model_mat) {
+    if (model_mat.ptr == NULL || model_mat.len != 16) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): gfx3d_draw_mesh expects 16-element 4x4 matrix slice, got %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)model_mat.len
+        );
+        fflush(stderr);
+        return;
+    }
+    float model[16];
+    for (int i = 0; i < 16; ++i) {
+        model[i] = (float)model_mat.ptr[i];
+    }
+    draw_mesh_with_mat4(handle, model);
+}
+
+void aware_gfx3d_draw_mesh_trs(
+    int64_t handle,
+    double tx,
+    double ty,
+    double tz,
+    double rx,
+    double ry,
+    double rz,
+    double sx,
+    double sy,
+    double sz
+) {
+    float cx = cosf((float)rx);
+    float srx = sinf((float)rx);
+    float cy = cosf((float)ry);
+    float sry = sinf((float)ry);
+    float cz = cosf((float)rz);
+    float srz = sinf((float)rz);
+
+    float m[16];
+    m[0] = (cz * cy) * (float)sx;
+    m[1] = (srz * cy) * (float)sx;
+    m[2] = (-sry) * (float)sx;
+    m[3] = 0.0f;
+
+    m[4] = (cz * sry * srx - srz * cx) * (float)sy;
+    m[5] = (srz * sry * srx + cz * cx) * (float)sy;
+    m[6] = (cy * srx) * (float)sy;
+    m[7] = 0.0f;
+
+    m[8] = (cz * sry * cx + srz * srx) * (float)sz;
+    m[9] = (srz * sry * cx - cz * srx) * (float)sz;
+    m[10] = (cy * cx) * (float)sz;
+    m[11] = 0.0f;
+
+    m[12] = (float)tx;
+    m[13] = (float)ty;
+    m[14] = (float)tz;
+    m[15] = 1.0f;
+
+    draw_mesh_with_mat4(handle, m);
+}
+
+AwareString aware_gfx3d_backend_name(void) {
+    static const char k_name[] = "Vulkan 1.4";
+    AwareString s;
+    s.ptr = k_name;
+    s.len = sizeof(k_name) - 1u;
+    return s;
+}
+
+AwareString aware_gfx3d_version_string(void) {
+    AwareString s;
+    s.ptr = g_version_buf;
+    s.len = g_version_len;
+    return s;
+}
+
+/* === Input & Timing === */
+
+int64_t aware_gfx3d_poll_event(void) {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            g_quit_requested = true;
+        } else if (
+            ev.type == SDL_EVENT_WINDOW_RESIZED ||
+            ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+        ) {
+            g_vk_need_resize = true;
+        }
+    }
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return g_quit_requested ? 1 : 0;
+}
+
+int64_t aware_gfx3d_key_down(int64_t scancode) {
+    int numkeys = 0;
+    const bool *state = SDL_GetKeyboardState(&numkeys);
+    if (state == NULL || scancode < 0 || scancode >= (int64_t)numkeys) {
+        return 0;
+    }
+    return state[(int)scancode] ? 1 : 0;
+}
+
+int64_t aware_gfx3d_mouse_x(void) {
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return (int64_t)g_mouse_x;
+}
+
+int64_t aware_gfx3d_mouse_y(void) {
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return (int64_t)g_mouse_y;
+}
+
+int64_t aware_gfx3d_mouse_down(int64_t button) {
+    if (button < 1 || button > 5) {
+        return 0;
+    }
+    g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
+    return (g_mouse_buttons & SDL_BUTTON_MASK((int)button)) != 0u ? 1 : 0;
+}
+
+int64_t aware_gfx3d_time_ticks_ms(void) {
+    return (int64_t)SDL_GetTicks();
+}
+
+double aware_gfx3d_time_delta(void) {
+    Uint64 now = SDL_GetTicksNS();
+    if (!g_has_delta_stamp) {
+        g_last_delta_ns = now;
+        g_has_delta_stamp = true;
+        return 1.0 / 60.0;
+    }
+    Uint64 elapsed_ns = (now >= g_last_delta_ns) ? (now - g_last_delta_ns) : 0u;
+    g_last_delta_ns = now;
+
+    double dt = (double)elapsed_ns / 1000000000.0;
+    if (dt < 0.0) {
+        dt = 0.0;
+    } else if (dt > 0.25) {
+        dt = 0.25;
+    }
+    return dt;
+}

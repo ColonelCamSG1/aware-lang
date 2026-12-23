@@ -1,0 +1,93 @@
+/* Aware Official 3D Graphics OS Bridge Header (Zone 1 — Vulkan 1.4 Backend)
+ * Implements the exact same backend-agnostic C11 ABI as os_bridge/gfx3d_gl_bridge.h
+ * for os_bridge/gfx3d.aware so games switch backends via `--gfx3d=vulkan` with
+ * zero Aware source changes.
+ */
+#ifndef AWARE_GFX3D_VK_BRIDGE_H
+#define AWARE_GFX3D_VK_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef AWARE_STRING_DEFINED
+#define AWARE_STRING_DEFINED
+typedef struct {
+    const char *ptr;
+    size_t len;
+} AwareString;
+#endif
+
+#ifndef AWARE_CONST_SLICE_Float_DEFINED
+#define AWARE_CONST_SLICE_Float_DEFINED
+typedef struct {
+    const double *ptr;
+    int64_t len;
+} AwareConstSlice_Float;
+#endif
+
+#ifndef AWARE_CONST_SLICE_Int_DEFINED
+#define AWARE_CONST_SLICE_Int_DEFINED
+typedef struct {
+    const int64_t *ptr;
+    int64_t len;
+} AwareConstSlice_Int;
+#endif
+
+/* Lifecycle & Window / Frame Control (w [Display]) */
+int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height);
+void aware_gfx3d_close(void);
+void aware_gfx3d_begin_frame(double r, double g, double b);
+void aware_gfx3d_end_frame(void);
+
+/* Camera & Lighting (w [Display]) */
+void aware_gfx3d_set_camera(
+    double eye_x,
+    double eye_y,
+    double eye_z,
+    double target_x,
+    double target_y,
+    double target_z,
+    double fov_deg,
+    double near_z,
+    double far_z
+);
+void aware_gfx3d_set_light(
+    double dir_x,
+    double dir_y,
+    double dir_z,
+    double r,
+    double g,
+    double b
+);
+
+/* Mesh Handles & Drawing (w [Display]) */
+int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices);
+void aware_gfx3d_mesh_destroy(int64_t handle);
+void aware_gfx3d_draw_mesh(int64_t handle, AwareConstSlice_Float model_mat);
+void aware_gfx3d_draw_mesh_trs(
+    int64_t handle,
+    double tx,
+    double ty,
+    double tz,
+    double rx,
+    double ry,
+    double rz,
+    double sx,
+    double sy,
+    double sz
+);
+
+/* Backend Introspection (r [Display]) */
+AwareString aware_gfx3d_backend_name(void);
+AwareString aware_gfx3d_version_string(void);
+
+/* Input & Frame Timing (r [Input] / r [Time]) */
+int64_t aware_gfx3d_poll_event(void);
+int64_t aware_gfx3d_key_down(int64_t scancode);
+int64_t aware_gfx3d_mouse_x(void);
+int64_t aware_gfx3d_mouse_y(void);
+int64_t aware_gfx3d_mouse_down(int64_t button);
+int64_t aware_gfx3d_time_ticks_ms(void);
+double aware_gfx3d_time_delta(void);
+
+#endif /* AWARE_GFX3D_VK_BRIDGE_H */
