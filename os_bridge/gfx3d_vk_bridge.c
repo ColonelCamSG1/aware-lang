@@ -35,7 +35,9 @@
 #endif
 
 #define AWARE_GFX3D_MAX_MESHES 512
-#define AWARE_GFX3D_VERTEX_STRIDE 9 /* px, py, pz, nx, ny, nz, r, g, b */
+#define AWARE_GFX3D_MAX_TEXTURES 256
+#define AWARE_GFX3D_MAX_TEXTURE_DIM 8192
+#define AWARE_GFX3D_VERTEX_STRIDE 11 /* px, py, pz, nx, ny, nz, r, g, b, u, v */
 #define AWARE_VK_MAX_FRAMES_IN_FLIGHT 2
 #define AWARE_VK_MAX_SWAP_IMAGES 16
 
@@ -57,135 +59,165 @@ typedef struct {
     uint32_t index_count;
 } AwareVkMeshSlot;
 
-/* Precompiled SPIR-V 1.3 bytecode (matches GLSL 4.60 Core vertex + fragment shaders). */
-static const uint32_t k_aware_vk_vert_spv[393] = {
-    0x07230203u, 0x00010300u, 0x00000000u, 0x00000043u, 0x00000000u, 0x00020011u,
+typedef struct {
+    bool active;
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+    VkDescriptorSet desc_set;
+    uint32_t width;
+    uint32_t height;
+} AwareVkTextureSlot;
+
+/* Precompiled SPIR-V 1.3 bytecode (matches GLSL 4.60 Core vertex + fragment shaders with UVs + sampler2D). */
+static const uint32_t k_aware_vk_vert_spv[430] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x00000049u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
-    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x000b000fu, 0x00000000u,
+    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x000d000fu, 0x00000000u,
     0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00000005u,
-    0x00000006u, 0x00000007u, 0x00000008u, 0x00040047u, 0x00000003u, 0x0000001eu,
-    0x00000000u, 0x00040047u, 0x00000004u, 0x0000001eu, 0x00000001u, 0x00040047u,
-    0x00000005u, 0x0000001eu, 0x00000002u, 0x00040047u, 0x00000006u, 0x0000000bu,
-    0x00000000u, 0x00040047u, 0x00000007u, 0x0000001eu, 0x00000000u, 0x00040047u,
-    0x00000008u, 0x0000001eu, 0x00000001u, 0x00030047u, 0x00000011u, 0x00000002u,
-    0x00040048u, 0x00000011u, 0x00000000u, 0x00000005u, 0x00050048u, 0x00000011u,
-    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000011u, 0x00000000u,
-    0x00000007u, 0x00000010u, 0x00050048u, 0x00000011u, 0x00000001u, 0x00000023u,
-    0x00000040u, 0x00050048u, 0x00000011u, 0x00000002u, 0x00000023u, 0x00000050u,
-    0x00050048u, 0x00000011u, 0x00000003u, 0x00000023u, 0x00000060u, 0x00050048u,
-    0x00000011u, 0x00000004u, 0x00000023u, 0x00000070u, 0x00020013u, 0x0000000au,
-    0x00030021u, 0x0000000bu, 0x0000000au, 0x00030016u, 0x0000000cu, 0x00000020u,
-    0x00040017u, 0x0000000du, 0x0000000cu, 0x00000003u, 0x00040017u, 0x0000000eu,
-    0x0000000cu, 0x00000004u, 0x00040018u, 0x0000000fu, 0x0000000eu, 0x00000004u,
-    0x00040015u, 0x00000010u, 0x00000020u, 0x00000000u, 0x0007001eu, 0x00000011u,
-    0x0000000fu, 0x0000000eu, 0x0000000eu, 0x0000000eu, 0x0000000eu, 0x00040020u,
-    0x00000012u, 0x00000001u, 0x0000000du, 0x00040020u, 0x00000013u, 0x00000003u,
-    0x0000000du, 0x00040020u, 0x00000014u, 0x00000003u, 0x0000000eu, 0x00040020u,
-    0x00000015u, 0x00000009u, 0x00000011u, 0x00040020u, 0x00000016u, 0x00000009u,
-    0x0000000fu, 0x00040020u, 0x00000017u, 0x00000009u, 0x0000000eu, 0x0004002bu,
-    0x0000000cu, 0x00000018u, 0x3f800000u, 0x0004002bu, 0x00000010u, 0x00000019u,
-    0x00000000u, 0x0004002bu, 0x00000010u, 0x0000001au, 0x00000001u, 0x0004002bu,
-    0x00000010u, 0x0000001bu, 0x00000002u, 0x0004002bu, 0x00000010u, 0x0000001cu,
-    0x00000003u, 0x0004003bu, 0x00000012u, 0x00000003u, 0x00000001u, 0x0004003bu,
-    0x00000012u, 0x00000004u, 0x00000001u, 0x0004003bu, 0x00000012u, 0x00000005u,
-    0x00000001u, 0x0004003bu, 0x00000014u, 0x00000006u, 0x00000003u, 0x0004003bu,
-    0x00000013u, 0x00000007u, 0x00000003u, 0x0004003bu, 0x00000013u, 0x00000008u,
-    0x00000003u, 0x0004003bu, 0x00000015u, 0x00000009u, 0x00000009u, 0x00050036u,
-    0x0000000au, 0x00000002u, 0x00000000u, 0x0000000bu, 0x000200f8u, 0x0000001du,
-    0x00050041u, 0x00000016u, 0x0000001eu, 0x00000009u, 0x00000019u, 0x0004003du,
-    0x0000000fu, 0x0000001fu, 0x0000001eu, 0x0004003du, 0x0000000du, 0x00000020u,
-    0x00000003u, 0x00050051u, 0x0000000cu, 0x00000021u, 0x00000020u, 0x00000000u,
-    0x00050051u, 0x0000000cu, 0x00000022u, 0x00000020u, 0x00000001u, 0x00050051u,
-    0x0000000cu, 0x00000023u, 0x00000020u, 0x00000002u, 0x00070050u, 0x0000000eu,
-    0x00000024u, 0x00000021u, 0x00000022u, 0x00000023u, 0x00000018u, 0x00050091u,
-    0x0000000eu, 0x00000025u, 0x0000001fu, 0x00000024u, 0x0003003eu, 0x00000006u,
-    0x00000025u, 0x0004003du, 0x0000000du, 0x00000026u, 0x00000004u, 0x00050051u,
-    0x0000000cu, 0x00000027u, 0x00000026u, 0x00000000u, 0x00050051u, 0x0000000cu,
-    0x00000028u, 0x00000026u, 0x00000001u, 0x00050051u, 0x0000000cu, 0x00000029u,
-    0x00000026u, 0x00000002u, 0x00050041u, 0x00000017u, 0x0000002au, 0x00000009u,
-    0x0000001au, 0x0004003du, 0x0000000eu, 0x0000002bu, 0x0000002au, 0x00050051u,
-    0x0000000cu, 0x0000002cu, 0x0000002bu, 0x00000000u, 0x00050051u, 0x0000000cu,
-    0x0000002du, 0x0000002bu, 0x00000001u, 0x00050051u, 0x0000000cu, 0x0000002eu,
-    0x0000002bu, 0x00000002u, 0x00060050u, 0x0000000du, 0x0000002fu, 0x0000002cu,
-    0x0000002du, 0x0000002eu, 0x0005008eu, 0x0000000du, 0x00000030u, 0x0000002fu,
-    0x00000027u, 0x00050041u, 0x00000017u, 0x00000031u, 0x00000009u, 0x0000001bu,
-    0x0004003du, 0x0000000eu, 0x00000032u, 0x00000031u, 0x00050051u, 0x0000000cu,
-    0x00000033u, 0x00000032u, 0x00000000u, 0x00050051u, 0x0000000cu, 0x00000034u,
-    0x00000032u, 0x00000001u, 0x00050051u, 0x0000000cu, 0x00000035u, 0x00000032u,
-    0x00000002u, 0x00060050u, 0x0000000du, 0x00000036u, 0x00000033u, 0x00000034u,
-    0x00000035u, 0x0005008eu, 0x0000000du, 0x00000037u, 0x00000036u, 0x00000028u,
-    0x00050041u, 0x00000017u, 0x00000038u, 0x00000009u, 0x0000001cu, 0x0004003du,
-    0x0000000eu, 0x00000039u, 0x00000038u, 0x00050051u, 0x0000000cu, 0x0000003au,
-    0x00000039u, 0x00000000u, 0x00050051u, 0x0000000cu, 0x0000003bu, 0x00000039u,
-    0x00000001u, 0x00050051u, 0x0000000cu, 0x0000003cu, 0x00000039u, 0x00000002u,
-    0x00060050u, 0x0000000du, 0x0000003du, 0x0000003au, 0x0000003bu, 0x0000003cu,
-    0x0005008eu, 0x0000000du, 0x0000003eu, 0x0000003du, 0x00000029u, 0x00050081u,
-    0x0000000du, 0x0000003fu, 0x00000030u, 0x00000037u, 0x00050081u, 0x0000000du,
-    0x00000040u, 0x0000003fu, 0x0000003eu, 0x0006000cu, 0x0000000du, 0x00000041u,
-    0x00000001u, 0x00000045u, 0x00000040u, 0x0003003eu, 0x00000007u, 0x00000041u,
-    0x0004003du, 0x0000000du, 0x00000042u, 0x00000005u, 0x0003003eu, 0x00000008u,
-    0x00000042u, 0x000100fdu, 0x00010038u
+    0x00000006u, 0x00000007u, 0x00000008u, 0x00000009u, 0x0000000au, 0x00040047u,
+    0x00000003u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000004u, 0x0000001eu,
+    0x00000001u, 0x00040047u, 0x00000005u, 0x0000001eu, 0x00000002u, 0x00040047u,
+    0x00000006u, 0x0000001eu, 0x00000003u, 0x00040047u, 0x00000007u, 0x0000000bu,
+    0x00000000u, 0x00040047u, 0x00000008u, 0x0000001eu, 0x00000000u, 0x00040047u,
+    0x00000009u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000000au, 0x0000001eu,
+    0x00000002u, 0x00030047u, 0x00000014u, 0x00000002u, 0x00040048u, 0x00000014u,
+    0x00000000u, 0x00000005u, 0x00050048u, 0x00000014u, 0x00000000u, 0x00000023u,
+    0x00000000u, 0x00050048u, 0x00000014u, 0x00000000u, 0x00000007u, 0x00000010u,
+    0x00050048u, 0x00000014u, 0x00000001u, 0x00000023u, 0x00000040u, 0x00050048u,
+    0x00000014u, 0x00000002u, 0x00000023u, 0x00000050u, 0x00050048u, 0x00000014u,
+    0x00000003u, 0x00000023u, 0x00000060u, 0x00050048u, 0x00000014u, 0x00000004u,
+    0x00000023u, 0x00000070u, 0x00020013u, 0x0000000cu, 0x00030021u, 0x0000000du,
+    0x0000000cu, 0x00030016u, 0x0000000eu, 0x00000020u, 0x00040017u, 0x0000000fu,
+    0x0000000eu, 0x00000002u, 0x00040017u, 0x00000010u, 0x0000000eu, 0x00000003u,
+    0x00040017u, 0x00000011u, 0x0000000eu, 0x00000004u, 0x00040018u, 0x00000012u,
+    0x00000011u, 0x00000004u, 0x00040015u, 0x00000013u, 0x00000020u, 0x00000000u,
+    0x0007001eu, 0x00000014u, 0x00000012u, 0x00000011u, 0x00000011u, 0x00000011u,
+    0x00000011u, 0x00040020u, 0x00000015u, 0x00000001u, 0x0000000fu, 0x00040020u,
+    0x00000016u, 0x00000001u, 0x00000010u, 0x00040020u, 0x00000017u, 0x00000003u,
+    0x0000000fu, 0x00040020u, 0x00000018u, 0x00000003u, 0x00000010u, 0x00040020u,
+    0x00000019u, 0x00000003u, 0x00000011u, 0x00040020u, 0x0000001au, 0x00000009u,
+    0x00000014u, 0x00040020u, 0x0000001bu, 0x00000009u, 0x00000012u, 0x00040020u,
+    0x0000001cu, 0x00000009u, 0x00000011u, 0x0004002bu, 0x0000000eu, 0x0000001du,
+    0x3f800000u, 0x0004002bu, 0x00000013u, 0x0000001eu, 0x00000000u, 0x0004002bu,
+    0x00000013u, 0x0000001fu, 0x00000001u, 0x0004002bu, 0x00000013u, 0x00000020u,
+    0x00000002u, 0x0004002bu, 0x00000013u, 0x00000021u, 0x00000003u, 0x0004003bu,
+    0x00000016u, 0x00000003u, 0x00000001u, 0x0004003bu, 0x00000016u, 0x00000004u,
+    0x00000001u, 0x0004003bu, 0x00000016u, 0x00000005u, 0x00000001u, 0x0004003bu,
+    0x00000015u, 0x00000006u, 0x00000001u, 0x0004003bu, 0x00000019u, 0x00000007u,
+    0x00000003u, 0x0004003bu, 0x00000018u, 0x00000008u, 0x00000003u, 0x0004003bu,
+    0x00000018u, 0x00000009u, 0x00000003u, 0x0004003bu, 0x00000017u, 0x0000000au,
+    0x00000003u, 0x0004003bu, 0x0000001au, 0x0000000bu, 0x00000009u, 0x00050036u,
+    0x0000000cu, 0x00000002u, 0x00000000u, 0x0000000du, 0x000200f8u, 0x00000022u,
+    0x00050041u, 0x0000001bu, 0x00000023u, 0x0000000bu, 0x0000001eu, 0x0004003du,
+    0x00000012u, 0x00000024u, 0x00000023u, 0x0004003du, 0x00000010u, 0x00000025u,
+    0x00000003u, 0x00050051u, 0x0000000eu, 0x00000026u, 0x00000025u, 0x00000000u,
+    0x00050051u, 0x0000000eu, 0x00000027u, 0x00000025u, 0x00000001u, 0x00050051u,
+    0x0000000eu, 0x00000028u, 0x00000025u, 0x00000002u, 0x00070050u, 0x00000011u,
+    0x00000029u, 0x00000026u, 0x00000027u, 0x00000028u, 0x0000001du, 0x00050091u,
+    0x00000011u, 0x0000002au, 0x00000024u, 0x00000029u, 0x0003003eu, 0x00000007u,
+    0x0000002au, 0x0004003du, 0x00000010u, 0x0000002bu, 0x00000004u, 0x00050051u,
+    0x0000000eu, 0x0000002cu, 0x0000002bu, 0x00000000u, 0x00050051u, 0x0000000eu,
+    0x0000002du, 0x0000002bu, 0x00000001u, 0x00050051u, 0x0000000eu, 0x0000002eu,
+    0x0000002bu, 0x00000002u, 0x00050041u, 0x0000001cu, 0x0000002fu, 0x0000000bu,
+    0x0000001fu, 0x0004003du, 0x00000011u, 0x00000030u, 0x0000002fu, 0x00050051u,
+    0x0000000eu, 0x00000031u, 0x00000030u, 0x00000000u, 0x00050051u, 0x0000000eu,
+    0x00000032u, 0x00000030u, 0x00000001u, 0x00050051u, 0x0000000eu, 0x00000033u,
+    0x00000030u, 0x00000002u, 0x00060050u, 0x00000010u, 0x00000034u, 0x00000031u,
+    0x00000032u, 0x00000033u, 0x0005008eu, 0x00000010u, 0x00000035u, 0x00000034u,
+    0x0000002cu, 0x00050041u, 0x0000001cu, 0x00000036u, 0x0000000bu, 0x00000020u,
+    0x0004003du, 0x00000011u, 0x00000037u, 0x00000036u, 0x00050051u, 0x0000000eu,
+    0x00000038u, 0x00000037u, 0x00000000u, 0x00050051u, 0x0000000eu, 0x00000039u,
+    0x00000037u, 0x00000001u, 0x00050051u, 0x0000000eu, 0x0000003au, 0x00000037u,
+    0x00000002u, 0x00060050u, 0x00000010u, 0x0000003bu, 0x00000038u, 0x00000039u,
+    0x0000003au, 0x0005008eu, 0x00000010u, 0x0000003cu, 0x0000003bu, 0x0000002du,
+    0x00050041u, 0x0000001cu, 0x0000003du, 0x0000000bu, 0x00000021u, 0x0004003du,
+    0x00000011u, 0x0000003eu, 0x0000003du, 0x00050051u, 0x0000000eu, 0x0000003fu,
+    0x0000003eu, 0x00000000u, 0x00050051u, 0x0000000eu, 0x00000040u, 0x0000003eu,
+    0x00000001u, 0x00050051u, 0x0000000eu, 0x00000041u, 0x0000003eu, 0x00000002u,
+    0x00060050u, 0x00000010u, 0x00000042u, 0x0000003fu, 0x00000040u, 0x00000041u,
+    0x0005008eu, 0x00000010u, 0x00000043u, 0x00000042u, 0x0000002eu, 0x00050081u,
+    0x00000010u, 0x00000044u, 0x00000035u, 0x0000003cu, 0x00050081u, 0x00000010u,
+    0x00000045u, 0x00000044u, 0x00000043u, 0x0006000cu, 0x00000010u, 0x00000046u,
+    0x00000001u, 0x00000045u, 0x00000045u, 0x0003003eu, 0x00000008u, 0x00000046u,
+    0x0004003du, 0x00000010u, 0x00000047u, 0x00000005u, 0x0003003eu, 0x00000009u,
+    0x00000047u, 0x0004003du, 0x0000000fu, 0x00000048u, 0x00000006u, 0x0003003eu,
+    0x0000000au, 0x00000048u, 0x000100fdu, 0x00010038u
 };
 
-static const uint32_t k_aware_vk_frag_spv[344] = {
-    0x07230203u, 0x00010300u, 0x00000000u, 0x0000003cu, 0x00000000u, 0x00020011u,
+static const uint32_t k_aware_vk_frag_spv[429] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x0000004bu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
-    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0008000fu, 0x00000004u,
+    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000004u,
     0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00000005u,
-    0x00030010u, 0x00000002u, 0x00000007u, 0x00040047u, 0x00000003u, 0x0000001eu,
-    0x00000000u, 0x00040047u, 0x00000004u, 0x0000001eu, 0x00000001u, 0x00040047u,
-    0x00000005u, 0x0000001eu, 0x00000000u, 0x00030047u, 0x0000000eu, 0x00000002u,
-    0x00040048u, 0x0000000eu, 0x00000000u, 0x00000005u, 0x00050048u, 0x0000000eu,
-    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000eu, 0x00000000u,
-    0x00000007u, 0x00000010u, 0x00050048u, 0x0000000eu, 0x00000001u, 0x00000023u,
-    0x00000040u, 0x00050048u, 0x0000000eu, 0x00000002u, 0x00000023u, 0x00000050u,
-    0x00050048u, 0x0000000eu, 0x00000003u, 0x00000023u, 0x00000060u, 0x00050048u,
-    0x0000000eu, 0x00000004u, 0x00000023u, 0x00000070u, 0x00020013u, 0x00000007u,
-    0x00030021u, 0x00000008u, 0x00000007u, 0x00030016u, 0x00000009u, 0x00000020u,
-    0x00040017u, 0x0000000au, 0x00000009u, 0x00000003u, 0x00040017u, 0x0000000bu,
-    0x00000009u, 0x00000004u, 0x00040018u, 0x0000000cu, 0x0000000bu, 0x00000004u,
-    0x00040015u, 0x0000000du, 0x00000020u, 0x00000000u, 0x0007001eu, 0x0000000eu,
-    0x0000000cu, 0x0000000bu, 0x0000000bu, 0x0000000bu, 0x0000000bu, 0x00040020u,
-    0x0000000fu, 0x00000001u, 0x0000000au, 0x00040020u, 0x00000010u, 0x00000003u,
-    0x0000000bu, 0x00040020u, 0x00000011u, 0x00000009u, 0x0000000eu, 0x00040020u,
-    0x00000012u, 0x00000009u, 0x0000000bu, 0x0004002bu, 0x00000009u, 0x00000013u,
-    0x00000000u, 0x0004002bu, 0x00000009u, 0x00000014u, 0x3f800000u, 0x0004002bu,
-    0x00000009u, 0x00000015u, 0x3e3851ecu, 0x0004002bu, 0x00000009u, 0x00000016u,
-    0x3e4ccccdu, 0x0004002bu, 0x00000009u, 0x00000017u, 0x3e75c28fu, 0x0006002cu,
-    0x0000000au, 0x00000018u, 0x00000015u, 0x00000016u, 0x00000017u, 0x0004002bu,
-    0x0000000du, 0x00000019u, 0x00000001u, 0x0004002bu, 0x0000000du, 0x0000001au,
-    0x00000002u, 0x0004002bu, 0x0000000du, 0x0000001bu, 0x00000003u, 0x0004002bu,
-    0x0000000du, 0x0000001cu, 0x00000004u, 0x0004003bu, 0x0000000fu, 0x00000003u,
-    0x00000001u, 0x0004003bu, 0x0000000fu, 0x00000004u, 0x00000001u, 0x0004003bu,
-    0x00000010u, 0x00000005u, 0x00000003u, 0x0004003bu, 0x00000011u, 0x00000006u,
-    0x00000009u, 0x00050036u, 0x00000007u, 0x00000002u, 0x00000000u, 0x00000008u,
-    0x000200f8u, 0x0000001du, 0x0004003du, 0x0000000au, 0x0000001eu, 0x00000003u,
-    0x0006000cu, 0x0000000au, 0x0000001fu, 0x00000001u, 0x00000045u, 0x0000001eu,
-    0x00050041u, 0x00000012u, 0x00000020u, 0x00000006u, 0x00000019u, 0x0004003du,
-    0x0000000bu, 0x00000021u, 0x00000020u, 0x00050051u, 0x00000009u, 0x00000022u,
-    0x00000021u, 0x00000003u, 0x00050041u, 0x00000012u, 0x00000023u, 0x00000006u,
-    0x0000001au, 0x0004003du, 0x0000000bu, 0x00000024u, 0x00000023u, 0x00050051u,
-    0x00000009u, 0x00000025u, 0x00000024u, 0x00000003u, 0x00050041u, 0x00000012u,
-    0x00000026u, 0x00000006u, 0x0000001bu, 0x0004003du, 0x0000000bu, 0x00000027u,
-    0x00000026u, 0x00050051u, 0x00000009u, 0x00000028u, 0x00000027u, 0x00000003u,
-    0x00060050u, 0x0000000au, 0x00000029u, 0x00000022u, 0x00000025u, 0x00000028u,
-    0x0004007fu, 0x0000000au, 0x0000002au, 0x00000029u, 0x0006000cu, 0x0000000au,
-    0x0000002bu, 0x00000001u, 0x00000045u, 0x0000002au, 0x00050094u, 0x00000009u,
-    0x0000002cu, 0x0000001fu, 0x0000002bu, 0x0007000cu, 0x00000009u, 0x0000002du,
-    0x00000001u, 0x00000028u, 0x0000002cu, 0x00000013u, 0x00050041u, 0x00000012u,
-    0x0000002eu, 0x00000006u, 0x0000001cu, 0x0004003du, 0x0000000bu, 0x0000002fu,
-    0x0000002eu, 0x00050051u, 0x00000009u, 0x00000030u, 0x0000002fu, 0x00000000u,
-    0x00050051u, 0x00000009u, 0x00000031u, 0x0000002fu, 0x00000001u, 0x00050051u,
-    0x00000009u, 0x00000032u, 0x0000002fu, 0x00000002u, 0x00060050u, 0x0000000au,
-    0x00000033u, 0x00000030u, 0x00000031u, 0x00000032u, 0x0005008eu, 0x0000000au,
-    0x00000034u, 0x00000033u, 0x0000002du, 0x00050081u, 0x0000000au, 0x00000035u,
-    0x00000018u, 0x00000034u, 0x0004003du, 0x0000000au, 0x00000036u, 0x00000004u,
-    0x00050085u, 0x0000000au, 0x00000037u, 0x00000036u, 0x00000035u, 0x00050051u,
-    0x00000009u, 0x00000038u, 0x00000037u, 0x00000000u, 0x00050051u, 0x00000009u,
-    0x00000039u, 0x00000037u, 0x00000001u, 0x00050051u, 0x00000009u, 0x0000003au,
-    0x00000037u, 0x00000002u, 0x00070050u, 0x0000000bu, 0x0000003bu, 0x00000038u,
-    0x00000039u, 0x0000003au, 0x00000014u, 0x0003003eu, 0x00000005u, 0x0000003bu,
-    0x000100fdu, 0x00010038u
+    0x00000006u, 0x00030010u, 0x00000002u, 0x00000007u, 0x00040047u, 0x00000003u,
+    0x0000001eu, 0x00000000u, 0x00040047u, 0x00000004u, 0x0000001eu, 0x00000001u,
+    0x00040047u, 0x00000005u, 0x0000001eu, 0x00000002u, 0x00040047u, 0x00000006u,
+    0x0000001eu, 0x00000000u, 0x00040047u, 0x00000008u, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x00000008u, 0x00000021u, 0x00000000u, 0x00030047u, 0x00000011u,
+    0x00000002u, 0x00040048u, 0x00000011u, 0x00000000u, 0x00000005u, 0x00050048u,
+    0x00000011u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000011u,
+    0x00000000u, 0x00000007u, 0x00000010u, 0x00050048u, 0x00000011u, 0x00000001u,
+    0x00000023u, 0x00000040u, 0x00050048u, 0x00000011u, 0x00000002u, 0x00000023u,
+    0x00000050u, 0x00050048u, 0x00000011u, 0x00000003u, 0x00000023u, 0x00000060u,
+    0x00050048u, 0x00000011u, 0x00000004u, 0x00000023u, 0x00000070u, 0x00020013u,
+    0x00000009u, 0x00030021u, 0x0000000au, 0x00000009u, 0x00030016u, 0x0000000bu,
+    0x00000020u, 0x00040017u, 0x0000000cu, 0x0000000bu, 0x00000002u, 0x00040017u,
+    0x0000000du, 0x0000000bu, 0x00000003u, 0x00040017u, 0x0000000eu, 0x0000000bu,
+    0x00000004u, 0x00040018u, 0x0000000fu, 0x0000000eu, 0x00000004u, 0x00040015u,
+    0x00000010u, 0x00000020u, 0x00000000u, 0x0007001eu, 0x00000011u, 0x0000000fu,
+    0x0000000eu, 0x0000000eu, 0x0000000eu, 0x0000000eu, 0x00090019u, 0x00000012u,
+    0x0000000bu, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
+    0x00000000u, 0x0003001bu, 0x00000013u, 0x00000012u, 0x00040020u, 0x00000014u,
+    0x00000001u, 0x0000000cu, 0x00040020u, 0x00000015u, 0x00000001u, 0x0000000du,
+    0x00040020u, 0x00000016u, 0x00000003u, 0x0000000eu, 0x00040020u, 0x00000017u,
+    0x00000009u, 0x00000011u, 0x00040020u, 0x00000018u, 0x00000009u, 0x0000000eu,
+    0x00040020u, 0x00000019u, 0x00000000u, 0x00000013u, 0x0004002bu, 0x0000000bu,
+    0x0000001au, 0x00000000u, 0x0004002bu, 0x0000000bu, 0x0000001bu, 0x3e3851ecu,
+    0x0004002bu, 0x0000000bu, 0x0000001cu, 0x3e4ccccdu, 0x0004002bu, 0x0000000bu,
+    0x0000001du, 0x3e75c28fu, 0x0006002cu, 0x0000000du, 0x0000001eu, 0x0000001bu,
+    0x0000001cu, 0x0000001du, 0x0004002bu, 0x00000010u, 0x0000001fu, 0x00000001u,
+    0x0004002bu, 0x00000010u, 0x00000020u, 0x00000002u, 0x0004002bu, 0x00000010u,
+    0x00000021u, 0x00000003u, 0x0004002bu, 0x00000010u, 0x00000022u, 0x00000004u,
+    0x0004003bu, 0x00000015u, 0x00000003u, 0x00000001u, 0x0004003bu, 0x00000015u,
+    0x00000004u, 0x00000001u, 0x0004003bu, 0x00000014u, 0x00000005u, 0x00000001u,
+    0x0004003bu, 0x00000016u, 0x00000006u, 0x00000003u, 0x0004003bu, 0x00000017u,
+    0x00000007u, 0x00000009u, 0x0004003bu, 0x00000019u, 0x00000008u, 0x00000000u,
+    0x00050036u, 0x00000009u, 0x00000002u, 0x00000000u, 0x0000000au, 0x000200f8u,
+    0x00000023u, 0x0004003du, 0x0000000du, 0x00000024u, 0x00000003u, 0x0006000cu,
+    0x0000000du, 0x00000025u, 0x00000001u, 0x00000045u, 0x00000024u, 0x00050041u,
+    0x00000018u, 0x00000026u, 0x00000007u, 0x0000001fu, 0x0004003du, 0x0000000eu,
+    0x00000027u, 0x00000026u, 0x00050051u, 0x0000000bu, 0x00000028u, 0x00000027u,
+    0x00000003u, 0x00050041u, 0x00000018u, 0x00000029u, 0x00000007u, 0x00000020u,
+    0x0004003du, 0x0000000eu, 0x0000002au, 0x00000029u, 0x00050051u, 0x0000000bu,
+    0x0000002bu, 0x0000002au, 0x00000003u, 0x00050041u, 0x00000018u, 0x0000002cu,
+    0x00000007u, 0x00000021u, 0x0004003du, 0x0000000eu, 0x0000002du, 0x0000002cu,
+    0x00050051u, 0x0000000bu, 0x0000002eu, 0x0000002du, 0x00000003u, 0x00060050u,
+    0x0000000du, 0x0000002fu, 0x00000028u, 0x0000002bu, 0x0000002eu, 0x0004007fu,
+    0x0000000du, 0x00000030u, 0x0000002fu, 0x0006000cu, 0x0000000du, 0x00000031u,
+    0x00000001u, 0x00000045u, 0x00000030u, 0x00050094u, 0x0000000bu, 0x00000032u,
+    0x00000025u, 0x00000031u, 0x0007000cu, 0x0000000bu, 0x00000033u, 0x00000001u,
+    0x00000028u, 0x00000032u, 0x0000001au, 0x00050041u, 0x00000018u, 0x00000034u,
+    0x00000007u, 0x00000022u, 0x0004003du, 0x0000000eu, 0x00000035u, 0x00000034u,
+    0x00050051u, 0x0000000bu, 0x00000036u, 0x00000035u, 0x00000000u, 0x00050051u,
+    0x0000000bu, 0x00000037u, 0x00000035u, 0x00000001u, 0x00050051u, 0x0000000bu,
+    0x00000038u, 0x00000035u, 0x00000002u, 0x00060050u, 0x0000000du, 0x00000039u,
+    0x00000036u, 0x00000037u, 0x00000038u, 0x0005008eu, 0x0000000du, 0x0000003au,
+    0x00000039u, 0x00000033u, 0x00050081u, 0x0000000du, 0x0000003bu, 0x0000001eu,
+    0x0000003au, 0x0004003du, 0x00000013u, 0x0000003cu, 0x00000008u, 0x0004003du,
+    0x0000000cu, 0x0000003du, 0x00000005u, 0x00050057u, 0x0000000eu, 0x0000003eu,
+    0x0000003cu, 0x0000003du, 0x00050051u, 0x0000000bu, 0x0000003fu, 0x0000003eu,
+    0x00000000u, 0x00050051u, 0x0000000bu, 0x00000040u, 0x0000003eu, 0x00000001u,
+    0x00050051u, 0x0000000bu, 0x00000041u, 0x0000003eu, 0x00000002u, 0x00050051u,
+    0x0000000bu, 0x00000042u, 0x0000003eu, 0x00000003u, 0x00060050u, 0x0000000du,
+    0x00000043u, 0x0000003fu, 0x00000040u, 0x00000041u, 0x0004003du, 0x0000000du,
+    0x00000044u, 0x00000004u, 0x00050085u, 0x0000000du, 0x00000045u, 0x00000044u,
+    0x00000043u, 0x00050085u, 0x0000000du, 0x00000046u, 0x00000045u, 0x0000003bu,
+    0x00050051u, 0x0000000bu, 0x00000047u, 0x00000046u, 0x00000000u, 0x00050051u,
+    0x0000000bu, 0x00000048u, 0x00000046u, 0x00000001u, 0x00050051u, 0x0000000bu,
+    0x00000049u, 0x00000046u, 0x00000002u, 0x00070050u, 0x0000000eu, 0x0000004au,
+    0x00000047u, 0x00000048u, 0x00000049u, 0x00000042u, 0x0003003eu, 0x00000006u,
+    0x0000004au, 0x000100fdu, 0x00010038u
 };
 
 /* --- Global Vulkan State --- */
@@ -217,6 +249,9 @@ static VkDeviceMemory g_vk_depth_mem = VK_NULL_HANDLE;
 static VkImageView g_vk_depth_view = VK_NULL_HANDLE;
 
 static VkRenderPass g_vk_render_pass = VK_NULL_HANDLE;
+static VkDescriptorSetLayout g_vk_desc_layout = VK_NULL_HANDLE;
+static VkDescriptorPool g_vk_desc_pool = VK_NULL_HANDLE;
+static VkSampler g_vk_sampler = VK_NULL_HANDLE;
 static VkPipelineLayout g_vk_pipeline_layout = VK_NULL_HANDLE;
 static VkPipeline g_vk_pipeline = VK_NULL_HANDLE;
 static VkCommandPool g_vk_cmd_pool = VK_NULL_HANDLE;
@@ -231,6 +266,9 @@ static bool g_vk_in_frame = false;
 static bool g_vk_need_resize = false;
 
 static AwareVkMeshSlot g_vk_meshes[AWARE_GFX3D_MAX_MESHES];
+/* Slot 0 is reserved for the built-in 1x1 white fallback texture; user handles are 1..=256. */
+static AwareVkTextureSlot g_vk_textures[AWARE_GFX3D_MAX_TEXTURES + 1];
+static int64_t g_vk_bound_texture = 0;
 
 static int g_fb_width = 800;
 static int g_fb_height = 600;
@@ -1023,6 +1061,87 @@ static bool recreate_swapchain(void) {
     return create_swapchain_and_framebuffers();
 }
 
+static bool create_texture_descriptor_infra(void) {
+    VkDescriptorSetLayoutBinding sampler_binding;
+    memset(&sampler_binding, 0, sizeof(sampler_binding));
+    sampler_binding.binding = 0u;
+    sampler_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    sampler_binding.descriptorCount = 1u;
+    sampler_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dsl_info;
+    memset(&dsl_info, 0, sizeof(dsl_info));
+    dsl_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dsl_info.bindingCount = 1u;
+    dsl_info.pBindings = &sampler_binding;
+
+    VkResult vr = vkCreateDescriptorSetLayout(g_vk_device, &dsl_info, NULL, &g_vk_desc_layout);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateDescriptorSetLayout failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkDescriptorPoolSize pool_size;
+    pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_size.descriptorCount = (uint32_t)(AWARE_GFX3D_MAX_TEXTURES + 1);
+
+    VkDescriptorPoolCreateInfo dp_info;
+    memset(&dp_info, 0, sizeof(dp_info));
+    dp_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dp_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dp_info.maxSets = (uint32_t)(AWARE_GFX3D_MAX_TEXTURES + 1);
+    dp_info.poolSizeCount = 1u;
+    dp_info.pPoolSizes = &pool_size;
+
+    vr = vkCreateDescriptorPool(g_vk_device, &dp_info, NULL, &g_vk_desc_pool);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateDescriptorPool failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkSamplerCreateInfo samp_info;
+    memset(&samp_info, 0, sizeof(samp_info));
+    samp_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samp_info.magFilter = VK_FILTER_LINEAR;
+    samp_info.minFilter = VK_FILTER_LINEAR;
+    samp_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samp_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samp_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samp_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samp_info.minLod = 0.0f;
+    samp_info.maxLod = 0.0f;
+    samp_info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+    samp_info.unnormalizedCoordinates = VK_FALSE;
+
+    vr = vkCreateSampler(g_vk_device, &samp_info, NULL, &g_vk_sampler);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateSampler failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
 static bool create_graphics_pipeline(void) {
     VkShaderModuleCreateInfo vs_info;
     memset(&vs_info, 0, sizeof(vs_info));
@@ -1082,7 +1201,7 @@ static bool create_graphics_pipeline(void) {
     binding.stride = (uint32_t)(AWARE_GFX3D_VERTEX_STRIDE * sizeof(float));
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-    VkVertexInputAttributeDescription attrs[3];
+    VkVertexInputAttributeDescription attrs[4];
     attrs[0].location = 0u;
     attrs[0].binding = 0u;
     attrs[0].format = VK_FORMAT_R32G32B32_SFLOAT;
@@ -1098,12 +1217,17 @@ static bool create_graphics_pipeline(void) {
     attrs[2].format = VK_FORMAT_R32G32B32_SFLOAT;
     attrs[2].offset = (uint32_t)(6u * sizeof(float));
 
+    attrs[3].location = 3u;
+    attrs[3].binding = 0u;
+    attrs[3].format = VK_FORMAT_R32G32_SFLOAT;
+    attrs[3].offset = (uint32_t)(9u * sizeof(float));
+
     VkPipelineVertexInputStateCreateInfo vi_info;
     memset(&vi_info, 0, sizeof(vi_info));
     vi_info.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vi_info.vertexBindingDescriptionCount = 1u;
     vi_info.pVertexBindingDescriptions = &binding;
-    vi_info.vertexAttributeDescriptionCount = 3u;
+    vi_info.vertexAttributeDescriptionCount = 4u;
     vi_info.pVertexAttributeDescriptions = attrs;
 
     VkPipelineInputAssemblyStateCreateInfo ia_info;
@@ -1173,6 +1297,8 @@ static bool create_graphics_pipeline(void) {
     VkPipelineLayoutCreateInfo pl_info;
     memset(&pl_info, 0, sizeof(pl_info));
     pl_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_info.setLayoutCount = 1u;
+    pl_info.pSetLayouts = &g_vk_desc_layout;
     pl_info.pushConstantRangeCount = 1u;
     pl_info.pPushConstantRanges = &pc_range;
 
@@ -1353,6 +1479,363 @@ static void destroy_all_meshes(void) {
     }
 }
 
+static void destroy_vk_texture_slot(AwareVkTextureSlot *slot) {
+    if (g_vk_device != VK_NULL_HANDLE) {
+        if (slot->desc_set != VK_NULL_HANDLE && g_vk_desc_pool != VK_NULL_HANDLE) {
+            vkFreeDescriptorSets(g_vk_device, g_vk_desc_pool, 1u, &slot->desc_set);
+        }
+        if (slot->view != VK_NULL_HANDLE) {
+            vkDestroyImageView(g_vk_device, slot->view, NULL);
+        }
+        if (slot->image != VK_NULL_HANDLE) {
+            vkDestroyImage(g_vk_device, slot->image, NULL);
+        }
+        if (slot->memory != VK_NULL_HANDLE) {
+            vkFreeMemory(g_vk_device, slot->memory, NULL);
+        }
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void destroy_all_textures(void) {
+    for (int i = 0; i <= AWARE_GFX3D_MAX_TEXTURES; ++i) {
+        if (g_vk_textures[i].active) {
+            destroy_vk_texture_slot(&g_vk_textures[i]);
+        }
+    }
+    g_vk_bound_texture = 0;
+}
+
+static bool create_vk_texture_from_rgba(
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    AwareVkTextureSlot *out_slot
+) {
+    VkDeviceSize byte_size = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
+    VkBuffer stage_buf = VK_NULL_HANDLE;
+    VkDeviceMemory stage_mem = VK_NULL_HANDLE;
+    if (!create_buffer_and_upload(
+            byte_size,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            pixels,
+            &stage_buf,
+            &stage_mem
+        )) {
+        return false;
+    }
+
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    VkImageView img_view = VK_NULL_HANDLE;
+    VkDescriptorSet desc_set = VK_NULL_HANDLE;
+
+    VkImageCreateInfo img_info;
+    memset(&img_info, 0, sizeof(img_info));
+    img_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    img_info.imageType = VK_IMAGE_TYPE_2D;
+    img_info.extent.width = width;
+    img_info.extent.height = height;
+    img_info.extent.depth = 1u;
+    img_info.mipLevels = 1u;
+    img_info.arrayLayers = 1u;
+    img_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult vr = vkCreateImage(g_vk_device, &img_info, NULL, &img);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateImage(texture) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    VkMemoryRequirements mem_req;
+    vkGetImageMemoryRequirements(g_vk_device, img, &mem_req);
+    uint32_t mem_idx = find_memory_type(mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_idx == UINT32_MAX) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): no device-local memory type for texture\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    VkMemoryAllocateInfo alloc_info;
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = mem_req.size;
+    alloc_info.memoryTypeIndex = mem_idx;
+
+    vr = vkAllocateMemory(g_vk_device, &alloc_info, NULL, &img_mem);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateMemory(texture) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    vr = vkBindImageMemory(g_vk_device, img, img_mem, 0u);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkBindImageMemory(texture) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    VkCommandBufferAllocateInfo cb_info;
+    memset(&cb_info, 0, sizeof(cb_info));
+    cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_info.commandPool = g_vk_cmd_pool;
+    cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_info.commandBufferCount = 1u;
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    vr = vkAllocateCommandBuffers(g_vk_device, &cb_info, &cmd);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateCommandBuffers(texture upload) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    VkCommandBufferBeginInfo beg;
+    memset(&beg, 0, sizeof(beg));
+    beg.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beg.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vr = vkBeginCommandBuffer(cmd, &beg);
+    if (vr != VK_SUCCESS) {
+        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
+        goto fail;
+    }
+
+    VkImageMemoryBarrier to_dst;
+    memset(&to_dst, 0, sizeof(to_dst));
+    to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = img;
+    to_dst.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_dst.subresourceRange.baseMipLevel = 0u;
+    to_dst.subresourceRange.levelCount = 1u;
+    to_dst.subresourceRange.baseArrayLayer = 0u;
+    to_dst.subresourceRange.layerCount = 1u;
+    to_dst.srcAccessMask = 0u;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u,
+        0u, NULL,
+        0u, NULL,
+        1u, &to_dst
+    );
+
+    VkBufferImageCopy region;
+    memset(&region, 0, sizeof(region));
+    region.bufferOffset = 0u;
+    region.bufferRowLength = 0u;
+    region.bufferImageHeight = 0u;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = 0u;
+    region.imageSubresource.baseArrayLayer = 0u;
+    region.imageSubresource.layerCount = 1u;
+    region.imageExtent.width = width;
+    region.imageExtent.height = height;
+    region.imageExtent.depth = 1u;
+
+    vkCmdCopyBufferToImage(
+        cmd,
+        stage_buf,
+        img,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1u,
+        &region
+    );
+
+    VkImageMemoryBarrier to_shader;
+    memset(&to_shader, 0, sizeof(to_shader));
+    to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_shader.image = img;
+    to_shader.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_shader.subresourceRange.baseMipLevel = 0u;
+    to_shader.subresourceRange.levelCount = 1u;
+    to_shader.subresourceRange.baseArrayLayer = 0u;
+    to_shader.subresourceRange.layerCount = 1u;
+    to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0u,
+        0u, NULL,
+        0u, NULL,
+        1u, &to_shader
+    );
+
+    vr = vkEndCommandBuffer(cmd);
+    if (vr != VK_SUCCESS) {
+        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
+        goto fail;
+    }
+
+    VkSubmitInfo submit;
+    memset(&submit, 0, sizeof(submit));
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &cmd;
+
+    vr = vkQueueSubmit(g_vk_gfx_queue, 1u, &submit, VK_NULL_HANDLE);
+    if (vr == VK_SUCCESS) {
+        vr = vkQueueWaitIdle(g_vk_gfx_queue);
+    }
+    vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): texture upload queue submit failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    vkDestroyBuffer(g_vk_device, stage_buf, NULL);
+    vkFreeMemory(g_vk_device, stage_mem, NULL);
+    stage_buf = VK_NULL_HANDLE;
+    stage_mem = VK_NULL_HANDLE;
+
+    VkImageViewCreateInfo iv_info;
+    memset(&iv_info, 0, sizeof(iv_info));
+    iv_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    iv_info.image = img;
+    iv_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    iv_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    iv_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    iv_info.subresourceRange.baseMipLevel = 0u;
+    iv_info.subresourceRange.levelCount = 1u;
+    iv_info.subresourceRange.baseArrayLayer = 0u;
+    iv_info.subresourceRange.layerCount = 1u;
+
+    vr = vkCreateImageView(g_vk_device, &iv_info, NULL, &img_view);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateImageView(texture) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    VkDescriptorSetAllocateInfo ds_alloc;
+    memset(&ds_alloc, 0, sizeof(ds_alloc));
+    ds_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ds_alloc.descriptorPool = g_vk_desc_pool;
+    ds_alloc.descriptorSetCount = 1u;
+    ds_alloc.pSetLayouts = &g_vk_desc_layout;
+
+    vr = vkAllocateDescriptorSets(g_vk_device, &ds_alloc, &desc_set);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateDescriptorSets(texture) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        goto fail;
+    }
+
+    VkDescriptorImageInfo dimg;
+    dimg.sampler = g_vk_sampler;
+    dimg.imageView = img_view;
+    dimg.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet wds;
+    memset(&wds, 0, sizeof(wds));
+    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds.dstSet = desc_set;
+    wds.dstBinding = 0u;
+    wds.dstArrayElement = 0u;
+    wds.descriptorCount = 1u;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dimg;
+    vkUpdateDescriptorSets(g_vk_device, 1u, &wds, 0u, NULL);
+
+    out_slot->active = true;
+    out_slot->image = img;
+    out_slot->memory = img_mem;
+    out_slot->view = img_view;
+    out_slot->desc_set = desc_set;
+    out_slot->width = width;
+    out_slot->height = height;
+    return true;
+
+fail:
+    if (desc_set != VK_NULL_HANDLE && g_vk_desc_pool != VK_NULL_HANDLE) {
+        vkFreeDescriptorSets(g_vk_device, g_vk_desc_pool, 1u, &desc_set);
+    }
+    if (img_view != VK_NULL_HANDLE) {
+        vkDestroyImageView(g_vk_device, img_view, NULL);
+    }
+    if (img != VK_NULL_HANDLE) {
+        vkDestroyImage(g_vk_device, img, NULL);
+    }
+    if (img_mem != VK_NULL_HANDLE) {
+        vkFreeMemory(g_vk_device, img_mem, NULL);
+    }
+    if (stage_buf != VK_NULL_HANDLE) {
+        vkDestroyBuffer(g_vk_device, stage_buf, NULL);
+    }
+    if (stage_mem != VK_NULL_HANDLE) {
+        vkFreeMemory(g_vk_device, stage_mem, NULL);
+    }
+    return false;
+}
+
 /* === Public Zone 1 C-FFI Functions === */
 
 int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
@@ -1446,7 +1929,7 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     app_info.pApplicationName = win_title;
     app_info.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
     app_info.pEngineName = "Aware gfx3d Vulkan 1.4";
-    app_info.engineVersion = VK_MAKE_VERSION(0, 20, 0);
+    app_info.engineVersion = VK_MAKE_VERSION(0, 21, 0);
     app_info.apiVersion = VK_API_VERSION_1_4;
 
     VkInstanceCreateInfo ic_info;
@@ -1661,6 +2144,11 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
         return 0;
     }
 
+    if (!create_texture_descriptor_infra()) {
+        aware_gfx3d_close();
+        return 0;
+    }
+
     if (!create_graphics_pipeline()) {
         aware_gfx3d_close();
         return 0;
@@ -1706,6 +2194,13 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
         aware_gfx3d_close();
         return 0;
     }
+
+    static const uint8_t k_white_pixel[4] = { 255u, 255u, 255u, 255u };
+    if (!create_vk_texture_from_rgba(k_white_pixel, 1u, 1u, &g_vk_textures[0])) {
+        aware_gfx3d_close();
+        return 0;
+    }
+    g_vk_bound_texture = 0;
 
     VkSemaphoreCreateInfo sem_info;
     memset(&sem_info, 0, sizeof(sem_info));
@@ -1775,6 +2270,7 @@ void aware_gfx3d_close(void) {
         vkDeviceWaitIdle(g_vk_device);
     }
     destroy_all_meshes();
+    destroy_all_textures();
 
     for (int i = 0; i < AWARE_VK_MAX_FRAMES_IN_FLIGHT; ++i) {
         if (g_vk_device != VK_NULL_HANDLE) {
@@ -1802,6 +2298,18 @@ void aware_gfx3d_close(void) {
         if (g_vk_pipeline_layout != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(g_vk_device, g_vk_pipeline_layout, NULL);
             g_vk_pipeline_layout = VK_NULL_HANDLE;
+        }
+        if (g_vk_desc_pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(g_vk_device, g_vk_desc_pool, NULL);
+            g_vk_desc_pool = VK_NULL_HANDLE;
+        }
+        if (g_vk_desc_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(g_vk_device, g_vk_desc_layout, NULL);
+            g_vk_desc_layout = VK_NULL_HANDLE;
+        }
+        if (g_vk_sampler != VK_NULL_HANDLE) {
+            vkDestroySampler(g_vk_device, g_vk_sampler, NULL);
+            g_vk_sampler = VK_NULL_HANDLE;
         }
         destroy_swapchain_resources();
         if (g_vk_render_pass != VK_NULL_HANDLE) {
@@ -2084,7 +2592,7 @@ int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int
     if (verts.ptr == NULL || verts.len <= 0 || (verts.len % AWARE_GFX3D_VERTEX_STRIDE) != 0) {
         fprintf(
             stderr,
-            "aware gfx3d_vk (%s:%d): invalid vertex slice length %lld (must be positive multiple of %d: px,py,pz,nx,ny,nz,r,g,b)\n",
+            "aware gfx3d_vk (%s:%d): invalid vertex slice length %lld (must be positive multiple of %d: px,py,pz,nx,ny,nz,r,g,b,u,v)\n",
             __FILE__,
             __LINE__,
             (long long)verts.len,
@@ -2248,6 +2756,150 @@ void aware_gfx3d_mesh_destroy(int64_t handle) {
     memset(slot, 0, sizeof(*slot));
 }
 
+int64_t aware_gfx3d_texture_create(AwareConstSlice_Int rgba, int64_t width, int64_t height) {
+    if (!g_vk_initialized || g_vk_device == VK_NULL_HANDLE) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): gfx3d_texture_create called before gfx3d_open\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return -1;
+    }
+    if (width <= 0 || height <= 0 ||
+        width > AWARE_GFX3D_MAX_TEXTURE_DIM || height > AWARE_GFX3D_MAX_TEXTURE_DIM) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): invalid texture dimensions %lldx%lld (must be 1..=%d)\n",
+            __FILE__,
+            __LINE__,
+            (long long)width,
+            (long long)height,
+            AWARE_GFX3D_MAX_TEXTURE_DIM
+        );
+        fflush(stderr);
+        return -1;
+    }
+    int64_t expected_len = width * height * 4;
+    if (rgba.ptr == NULL || rgba.len != expected_len) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): invalid texture RGBA slice length %lld (expected %lld for %lldx%lld RGBA)\n",
+            __FILE__,
+            __LINE__,
+            (long long)rgba.len,
+            (long long)expected_len,
+            (long long)width,
+            (long long)height
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 1; i <= AWARE_GFX3D_MAX_TEXTURES; ++i) {
+        if (!g_vk_textures[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): texture table full (max %d)\n",
+            __FILE__,
+            __LINE__,
+            AWARE_GFX3D_MAX_TEXTURES
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    uint8_t *pixels = (uint8_t *)malloc((size_t)expected_len);
+    if (pixels == NULL) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): out of memory staging %lldx%lld texture\n",
+            __FILE__,
+            __LINE__,
+            (long long)width,
+            (long long)height
+        );
+        fflush(stderr);
+        return -1;
+    }
+    for (int64_t i = 0; i < expected_len; ++i) {
+        int64_t v = rgba.ptr[i];
+        if (v < 0) {
+            v = 0;
+        } else if (v > 255) {
+            v = 255;
+        }
+        pixels[i] = (uint8_t)v;
+    }
+
+    bool ok = create_vk_texture_from_rgba(
+        pixels,
+        (uint32_t)width,
+        (uint32_t)height,
+        &g_vk_textures[slot]
+    );
+    free(pixels);
+    if (!ok) {
+        return -1;
+    }
+    return (int64_t)slot;
+}
+
+void aware_gfx3d_texture_destroy(int64_t handle) {
+    if (handle < 1 || handle > AWARE_GFX3D_MAX_TEXTURES) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): gfx3d_texture_destroy invalid texture handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        return;
+    }
+    AwareVkTextureSlot *slot = &g_vk_textures[handle];
+    if (!slot->active) {
+        return;
+    }
+    if (g_vk_device != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(g_vk_device);
+    }
+    destroy_vk_texture_slot(slot);
+    if (g_vk_bound_texture == handle) {
+        g_vk_bound_texture = 0;
+    }
+}
+
+void aware_gfx3d_bind_texture(int64_t handle) {
+    if (!g_vk_initialized || g_vk_device == VK_NULL_HANDLE) {
+        return;
+    }
+    if (handle == 0 || handle == -1) {
+        g_vk_bound_texture = 0;
+        return;
+    }
+    if (handle < 1 || handle > AWARE_GFX3D_MAX_TEXTURES || !g_vk_textures[handle].active) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): invalid texture handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        g_vk_bound_texture = 0;
+        return;
+    }
+    g_vk_bound_texture = handle;
+}
+
 static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
     if (!g_vk_initialized || !g_vk_in_frame) {
         return;
@@ -2287,6 +2939,22 @@ static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
     pc.light_color[3] = 0.0f;
 
     VkCommandBuffer cmd = g_vk_cmd_bufs[g_vk_cur_frame];
+    int64_t tex_idx = (g_vk_bound_texture >= 0 && g_vk_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
+                       g_vk_textures[g_vk_bound_texture].active)
+        ? g_vk_bound_texture
+        : 0;
+    if (g_vk_textures[tex_idx].active && g_vk_textures[tex_idx].desc_set != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(
+            cmd,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            g_vk_pipeline_layout,
+            0u,
+            1u,
+            &g_vk_textures[tex_idx].desc_set,
+            0u,
+            NULL
+        );
+    }
     vkCmdPushConstants(
         cmd,
         g_vk_pipeline_layout,

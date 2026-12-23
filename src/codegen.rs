@@ -10644,11 +10644,16 @@ mod tests {
                 os_log(ver, ver.len());
 
                 let verts = [
-                    0.0,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.3, 0.2,
-                   -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.3,
-                    0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.4, 1.0
+                   -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  0.0, 0.0,
+                    0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  1.0, 0.0,
+                    0.5,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  1.0, 1.0,
+                   -0.5,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  0.0, 1.0
                 ];
-                let idx = [0, 1, 2];
+                let idx = [0, 1, 2, 0, 2, 3];
+                let checker = [
+                    255, 255, 255, 255,   30,  30,  30, 255,
+                     30,  30,  30, 255,  255, 255, 255, 255
+                ];
                 let model = [
                     1.0, 0.0, 0.0, 0.0,
                     0.0, 1.0, 0.0, 0.0,
@@ -10656,18 +10661,25 @@ mod tests {
                     0.0, 0.0, 0.0, 1.0
                 ];
                 let mesh = gfx3d_mesh_create(verts, idx);
+                let tex = gfx3d_texture_create(checker, 2, 2);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
 
                 let dt = gfx3d_time_delta();
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && mesh >= 0) {
+                if (quit == 0 && mesh >= 0 && tex >= 1) {
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
+                    gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
+                    gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
+                    gfx3d_bind_texture(-1);
+                    gfx3d_bind_texture(999);
                     gfx3d_end_frame();
                     os_log("gl_frame_rendered", 1);
                 }
+                gfx3d_texture_destroy(-1);
+                gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(mesh);
                 gfx3d_close();
                 return 0;
@@ -10725,10 +10737,21 @@ mod tests {
             String::from_utf8_lossy(&run_out.stderr)
         );
         let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
         assert!(
             stdout.contains("[aware] OpenGL 4.6 Core: 15"),
             "expected backend name 'OpenGL 4.6 Core', got:\n{stdout}"
         );
+        if stdout.contains("[aware] gl_frame_rendered: 1") {
+            assert!(
+                stderr.contains("invalid texture handle 999"),
+                "expected invalid texture handle 999 diagnostic on stderr, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_texture_destroy invalid texture handle -1"),
+                "expected invalid texture handle -1 diagnostic on stderr, got:\n{stderr}"
+            );
+        }
     }
 
     #[test]
@@ -10828,11 +10851,16 @@ mod tests {
                 os_log(ver, ver.len());
 
                 let verts = [
-                    0.0,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.3, 0.2,
-                   -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.3,
-                    0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.4, 1.0
+                   -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  0.0, 0.0,
+                    0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  1.0, 0.0,
+                    0.5,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  1.0, 1.0,
+                   -0.5,  0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  0.0, 1.0
                 ];
-                let idx = [0, 1, 2];
+                let idx = [0, 1, 2, 0, 2, 3];
+                let checker = [
+                    255, 255, 255, 255,   30,  30,  30, 255,
+                     30,  30,  30, 255,  255, 255, 255, 255
+                ];
                 let model = [
                     1.0, 0.0, 0.0, 0.0,
                     0.0, 1.0, 0.0, 0.0,
@@ -10840,20 +10868,27 @@ mod tests {
                     0.0, 0.0, 0.0, 1.0
                 ];
                 let mesh = gfx3d_mesh_create(verts, idx);
+                let tex = gfx3d_texture_create(checker, 2, 2);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
 
                 let dt = gfx3d_time_delta();
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && mesh >= 0) {
+                if (quit == 0 && mesh >= 0 && tex >= 1) {
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
+                    gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
+                    gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
-                    // Trigger invalid handle diagnostic loudly on stderr
+                    gfx3d_bind_texture(-1);
+                    gfx3d_bind_texture(999);
+                    // Trigger invalid mesh handle diagnostic loudly on stderr
                     gfx3d_draw_mesh(999, model);
                     gfx3d_end_frame();
                     os_log("vk_frame_rendered", 1);
                 }
+                gfx3d_texture_destroy(-1);
+                gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(-1);
                 gfx3d_mesh_destroy(mesh);
                 gfx3d_close();
@@ -10929,6 +10964,14 @@ mod tests {
             assert!(
                 stderr.contains("gfx3d_mesh_destroy invalid mesh handle -1"),
                 "expected invalid mesh handle -1 diagnostic on stderr, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("invalid texture handle 999"),
+                "expected invalid texture handle 999 diagnostic on stderr, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_texture_destroy invalid texture handle -1"),
+                "expected invalid texture handle -1 diagnostic on stderr, got:\n{stderr}"
             );
         }
     }

@@ -34,7 +34,9 @@
 #endif
 
 #define AWARE_GFX3D_MAX_MESHES 512
-#define AWARE_GFX3D_VERTEX_STRIDE 9 /* px, py, pz, nx, ny, nz, r, g, b */
+#define AWARE_GFX3D_MAX_TEXTURES 256
+#define AWARE_GFX3D_MAX_TEXTURE_DIM 8192
+#define AWARE_GFX3D_VERTEX_STRIDE 11 /* px, py, pz, nx, ny, nz, r, g, b, u, v */
 
 /* --- OpenGL 4.6 Core Function Pointers (loaded via SDL_GL_GetProcAddress) --- */
 typedef const GLubyte *(APIENTRYP AwarePFNGLGetString)(GLenum name);
@@ -62,6 +64,7 @@ typedef void (APIENTRYP AwarePFNGLDeleteProgram)(GLuint program);
 typedef GLint (APIENTRYP AwarePFNGLGetUniformLocation)(GLuint program, const GLchar *name);
 typedef void (APIENTRYP AwarePFNGLUniformMatrix4fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 typedef void (APIENTRYP AwarePFNGLUniform3f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+typedef void (APIENTRYP AwarePFNGLUniform1i)(GLint location, GLint v0);
 typedef void (APIENTRYP AwarePFNGLGenVertexArrays)(GLsizei n, GLuint *arrays);
 typedef void (APIENTRYP AwarePFNGLBindVertexArray)(GLuint array);
 typedef void (APIENTRYP AwarePFNGLDeleteVertexArrays)(GLsizei n, const GLuint *arrays);
@@ -72,6 +75,13 @@ typedef void (APIENTRYP AwarePFNGLDeleteBuffers)(GLsizei n, const GLuint *buffer
 typedef void (APIENTRYP AwarePFNGLEnableVertexAttribArray)(GLuint index);
 typedef void (APIENTRYP AwarePFNGLVertexAttribPointer)(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
 typedef void (APIENTRYP AwarePFNGLDrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices);
+typedef void (APIENTRYP AwarePFNGLGenTextures)(GLsizei n, GLuint *textures);
+typedef void (APIENTRYP AwarePFNGLDeleteTextures)(GLsizei n, const GLuint *textures);
+typedef void (APIENTRYP AwarePFNGLActiveTexture)(GLenum texture);
+typedef void (APIENTRYP AwarePFNGLBindTexture)(GLenum target, GLuint texture);
+typedef void (APIENTRYP AwarePFNGLTexParameteri)(GLenum target, GLenum pname, GLint param);
+typedef void (APIENTRYP AwarePFNGLTexImage2D)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels);
+typedef void (APIENTRYP AwarePFNGLPixelStorei)(GLenum pname, GLint param);
 
 typedef struct {
     AwarePFNGLGetString GetString;
@@ -99,6 +109,7 @@ typedef struct {
     AwarePFNGLGetUniformLocation GetUniformLocation;
     AwarePFNGLUniformMatrix4fv UniformMatrix4fv;
     AwarePFNGLUniform3f Uniform3f;
+    AwarePFNGLUniform1i Uniform1i;
     AwarePFNGLGenVertexArrays GenVertexArrays;
     AwarePFNGLBindVertexArray BindVertexArray;
     AwarePFNGLDeleteVertexArrays DeleteVertexArrays;
@@ -109,6 +120,13 @@ typedef struct {
     AwarePFNGLEnableVertexAttribArray EnableVertexAttribArray;
     AwarePFNGLVertexAttribPointer VertexAttribPointer;
     AwarePFNGLDrawElements DrawElements;
+    AwarePFNGLGenTextures GenTextures;
+    AwarePFNGLDeleteTextures DeleteTextures;
+    AwarePFNGLActiveTexture ActiveTexture;
+    AwarePFNGLBindTexture BindTexture;
+    AwarePFNGLTexParameteri TexParameteri;
+    AwarePFNGLTexImage2D TexImage2D;
+    AwarePFNGLPixelStorei PixelStorei;
 } AwareGL46Procs;
 
 typedef struct {
@@ -118,6 +136,13 @@ typedef struct {
     GLuint ebo;
     GLsizei index_count;
 } AwareGfx3dMeshSlot;
+
+typedef struct {
+    bool active;
+    GLuint tex;
+    int width;
+    int height;
+} AwareGfx3dTextureSlot;
 
 static SDL_Window *g_gfx_window = NULL;
 static SDL_GLContext g_gfx_gl_ctx = NULL;
@@ -129,8 +154,12 @@ static GLint g_loc_mvp = -1;
 static GLint g_loc_model = -1;
 static GLint g_loc_light_dir = -1;
 static GLint g_loc_light_color = -1;
+static GLint g_loc_tex = -1;
 
 static AwareGfx3dMeshSlot g_meshes[AWARE_GFX3D_MAX_MESHES];
+/* Slot 0 is reserved for the built-in 1x1 white fallback texture; user handles are 1..=256. */
+static AwareGfx3dTextureSlot g_textures[AWARE_GFX3D_MAX_TEXTURES + 1];
+static int64_t g_bound_texture = 0;
 
 static int g_fb_width = 800;
 static int g_fb_height = 600;
@@ -163,30 +192,36 @@ static const char *const k_vertex_shader_src =
     "layout(location = 0) in vec3 a_pos;\n"
     "layout(location = 1) in vec3 a_normal;\n"
     "layout(location = 2) in vec3 a_color;\n"
+    "layout(location = 3) in vec2 a_uv;\n"
     "uniform mat4 u_mvp;\n"
     "uniform mat4 u_model;\n"
     "out vec3 v_world_normal;\n"
     "out vec3 v_color;\n"
+    "out vec2 v_uv;\n"
     "void main() {\n"
     "    gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
     "    v_world_normal = normalize(mat3(u_model) * a_normal);\n"
     "    v_color = a_color;\n"
+    "    v_uv = a_uv;\n"
     "}\n";
 
 static const char *const k_fragment_shader_src =
     "#version 460 core\n"
     "in vec3 v_world_normal;\n"
     "in vec3 v_color;\n"
+    "in vec2 v_uv;\n"
     "uniform vec3 u_light_dir;\n"
     "uniform vec3 u_light_color;\n"
+    "uniform sampler2D u_tex;\n"
     "out vec4 frag_color;\n"
     "void main() {\n"
     "    vec3 n = normalize(v_world_normal);\n"
     "    vec3 l = normalize(-u_light_dir);\n"
     "    float ndotl = max(dot(n, l), 0.0);\n"
     "    vec3 ambient = vec3(0.18, 0.20, 0.24);\n"
-    "    vec3 lit = v_color * (ambient + u_light_color * ndotl);\n"
-    "    frag_color = vec4(lit, 1.0);\n"
+    "    vec4 texel = texture(u_tex, v_uv);\n"
+    "    vec3 lit = (v_color * texel.rgb) * (ambient + u_light_color * ndotl);\n"
+    "    frag_color = vec4(lit, texel.a);\n"
     "}\n";
 
 /* --- Helpers --- */
@@ -402,6 +437,7 @@ static bool load_gl46_procs(void) {
     AWARE_LOAD_GL(GetUniformLocation, AwarePFNGLGetUniformLocation, "glGetUniformLocation");
     AWARE_LOAD_GL(UniformMatrix4fv, AwarePFNGLUniformMatrix4fv, "glUniformMatrix4fv");
     AWARE_LOAD_GL(Uniform3f, AwarePFNGLUniform3f, "glUniform3f");
+    AWARE_LOAD_GL(Uniform1i, AwarePFNGLUniform1i, "glUniform1i");
     AWARE_LOAD_GL(GenVertexArrays, AwarePFNGLGenVertexArrays, "glGenVertexArrays");
     AWARE_LOAD_GL(BindVertexArray, AwarePFNGLBindVertexArray, "glBindVertexArray");
     AWARE_LOAD_GL(DeleteVertexArrays, AwarePFNGLDeleteVertexArrays, "glDeleteVertexArrays");
@@ -412,6 +448,13 @@ static bool load_gl46_procs(void) {
     AWARE_LOAD_GL(EnableVertexAttribArray, AwarePFNGLEnableVertexAttribArray, "glEnableVertexAttribArray");
     AWARE_LOAD_GL(VertexAttribPointer, AwarePFNGLVertexAttribPointer, "glVertexAttribPointer");
     AWARE_LOAD_GL(DrawElements, AwarePFNGLDrawElements, "glDrawElements");
+    AWARE_LOAD_GL(GenTextures, AwarePFNGLGenTextures, "glGenTextures");
+    AWARE_LOAD_GL(DeleteTextures, AwarePFNGLDeleteTextures, "glDeleteTextures");
+    AWARE_LOAD_GL(ActiveTexture, AwarePFNGLActiveTexture, "glActiveTexture");
+    AWARE_LOAD_GL(BindTexture, AwarePFNGLBindTexture, "glBindTexture");
+    AWARE_LOAD_GL(TexParameteri, AwarePFNGLTexParameteri, "glTexParameteri");
+    AWARE_LOAD_GL(TexImage2D, AwarePFNGLTexImage2D, "glTexImage2D");
+    AWARE_LOAD_GL(PixelStorei, AwarePFNGLPixelStorei, "glPixelStorei");
     return true;
 }
 
@@ -509,7 +552,80 @@ static bool build_default_pipeline(void) {
     g_loc_model = g_gl.GetUniformLocation(prog, "u_model");
     g_loc_light_dir = g_gl.GetUniformLocation(prog, "u_light_dir");
     g_loc_light_color = g_gl.GetUniformLocation(prog, "u_light_color");
+    g_loc_tex = g_gl.GetUniformLocation(prog, "u_tex");
     return true;
+}
+
+static bool create_gl_texture_rgba(
+    const uint8_t *pixels,
+    int width,
+    int height,
+    GLuint *out_tex
+) {
+    GLuint tex = 0u;
+    g_gl.GenTextures(1, &tex);
+    if (tex == 0u) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): glGenTextures failed (glError=0x%x)\n",
+            __FILE__,
+            __LINE__,
+            (unsigned int)g_gl.GetError()
+        );
+        fflush(stderr);
+        return false;
+    }
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    g_gl.BindTexture(GL_TEXTURE_2D, tex);
+    g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    g_gl.TexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA8,
+        (GLsizei)width,
+        (GLsizei)height,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        pixels
+    );
+    GLenum err = g_gl.GetError();
+    if (err != GL_NO_ERROR) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): OpenGL error 0x%x uploading %dx%d texture\n",
+            __FILE__,
+            __LINE__,
+            (unsigned int)err,
+            width,
+            height
+        );
+        fflush(stderr);
+        g_gl.BindTexture(GL_TEXTURE_2D, 0u);
+        g_gl.DeleteTextures(1, &tex);
+        return false;
+    }
+    *out_tex = tex;
+    return true;
+}
+
+static void destroy_all_textures(void) {
+    for (int i = 0; i <= AWARE_GFX3D_MAX_TEXTURES; ++i) {
+        if (g_textures[i].active) {
+            if (g_gl_loaded && g_textures[i].tex != 0u) {
+                g_gl.DeleteTextures(1, &g_textures[i].tex);
+            }
+            g_textures[i].active = false;
+            g_textures[i].tex = 0u;
+            g_textures[i].width = 0;
+            g_textures[i].height = 0;
+        }
+    }
+    g_bound_texture = 0;
 }
 
 static void destroy_all_meshes(void) {
@@ -630,6 +746,18 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
         return 0;
     }
 
+    static const uint8_t k_white_pixel[4] = { 255u, 255u, 255u, 255u };
+    GLuint white_tex = 0u;
+    if (!create_gl_texture_rgba(k_white_pixel, 1, 1, &white_tex)) {
+        aware_gfx3d_close();
+        return 0;
+    }
+    g_textures[0].active = true;
+    g_textures[0].tex = white_tex;
+    g_textures[0].width = 1;
+    g_textures[0].height = 1;
+    g_bound_texture = 0;
+
     if (gfx3d_is_uncapped()) {
         SDL_GL_SetSwapInterval(0);
     } else {
@@ -695,6 +823,7 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
 
 void aware_gfx3d_close(void) {
     destroy_all_meshes();
+    destroy_all_textures();
     if (g_gl_loaded && g_shader_program != 0u) {
         g_gl.DeleteProgram(g_shader_program);
         g_shader_program = 0u;
@@ -703,6 +832,7 @@ void aware_gfx3d_close(void) {
     g_loc_model = -1;
     g_loc_light_dir = -1;
     g_loc_light_color = -1;
+    g_loc_tex = -1;
     g_gl_loaded = false;
 
     if (g_gfx_gl_ctx != NULL) {
@@ -734,6 +864,16 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     }
     if (g_loc_light_color >= 0) {
         g_gl.Uniform3f(g_loc_light_color, g_light_color[0], g_light_color[1], g_light_color[2]);
+    }
+    if (g_loc_tex >= 0) {
+        g_gl.Uniform1i(g_loc_tex, 0);
+    }
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    if (g_bound_texture >= 0 && g_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
+        g_textures[g_bound_texture].active) {
+        g_gl.BindTexture(GL_TEXTURE_2D, g_textures[g_bound_texture].tex);
+    } else if (g_textures[0].active) {
+        g_gl.BindTexture(GL_TEXTURE_2D, g_textures[0].tex);
     }
 }
 
@@ -813,7 +953,7 @@ int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int
     if (verts.ptr == NULL || verts.len <= 0 || (verts.len % AWARE_GFX3D_VERTEX_STRIDE) != 0) {
         fprintf(
             stderr,
-            "aware gfx3d (%s:%d): invalid vertex slice length %lld (must be positive multiple of %d: px,py,pz,nx,ny,nz,r,g,b)\n",
+            "aware gfx3d (%s:%d): invalid vertex slice length %lld (must be positive multiple of %d: px,py,pz,nx,ny,nz,r,g,b,u,v)\n",
             __FILE__,
             __LINE__,
             (long long)verts.len,
@@ -923,6 +1063,8 @@ int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int
     g_gl.VertexAttribPointer(1u, 3, GL_FLOAT, GL_FALSE, stride, (const void *)(3u * sizeof(float)));
     g_gl.EnableVertexAttribArray(2u);
     g_gl.VertexAttribPointer(2u, 3, GL_FLOAT, GL_FALSE, stride, (const void *)(6u * sizeof(float)));
+    g_gl.EnableVertexAttribArray(3u);
+    g_gl.VertexAttribPointer(3u, 2, GL_FLOAT, GL_FALSE, stride, (const void *)(9u * sizeof(float)));
 
     g_gl.BindVertexArray(0u);
     free(vdata);
@@ -954,6 +1096,14 @@ int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int
 
 void aware_gfx3d_mesh_destroy(int64_t handle) {
     if (handle < 0 || handle >= AWARE_GFX3D_MAX_MESHES) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_mesh_destroy invalid mesh handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
         return;
     }
     AwareGfx3dMeshSlot *slot = &g_meshes[handle];
@@ -976,6 +1126,175 @@ void aware_gfx3d_mesh_destroy(int64_t handle) {
     slot->vbo = 0u;
     slot->ebo = 0u;
     slot->index_count = 0;
+}
+
+int64_t aware_gfx3d_texture_create(AwareConstSlice_Int rgba, int64_t width, int64_t height) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_texture_create called before gfx3d_open\n",
+            __FILE__,
+            __LINE__
+        );
+        fflush(stderr);
+        return -1;
+    }
+    if (width <= 0 || height <= 0 ||
+        width > AWARE_GFX3D_MAX_TEXTURE_DIM || height > AWARE_GFX3D_MAX_TEXTURE_DIM) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): invalid texture dimensions %lldx%lld (must be 1..=%d)\n",
+            __FILE__,
+            __LINE__,
+            (long long)width,
+            (long long)height,
+            AWARE_GFX3D_MAX_TEXTURE_DIM
+        );
+        fflush(stderr);
+        return -1;
+    }
+    int64_t expected_len = width * height * 4;
+    if (rgba.ptr == NULL || rgba.len != expected_len) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): invalid texture RGBA slice length %lld (expected %lld for %lldx%lld RGBA)\n",
+            __FILE__,
+            __LINE__,
+            (long long)rgba.len,
+            (long long)expected_len,
+            (long long)width,
+            (long long)height
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 1; i <= AWARE_GFX3D_MAX_TEXTURES; ++i) {
+        if (!g_textures[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): texture table full (max %d)\n",
+            __FILE__,
+            __LINE__,
+            AWARE_GFX3D_MAX_TEXTURES
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    uint8_t *pixels = (uint8_t *)malloc((size_t)expected_len);
+    if (pixels == NULL) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): out of memory staging %lldx%lld texture\n",
+            __FILE__,
+            __LINE__,
+            (long long)width,
+            (long long)height
+        );
+        fflush(stderr);
+        return -1;
+    }
+    for (int64_t i = 0; i < expected_len; ++i) {
+        int64_t v = rgba.ptr[i];
+        if (v < 0) {
+            v = 0;
+        } else if (v > 255) {
+            v = 255;
+        }
+        pixels[i] = (uint8_t)v;
+    }
+
+    GLuint tex = 0u;
+    bool ok = create_gl_texture_rgba(pixels, (int)width, (int)height, &tex);
+    free(pixels);
+
+    /* Restore previously bound texture so creation has no hidden binding side effect. */
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    if (g_bound_texture >= 0 && g_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
+        g_textures[g_bound_texture].active) {
+        g_gl.BindTexture(GL_TEXTURE_2D, g_textures[g_bound_texture].tex);
+    }
+    if (!ok) {
+        return -1;
+    }
+
+    g_textures[slot].active = true;
+    g_textures[slot].tex = tex;
+    g_textures[slot].width = (int)width;
+    g_textures[slot].height = (int)height;
+    return (int64_t)slot;
+}
+
+void aware_gfx3d_texture_destroy(int64_t handle) {
+    if (handle < 1 || handle > AWARE_GFX3D_MAX_TEXTURES) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_texture_destroy invalid texture handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        return;
+    }
+    AwareGfx3dTextureSlot *slot = &g_textures[handle];
+    if (!slot->active) {
+        return;
+    }
+    if (g_gl_loaded && slot->tex != 0u) {
+        g_gl.DeleteTextures(1, &slot->tex);
+    }
+    slot->active = false;
+    slot->tex = 0u;
+    slot->width = 0;
+    slot->height = 0;
+    if (g_bound_texture == handle) {
+        g_bound_texture = 0;
+        if (g_gl_loaded && g_textures[0].active) {
+            g_gl.ActiveTexture(GL_TEXTURE0);
+            g_gl.BindTexture(GL_TEXTURE_2D, g_textures[0].tex);
+        }
+    }
+}
+
+void aware_gfx3d_bind_texture(int64_t handle) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    if (handle == 0 || handle == -1) {
+        g_bound_texture = 0;
+        if (g_textures[0].active) {
+            g_gl.ActiveTexture(GL_TEXTURE0);
+            g_gl.BindTexture(GL_TEXTURE_2D, g_textures[0].tex);
+        }
+        return;
+    }
+    if (handle < 1 || handle > AWARE_GFX3D_MAX_TEXTURES || !g_textures[handle].active) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): invalid texture handle %lld\n",
+            __FILE__,
+            __LINE__,
+            (long long)handle
+        );
+        fflush(stderr);
+        g_bound_texture = 0;
+        if (g_textures[0].active) {
+            g_gl.ActiveTexture(GL_TEXTURE0);
+            g_gl.BindTexture(GL_TEXTURE_2D, g_textures[0].tex);
+        }
+        return;
+    }
+    g_bound_texture = handle;
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    g_gl.BindTexture(GL_TEXTURE_2D, g_textures[handle].tex);
 }
 
 static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {

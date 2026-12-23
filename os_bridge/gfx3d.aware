@@ -1,10 +1,11 @@
 // Zone 1: Backend-agnostic hardware Z-buffered 3D graphics OS bridge.
-// Currently backed by OpenGL 4.6 Core (GLSL 4.60) in os_bridge/gfx3d_gl_bridge.c,
-// designed so a Vulkan 1.4 backend can replace it behind the exact same Aware API.
-// Importing "os_bridge/gfx3d.aware" automatically compiles os_bridge/gfx3d_gl_bridge.c
-// and links -lGL (or -lopengl32 on Windows) plus -lSDL3.
+// Backed by OpenGL 4.6 Core (GLSL 4.60, --gfx3d=opengl default) in
+// os_bridge/gfx3d_gl_bridge.c or Vulkan 1.4 (SPIR-V, --gfx3d=vulkan) in
+// os_bridge/gfx3d_vk_bridge.c behind the exact same Aware API.
+// Importing "os_bridge/gfx3d.aware" automatically compiles the selected bridge
+// and links -lGL/-lopengl32 (OpenGL) or -lvulkan/-lvulkan-1 (Vulkan) plus -lSDL3.
 
-// --- Raw C-FFI bindings (implemented in os_bridge/gfx3d_gl_bridge.c) ---
+// --- Raw C-FFI bindings (implemented in gfx3d_gl_bridge.c / gfx3d_vk_bridge.c) ---
 extern fn aware_gfx3d_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
 extern fn aware_gfx3d_close() -> Void r [] w [Display];
 extern fn aware_gfx3d_begin_frame(r: Float, g: Float, b: Float) -> Void r [] w [Display];
@@ -30,6 +31,9 @@ extern fn aware_gfx3d_set_light(
 ) -> Void r [] w [Display];
 extern fn aware_gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display];
 extern fn aware_gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display];
+extern fn aware_gfx3d_texture_create(in rgba: [Int], width: Int, height: Int) -> Int r [] w [Display];
+extern fn aware_gfx3d_texture_destroy(handle: Int) -> Void r [] w [Display];
+extern fn aware_gfx3d_bind_texture(handle: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_draw_mesh(handle: Int, in model_mat: [Float]) -> Void r [] w [Display];
 extern fn aware_gfx3d_draw_mesh_trs(
     handle: Int,
@@ -110,8 +114,9 @@ fn gfx3d_set_light(
     aware_gfx3d_set_light(dir_x, dir_y, dir_z, r, g, b);
 }
 
-// --- Mesh Upload & Drawing (w [Display]) ---
-// Vertex layout: 9 interleaved Floats per vertex (px, py, pz, nx, ny, nz, r, g, b).
+// --- Mesh & Texture Upload / Drawing (w [Display]) ---
+// Vertex layout: 11 interleaved Floats per vertex (px, py, pz, nx, ny, nz, r, g, b, u, v).
+// Texture layout: 4 Int channels (0..255) per pixel (r, g, b, a), length == width * height * 4.
 
 fn gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display] {
     let handle: Int = aware_gfx3d_mesh_create(verts, indices);
@@ -120,6 +125,19 @@ fn gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Displa
 
 fn gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display] {
     aware_gfx3d_mesh_destroy(handle);
+}
+
+fn gfx3d_texture_create(in rgba: [Int], width: Int, height: Int) -> Int r [] w [Display] {
+    let handle: Int = aware_gfx3d_texture_create(rgba, width, height);
+    return handle;
+}
+
+fn gfx3d_texture_destroy(handle: Int) -> Void r [] w [Display] {
+    aware_gfx3d_texture_destroy(handle);
+}
+
+fn gfx3d_bind_texture(handle: Int) -> Void r [] w [Display] {
+    aware_gfx3d_bind_texture(handle);
 }
 
 fn gfx3d_draw_mesh(handle: Int, in model_mat: [Float]) -> Void r [] w [Display] {

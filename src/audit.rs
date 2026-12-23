@@ -15138,7 +15138,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
-        // 1. Valid: full gfx3d lifecycle with w [Display] r [Display, Input]
+        // 1. Valid: full gfx3d lifecycle (11-float UV mesh + RGBA texture) with w [Display] r [Display, Input]
         let ok_src = r#"
             import "os_bridge/gfx3d.aware";
 
@@ -15148,11 +15148,15 @@ mod tests {
                     return 0;
                 }
                 let verts = [
-                    0.0, 0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.2, 0.2,
-                   -0.5,-0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.2,
-                    0.5,-0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.2, 1.0
+                    0.0, 0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 0.2, 0.2,  0.5, 1.0,
+                   -0.5,-0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 1.0, 0.2,  0.0, 0.0,
+                    0.5,-0.5, 0.0,  0.0, 0.0, 1.0,  0.2, 0.2, 1.0,  1.0, 0.0
                 ];
                 let idx = [0, 1, 2];
+                let tex_rgba = [
+                    255, 255, 255, 255,  40,  40,  40, 255,
+                     40,  40,  40, 255, 255, 255, 255, 255
+                ];
                 let model = [
                     1.0, 0.0, 0.0, 0.0,
                     0.0, 1.0, 0.0, 0.0,
@@ -15160,16 +15164,20 @@ mod tests {
                     0.0, 0.0, 0.0, 1.0
                 ];
                 let mesh = gfx3d_mesh_create(verts, idx);
+                let tex = gfx3d_texture_create(tex_rgba, 2, 2);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 1.0, 1.0);
                 let quit = gfx3d_poll_event();
                 if (quit == 0) {
                     gfx3d_begin_frame(0.1, 0.1, 0.15);
+                    gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
+                    gfx3d_bind_texture(0);
                     gfx3d_end_frame();
                 }
                 let name = gfx3d_backend_name();
                 let ver = gfx3d_version_string();
+                gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(mesh);
                 gfx3d_close();
                 return name.len() + ver.len();
@@ -15180,12 +15188,15 @@ mod tests {
         audit_project_file(&ok_path, &parse(ok_src))
             .expect("valid gfx3d program should pass Stage 3");
 
-        // 2. Reject calling gfx3d_open / gfx3d_draw_mesh without w [Display]
+        // 2. Reject calling gfx3d_open / gfx3d_texture_create / gfx3d_bind_texture / gfx3d_draw_mesh without w [Display]
         let no_cap_src = r#"
             import "os_bridge/gfx3d.aware";
 
             fn main() -> Int r [] w [] {
                 let ok = gfx3d_open("No Cap", 640, 480);
+                let px = [255, 255, 255, 255];
+                let tex = gfx3d_texture_create(px, 1, 1);
+                gfx3d_bind_texture(tex);
                 let model = [
                     1.0, 0.0, 0.0, 0.0,
                     0.0, 1.0, 0.0, 0.0,
@@ -15193,6 +15204,7 @@ mod tests {
                     0.0, 0.0, 0.0, 1.0
                 ];
                 gfx3d_draw_mesh(ok, model);
+                gfx3d_texture_destroy(tex);
                 return 0;
             }
         "#;
@@ -15201,21 +15213,26 @@ mod tests {
         let errs = audit_project_file(&no_cap_path, &parse(no_cap_src)).unwrap_err();
         assert!(
             errs.iter().any(|e| {
-                e.message.contains("Display")
-                    && (e.message.contains("gfx3d_open") || e.message.contains("gfx3d_draw_mesh"))
+                e.message.contains("Display") && e.message.contains("gfx3d_texture_create")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_bind_texture")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_texture_destroy")
             }),
-            "expected w [Display] capability rejection for gfx3d calls, got: {errs:?}"
+            "expected w [Display] capability rejection for gfx3d texture calls, got: {errs:?}"
         );
 
-        // 3. Reject wrong slice element type passed to gfx3d_mesh_create
+        // 3. Reject wrong slice element type passed to gfx3d_mesh_create and gfx3d_texture_create
         let bad_slice_src = r#"
             import "os_bridge/gfx3d.aware";
 
             fn main() -> Int r [] w [Display] {
-                let wrong_verts = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+                let wrong_verts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
                 let idx = [0, 1, 2];
                 let h = gfx3d_mesh_create(wrong_verts, idx);
-                return h;
+                let wrong_px = [1.0, 1.0, 1.0, 1.0];
+                let t = gfx3d_texture_create(wrong_px, 1, 1);
+                return h + t;
             }
         "#;
         let bad_slice_path = dir.join("bad_slice.aware");
@@ -15228,6 +15245,13 @@ mod tests {
                     .contains("type mismatch for slice parameter 'verts' of 'gfx3d_mesh_create'")
             }),
             "expected slice type mismatch error on gfx3d_mesh_create, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| {
+                e.message
+                    .contains("type mismatch for slice parameter 'rgba' of 'gfx3d_texture_create'")
+            }),
+            "expected slice type mismatch error on gfx3d_texture_create, got: {errs:?}"
         );
     }
 }

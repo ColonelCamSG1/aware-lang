@@ -59,9 +59,12 @@ void aware_gfx3d_set_light(
     double b
 );
 
-/* Mesh Handles & Drawing (w [Display]) */
+/* Mesh & Texture Handles and Drawing (w [Display]) */
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices);
 void aware_gfx3d_mesh_destroy(int64_t handle);
+int64_t aware_gfx3d_texture_create(AwareConstSlice_Int rgba, int64_t width, int64_t height);
+void aware_gfx3d_texture_destroy(int64_t handle);
+void aware_gfx3d_bind_texture(int64_t handle);
 void aware_gfx3d_draw_mesh(int64_t handle, AwareConstSlice_Float model_mat);
 void aware_gfx3d_draw_mesh_trs(
     int64_t handle,
