@@ -157,6 +157,7 @@ static GLint g_loc_mvp = -1;
 static GLint g_loc_model = -1;
 static GLint g_loc_light_dir = -1;
 static GLint g_loc_light_color = -1;
+static GLint g_loc_ambient_color = -1;
 static GLint g_loc_pt_pos_radius = -1;
 static GLint g_loc_pt_color_intensity = -1;
 static GLint g_loc_tex = -1;
@@ -187,6 +188,7 @@ static float g_view_proj_mat[16];
 
 static float g_light_dir[3] = { -0.45f, -0.75f, -0.48f };
 static float g_light_color[3] = { 1.0f, 0.98f, 0.95f };
+static float g_ambient_color[3] = { 0.18f, 0.20f, 0.24f };
 static float g_pt_pos_radius[AWARE_GFX3D_MAX_POINT_LIGHTS * 4];
 static float g_pt_color_intensity[AWARE_GFX3D_MAX_POINT_LIGHTS * 4];
 static bool g_lights_dirty = true;
@@ -224,6 +226,7 @@ static const char *const k_fragment_shader_src =
     "in vec3 v_world_pos;\n"
     "uniform vec3 u_light_dir;\n"
     "uniform vec3 u_light_color;\n"
+    "uniform vec3 u_ambient_color;\n"
     "uniform vec4 u_pt_pos_radius[8];\n"
     "uniform vec4 u_pt_color_intensity[8];\n"
     "uniform sampler2D u_tex;\n"
@@ -232,8 +235,7 @@ static const char *const k_fragment_shader_src =
     "    vec3 n = normalize(v_world_normal);\n"
     "    vec3 l = normalize(-u_light_dir);\n"
     "    float ndotl = max(dot(n, l), 0.0);\n"
-    "    vec3 ambient = vec3(0.18, 0.20, 0.24);\n"
-    "    vec3 illum = ambient + u_light_color * ndotl;\n"
+    "    vec3 illum = u_ambient_color + u_light_color * ndotl;\n"
     "    for (int i = 0; i < 8; ++i) {\n"
     "        vec3 to_light = u_pt_pos_radius[i].xyz - v_world_pos;\n"
     "        float dist = length(to_light);\n"
@@ -580,6 +582,7 @@ static bool build_default_pipeline(void) {
     g_loc_model = g_gl.GetUniformLocation(prog, "u_model");
     g_loc_light_dir = g_gl.GetUniformLocation(prog, "u_light_dir");
     g_loc_light_color = g_gl.GetUniformLocation(prog, "u_light_color");
+    g_loc_ambient_color = g_gl.GetUniformLocation(prog, "u_ambient_color");
     g_loc_pt_pos_radius = g_gl.GetUniformLocation(prog, "u_pt_pos_radius");
     g_loc_pt_color_intensity = g_gl.GetUniformLocation(prog, "u_pt_color_intensity");
     g_loc_tex = g_gl.GetUniformLocation(prog, "u_tex");
@@ -844,6 +847,9 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     g_light_color[0] = 1.0f;
     g_light_color[1] = 0.98f;
     g_light_color[2] = 0.95f;
+    g_ambient_color[0] = 0.18f;
+    g_ambient_color[1] = 0.20f;
+    g_ambient_color[2] = 0.24f;
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_lights_dirty = true;
@@ -865,9 +871,13 @@ void aware_gfx3d_close(void) {
     g_loc_model = -1;
     g_loc_light_dir = -1;
     g_loc_light_color = -1;
+    g_loc_ambient_color = -1;
     g_loc_pt_pos_radius = -1;
     g_loc_pt_color_intensity = -1;
     g_loc_tex = -1;
+    g_ambient_color[0] = 0.18f;
+    g_ambient_color[1] = 0.20f;
+    g_ambient_color[2] = 0.24f;
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_lights_dirty = true;
@@ -898,6 +908,14 @@ static void upload_gl_lights(void) {
     }
     if (g_loc_light_color >= 0) {
         g_gl.Uniform3f(g_loc_light_color, g_light_color[0], g_light_color[1], g_light_color[2]);
+    }
+    if (g_loc_ambient_color >= 0) {
+        g_gl.Uniform3f(
+            g_loc_ambient_color,
+            g_ambient_color[0],
+            g_ambient_color[1],
+            g_ambient_color[2]
+        );
     }
     if (g_loc_pt_pos_radius >= 0) {
         g_gl.Uniform4fv(g_loc_pt_pos_radius, AWARE_GFX3D_MAX_POINT_LIGHTS, g_pt_pos_radius);
@@ -993,6 +1011,13 @@ void aware_gfx3d_set_light(
     g_light_color[0] = (float)r;
     g_light_color[1] = (float)g;
     g_light_color[2] = (float)b;
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_set_ambient(double r, double g, double b) {
+    g_ambient_color[0] = (r > 0.0) ? (float)r : 0.0f;
+    g_ambient_color[1] = (g > 0.0) ? (float)g : 0.0f;
+    g_ambient_color[2] = (b > 0.0) ? (float)b : 0.0f;
     g_lights_dirty = true;
 }
 

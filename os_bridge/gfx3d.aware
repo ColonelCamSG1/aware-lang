@@ -45,6 +45,7 @@ extern fn aware_gfx3d_set_light(
     g: Float,
     b: Float
 ) -> Void r [] w [Display];
+extern fn aware_gfx3d_set_ambient(r: Float, g: Float, b: Float) -> Void r [] w [Display];
 extern fn aware_gfx3d_point_light_set(
     index: Int,
     x: Float,
@@ -152,6 +153,10 @@ fn gfx3d_set_light(
     b: Float
 ) -> Void r [] w [Display] {
     aware_gfx3d_set_light(dir_x, dir_y, dir_z, r, g, b);
+}
+
+fn gfx3d_set_ambient(r: Float, g: Float, b: Float) -> Void r [] w [Display] {
+    aware_gfx3d_set_ambient(r, g, b);
 }
 
 fn gfx3d_point_light_set(

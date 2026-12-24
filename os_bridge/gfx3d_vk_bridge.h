@@ -59,6 +59,7 @@ void aware_gfx3d_set_light(
     double g,
     double b
 );
+void aware_gfx3d_set_ambient(double r, double g, double b);
 void aware_gfx3d_point_light_set(
     int64_t index,
     double x,

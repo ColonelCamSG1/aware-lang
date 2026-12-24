@@ -15172,6 +15172,7 @@ mod tests {
                 let glb_tex_at = gfx3d_load_glb_texture_at("asset.glb", 0);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 1.0, 1.0);
+                gfx3d_set_ambient(0.05, 0.05, 0.12);
                 gfx3d_point_light_set(0, -2.0, 1.5, 2.0, 1.0, 0.2, 0.2, 2.0, 8.0);
                 gfx3d_point_light_set(1, 2.0, 1.5, 2.0, 0.2, 0.4, 1.0, 2.0, 8.0);
                 gfx3d_point_light_disable(1);
@@ -15316,6 +15317,7 @@ mod tests {
                     0.0, 0.0, 0.0, 1.0
                 ];
                 gfx3d_draw_mesh(ok, model);
+                gfx3d_set_ambient(0.05, 0.05, 0.12);
                 gfx3d_point_light_set(0, 0.0, 1.0, 2.0, 1.0, 0.5, 0.2, 1.5, 6.0);
                 gfx3d_point_light_disable(0);
                 gfx3d_point_lights_clear();
@@ -15334,13 +15336,15 @@ mod tests {
             }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_texture_destroy")
             }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_set_ambient")
+            }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_point_light_set")
             }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_point_light_disable")
             }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_point_lights_clear")
             }),
-            "expected w [Display] capability rejection for gfx3d texture and point light calls, got: {errs:?}"
+            "expected w [Display] capability rejection for gfx3d texture, ambient, and point light calls, got: {errs:?}"
         );
 
         // 3. Reject wrong slice element type passed to gfx3d_mesh_create and gfx3d_texture_create

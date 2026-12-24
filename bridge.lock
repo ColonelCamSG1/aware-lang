@@ -5,7 +5,7 @@
 #   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]
 
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
-file os_bridge/gfx3d.aware sha256=597d4d4f9621f570e5b34a280b6a08bf44e67ac22bea8be3ba97dc595ae6c25e
+file os_bridge/gfx3d.aware sha256=5b66d127afc0ad2aecf2fbbc1a79a9aea6e2df2afaa237926615860f6edf963b
 file os_bridge/io.aware sha256=1768d2a28cebc058aaae8304ae693826fdca2bfd514c1435909f1c04113974f0
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
 file os_bridge/sdl3.aware sha256=0a75eb5cc9356ef9a511a2c9f3ad0ee08b9763076fae127a9b60cf7d307d9033
@@ -62,6 +62,7 @@ export gfx3d_point_light_disable from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_point_light_set from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_point_lights_clear from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_poll_event from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_set_ambient from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_set_camera from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_set_light from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_texture_create from os_bridge/gfx3d.aware r=[] w=[Display]

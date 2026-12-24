@@ -11018,6 +11018,8 @@ mod tests {
                 os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
+                gfx3d_set_ambient(0.05, 0.05, 0.12);
+                gfx3d_set_ambient(-0.2, 0.05, 0.12);
                 gfx3d_point_light_set(0, -2.5, 1.0, 2.0, 1.0, 0.2, 0.2, 2.5, 8.0);
                 gfx3d_point_light_set(1,  2.5, 1.0, 2.0, 0.2, 0.4, 1.0, 2.5, 8.0);
                 gfx3d_point_light_set(2,  0.0, 3.0, 1.0, 1.0, 0.9, 0.5, -1.0, -2.0);
@@ -11052,6 +11054,16 @@ mod tests {
                     gfx3d_end_frame();
                     let elapsed_us = gfx3d_time_ticks_us() - t0_us;
                     os_log("gl_frame_us", elapsed_us);
+                    for churn_i in 0..8 {{
+                        let cm = gfx3d_mesh_create(verts, idx);
+                        let ct = gfx3d_texture_create(checker, 2, 2);
+                        gfx3d_begin_frame(0.04, 0.06, 0.10);
+                        gfx3d_bind_texture(ct);
+                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
+                        gfx3d_mesh_destroy(cm);
+                        gfx3d_texture_destroy(ct);
+                        gfx3d_end_frame();
+                    }}
                     os_println("gl_plain_println_ok");
                     os_log("gl_frame_rendered", 1);
                 }}
@@ -11352,6 +11364,8 @@ mod tests {
                 os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
+                gfx3d_set_ambient(0.05, 0.05, 0.12);
+                gfx3d_set_ambient(-0.2, 0.05, 0.12);
                 gfx3d_point_light_set(0, -2.5, 1.0, 2.0, 1.0, 0.2, 0.2, 2.5, 8.0);
                 gfx3d_point_light_set(1,  2.5, 1.0, 2.0, 0.2, 0.4, 1.0, 2.5, 8.0);
                 gfx3d_point_light_set(2,  0.0, 3.0, 1.0, 1.0, 0.9, 0.5, -1.0, -2.0);
@@ -11388,6 +11402,16 @@ mod tests {
                     gfx3d_end_frame();
                     let elapsed_us = gfx3d_time_ticks_us() - t0_us;
                     os_log("vk_frame_us", elapsed_us);
+                    for churn_i in 0..8 {{
+                        let cm = gfx3d_mesh_create(verts, idx);
+                        let ct = gfx3d_texture_create(checker, 2, 2);
+                        gfx3d_begin_frame(0.04, 0.06, 0.10);
+                        gfx3d_bind_texture(ct);
+                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
+                        gfx3d_mesh_destroy(cm);
+                        gfx3d_texture_destroy(ct);
+                        gfx3d_end_frame();
+                    }}
                     os_println("vk_plain_println_ok");
                     os_log("vk_frame_rendered", 1);
                 }}
