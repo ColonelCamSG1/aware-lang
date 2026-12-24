@@ -50,8 +50,11 @@ extern fn aware_gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_texture_create(in rgba: [Int], width: Int, height: Int) -> Int r [] w [Display];
 extern fn aware_gfx3d_texture_destroy(handle: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_bind_texture(handle: Int) -> Void r [] w [Display];
+extern fn aware_gfx3d_glb_primitive_count(path: String) -> Int r [OsFs] w [];
 extern fn aware_gfx3d_load_glb_mesh(path: String) -> Int r [OsFs] w [Display];
 extern fn aware_gfx3d_load_glb_texture(path: String) -> Int r [OsFs] w [Display];
+extern fn aware_gfx3d_load_glb_mesh_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display];
+extern fn aware_gfx3d_load_glb_texture_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display];
 extern fn aware_gfx3d_draw_mesh(handle: Int, in model_mat: [Float]) -> Void r [] w [Display];
 extern fn aware_gfx3d_draw_mesh_trs(
     handle: Int,
@@ -159,7 +162,12 @@ fn gfx3d_bind_texture(handle: Int) -> Void r [] w [Display] {
     aware_gfx3d_bind_texture(handle);
 }
 
-// --- GLB Asset Loading (r [OsFs] w [Display]) ---
+// --- GLB Asset Loading (r [OsFs] w [] / r [OsFs] w [Display]) ---
+
+fn gfx3d_glb_primitive_count(path: String) -> Int r [OsFs] w [] {
+    let count: Int = aware_gfx3d_glb_primitive_count(path);
+    return count;
+}
 
 fn gfx3d_load_glb_mesh(path: String) -> Int r [OsFs] w [Display] {
     let handle: Int = aware_gfx3d_load_glb_mesh(path);
@@ -168,6 +176,16 @@ fn gfx3d_load_glb_mesh(path: String) -> Int r [OsFs] w [Display] {
 
 fn gfx3d_load_glb_texture(path: String) -> Int r [OsFs] w [Display] {
     let handle: Int = aware_gfx3d_load_glb_texture(path);
+    return handle;
+}
+
+fn gfx3d_load_glb_mesh_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display] {
+    let handle: Int = aware_gfx3d_load_glb_mesh_at(path, prim_index);
+    return handle;
+}
+
+fn gfx3d_load_glb_texture_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display] {
+    let handle: Int = aware_gfx3d_load_glb_texture_at(path, prim_index);
     return handle;
 }
 

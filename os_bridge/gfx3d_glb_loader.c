@@ -1,15 +1,17 @@
 /* Aware Official 3D Graphics GLB Asset Loader Implementation (Zone 1)
  *
- * Loads binary glTF 2.0 (.glb) mesh geometry into the canonical 11-float
- * interleaved layout (px, py, pz, nx, ny, nz, r, g, b, u, v) and decodes
- * embedded baseColorTexture PNG/JPEG images to RGBA via vendored single-header
- * cgltf.h (MIT) and stb_image.h (Public Domain / MIT).
+ * Loads binary glTF 2.0 (.glb) single- and multi-primitive mesh geometry into the
+ * canonical 11-float interleaved layout (px, py, pz, nx, ny, nz, r, g, b, u, v),
+ * baking node world transforms (translation/rotation/scale) into positions and
+ * inverse-transpose normals, and decodes embedded baseColorTexture PNG/JPEG images
+ * to RGBA via vendored single-header cgltf.h (MIT) and stb_image.h (Public Domain / MIT).
  *
  * Uploads directly through aware_gfx3d_mesh_create / aware_gfx3d_texture_create
  * so OpenGL 4.6 Core and Vulkan 1.4 render loaded .glb assets identically.
  */
 #include "gfx3d_glb_loader.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -71,7 +73,60 @@ static const char *glb_result_name(cgltf_result r) {
     }
 }
 
-static cgltf_data *glb_open_and_load(const char *cpath, const char *fn_label) {
+static void glb_mat4_identity(float out[16]) {
+    memset(out, 0, sizeof(float) * 16u);
+    out[0] = 1.0f;
+    out[5] = 1.0f;
+    out[10] = 1.0f;
+    out[15] = 1.0f;
+}
+
+/* Computes column-major 3x3 normal matrix (inverse transpose of upper-left 3x3 of m)
+ * and returns the determinant of the upper-left 3x3 (negative => mirrored winding). */
+static float glb_compute_normal_mat3(const float m[16], float out_nmat[9]) {
+    float c0x = m[0], c0y = m[1], c0z = m[2];
+    float c1x = m[4], c1y = m[5], c1z = m[6];
+    float c2x = m[8], c2y = m[9], c2z = m[10];
+
+    float x0 = c1y * c2z - c1z * c2y;
+    float y0 = c1z * c2x - c1x * c2z;
+    float z0 = c1x * c2y - c1y * c2x;
+
+    float x1 = c2y * c0z - c2z * c0y;
+    float y1 = c2z * c0x - c2x * c0z;
+    float z1 = c2x * c0y - c2y * c0x;
+
+    float x2 = c0y * c1z - c0z * c1y;
+    float y2 = c0z * c1x - c0x * c1z;
+    float z2 = c0x * c1y - c0y * c1x;
+
+    float det = c0x * x0 + c0y * y0 + c0z * z0;
+    if (fabsf(det) > 1e-8f) {
+        float inv_det = 1.0f / det;
+        out_nmat[0] = x0 * inv_det;
+        out_nmat[1] = y0 * inv_det;
+        out_nmat[2] = z0 * inv_det;
+        out_nmat[3] = x1 * inv_det;
+        out_nmat[4] = y1 * inv_det;
+        out_nmat[5] = z1 * inv_det;
+        out_nmat[6] = x2 * inv_det;
+        out_nmat[7] = y2 * inv_det;
+        out_nmat[8] = z2 * inv_det;
+    } else {
+        out_nmat[0] = c0x;
+        out_nmat[1] = c0y;
+        out_nmat[2] = c0z;
+        out_nmat[3] = c1x;
+        out_nmat[4] = c1y;
+        out_nmat[5] = c1z;
+        out_nmat[6] = c2x;
+        out_nmat[7] = c2y;
+        out_nmat[8] = c2z;
+    }
+    return det;
+}
+
+static cgltf_data *glb_open_and_load(const char *cpath, const char *fn_label, bool load_buffers) {
     cgltf_options options;
     memset(&options, 0, sizeof(options));
     cgltf_data *data = NULL;
@@ -94,43 +149,109 @@ static cgltf_data *glb_open_and_load(const char *cpath, const char *fn_label) {
         return NULL;
     }
 
-    res = cgltf_load_buffers(&options, data, cpath);
-    if (res != cgltf_result_success) {
-        fprintf(
-            stderr,
-            "aware gfx3d_glb (%s:%d): %s failed to load buffers for '%s' (%s)\n",
-            __FILE__,
-            __LINE__,
-            fn_label,
-            cpath,
-            glb_result_name(res)
-        );
-        fflush(stderr);
-        cgltf_free(data);
-        return NULL;
+    if (load_buffers) {
+        res = cgltf_load_buffers(&options, data, cpath);
+        if (res != cgltf_result_success) {
+            fprintf(
+                stderr,
+                "aware gfx3d_glb (%s:%d): %s failed to load buffers for '%s' (%s)\n",
+                __FILE__,
+                __LINE__,
+                fn_label,
+                cpath,
+                glb_result_name(res)
+            );
+            fflush(stderr);
+            cgltf_free(data);
+            return NULL;
+        }
     }
 
     return data;
 }
 
-static const cgltf_primitive *glb_first_primitive(const cgltf_data *data) {
-    if (data == NULL || data->meshes_count == 0u || data->meshes == NULL) {
-        return NULL;
+/* Consistently enumerates triangle primitives across all mesh-bearing nodes (with world
+ * transforms) or, for minimal node-less .glb files, across all meshes (with identity).
+ * Returns the total triangle primitive count; if target_index >= 0 matches an entry,
+ * writes *out_prim and out_world_mat (if non-NULL). */
+static size_t glb_resolve_primitive(
+    const cgltf_data *data,
+    int64_t target_index,
+    const cgltf_primitive **out_prim,
+    float out_world_mat[16]
+) {
+    if (out_prim != NULL) {
+        *out_prim = NULL;
     }
-    for (cgltf_size m = 0u; m < data->meshes_count; ++m) {
-        if (data->meshes[m].primitives_count > 0u && data->meshes[m].primitives != NULL) {
-            return &data->meshes[m].primitives[0];
+    if (out_world_mat != NULL) {
+        glb_mat4_identity(out_world_mat);
+    }
+    if (data == NULL) {
+        return 0u;
+    }
+
+    bool has_mesh_nodes = false;
+    for (cgltf_size n = 0u; n < data->nodes_count; ++n) {
+        if (data->nodes[n].mesh != NULL) {
+            has_mesh_nodes = true;
+            break;
         }
     }
-    return NULL;
+
+    size_t count = 0u;
+    if (has_mesh_nodes) {
+        for (cgltf_size n = 0u; n < data->nodes_count; ++n) {
+            const cgltf_node *node = &data->nodes[n];
+            if (node->mesh == NULL) {
+                continue;
+            }
+            const cgltf_mesh *mesh = node->mesh;
+            for (cgltf_size p = 0u; p < mesh->primitives_count; ++p) {
+                const cgltf_primitive *prim = &mesh->primitives[p];
+                if (prim->type != cgltf_primitive_type_triangles) {
+                    continue;
+                }
+                if (target_index >= 0 && (size_t)target_index == count) {
+                    if (out_prim != NULL) {
+                        *out_prim = prim;
+                    }
+                    if (out_world_mat != NULL) {
+                        cgltf_node_transform_world(node, out_world_mat);
+                    }
+                }
+                count += 1u;
+            }
+        }
+    } else {
+        for (cgltf_size m = 0u; m < data->meshes_count; ++m) {
+            const cgltf_mesh *mesh = &data->meshes[m];
+            for (cgltf_size p = 0u; p < mesh->primitives_count; ++p) {
+                const cgltf_primitive *prim = &mesh->primitives[p];
+                if (prim->type != cgltf_primitive_type_triangles) {
+                    continue;
+                }
+                if (target_index >= 0 && (size_t)target_index == count) {
+                    if (out_prim != NULL) {
+                        *out_prim = prim;
+                    }
+                    if (out_world_mat != NULL) {
+                        glb_mat4_identity(out_world_mat);
+                    }
+                }
+                count += 1u;
+            }
+        }
+    }
+
+    return count;
 }
 
-int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
+int64_t aware_gfx3d_glb_primitive_count(AwareString path) {
     char cpath[AWARE_GLB_PATH_BUF_SIZE];
     if (!glb_copy_path(path, cpath, sizeof(cpath))) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): gfx3d_load_glb_mesh received empty or overly long path\n",
+            "aware gfx3d_glb (%s:%d): gfx3d_glb_primitive_count received empty or overly long path\n",
             __FILE__,
             __LINE__
         );
@@ -138,16 +259,42 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
         return -1;
     }
 
-    cgltf_data *data = glb_open_and_load(cpath, "gfx3d_load_glb_mesh");
+    cgltf_data *data = glb_open_and_load(cpath, "gfx3d_glb_primitive_count", false);
     if (data == NULL) {
         return -1;
     }
 
-    const cgltf_primitive *prim = glb_first_primitive(data);
-    if (prim == NULL) {
+    size_t total = glb_resolve_primitive(data, -1, NULL, NULL);
+    cgltf_free(data);
+    return (int64_t)total;
+}
+
+static int64_t glb_load_mesh_impl(AwareString path, int64_t prim_index, const char *fn_label) {
+    char cpath[AWARE_GLB_PATH_BUF_SIZE];
+    if (!glb_copy_path(path, cpath, sizeof(cpath))) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): '%s' contains no mesh primitives\n",
+            "aware gfx3d_glb (%s:%d): %s received empty or overly long path\n",
+            __FILE__,
+            __LINE__,
+            fn_label
+        );
+        fflush(stderr);
+        return -1;
+    }
+
+    cgltf_data *data = glb_open_and_load(cpath, fn_label, true);
+    if (data == NULL) {
+        return -1;
+    }
+
+    const cgltf_primitive *prim = NULL;
+    float world_mat[16];
+    size_t total_prims = glb_resolve_primitive(data, prim_index, &prim, world_mat);
+    if (total_prims == 0u) {
+        fprintf(
+            stderr,
+            "aware gfx3d_glb (%s:%d): '%s' contains no triangle mesh primitives\n",
             __FILE__,
             __LINE__,
             cpath
@@ -156,14 +303,16 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
         cgltf_free(data);
         return -1;
     }
-    if (prim->type != cgltf_primitive_type_triangles) {
+    if (prim == NULL) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): '%s' first primitive is not a triangle list (type=%d)\n",
+            "aware gfx3d_glb (%s:%d): %s prim_index %lld out of range (valid: 0..%zu) for '%s'\n",
             __FILE__,
             __LINE__,
-            cpath,
-            (int)prim->type
+            fn_label,
+            (long long)prim_index,
+            total_prims,
+            cpath
         );
         fflush(stderr);
         cgltf_free(data);
@@ -191,10 +340,11 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
     if (pos_acc == NULL || pos_acc->count == 0u) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): '%s' mesh primitive is missing POSITION attribute\n",
+            "aware gfx3d_glb (%s:%d): '%s' primitive %lld is missing POSITION attribute\n",
             __FILE__,
             __LINE__,
-            cpath
+            cpath,
+            (long long)prim_index
         );
         fflush(stderr);
         cgltf_free(data);
@@ -204,16 +354,21 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
     if (nrm_acc == NULL || col_acc == NULL || uv_acc == NULL) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): warning: '%s' missing optional attribute(s) [%s%s%s]; using defaults\n",
+            "aware gfx3d_glb (%s:%d): warning: '%s' primitive %lld missing optional attribute(s) [%s%s%s]; using defaults\n",
             __FILE__,
             __LINE__,
             cpath,
+            (long long)prim_index,
             (nrm_acc == NULL) ? "NORMAL " : "",
             (col_acc == NULL) ? "COLOR_0 " : "",
             (uv_acc == NULL) ? "TEXCOORD_0" : ""
         );
         fflush(stderr);
     }
+
+    float nmat[9];
+    float det = glb_compute_normal_mat3(world_mat, nmat);
+    bool flip_winding = (det < 0.0f);
 
     cgltf_size vcount = pos_acc->count;
     size_t vert_floats = (size_t)vcount * (size_t)AWARE_GLB_VERTEX_STRIDE;
@@ -254,13 +409,32 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
             cgltf_accessor_read_float(uv_acc, i, uv, 2u);
         }
 
+        /* Apply node world transform to position and inverse-transpose to normal. */
+        float wp0 = world_mat[0] * p[0] + world_mat[4] * p[1] + world_mat[8]  * p[2] + world_mat[12];
+        float wp1 = world_mat[1] * p[0] + world_mat[5] * p[1] + world_mat[9]  * p[2] + world_mat[13];
+        float wp2 = world_mat[2] * p[0] + world_mat[6] * p[1] + world_mat[10] * p[2] + world_mat[14];
+
+        float wn0 = nmat[0] * n[0] + nmat[3] * n[1] + nmat[6] * n[2];
+        float wn1 = nmat[1] * n[0] + nmat[4] * n[1] + nmat[7] * n[2];
+        float wn2 = nmat[2] * n[0] + nmat[5] * n[1] + nmat[8] * n[2];
+        float nlen = sqrtf(wn0 * wn0 + wn1 * wn1 + wn2 * wn2);
+        if (nlen > 1e-6f) {
+            wn0 /= nlen;
+            wn1 /= nlen;
+            wn2 /= nlen;
+        } else {
+            wn0 = 0.0f;
+            wn1 = 1.0f;
+            wn2 = 0.0f;
+        }
+
         double *dst = &verts[(size_t)i * (size_t)AWARE_GLB_VERTEX_STRIDE];
-        dst[0] = (double)p[0];
-        dst[1] = (double)p[1];
-        dst[2] = (double)p[2];
-        dst[3] = (double)n[0];
-        dst[4] = (double)n[1];
-        dst[5] = (double)n[2];
+        dst[0] = (double)wp0;
+        dst[1] = (double)wp1;
+        dst[2] = (double)wp2;
+        dst[3] = (double)wn0;
+        dst[4] = (double)wn1;
+        dst[5] = (double)wn2;
         dst[6] = (double)c[0];
         dst[7] = (double)c[1];
         dst[8] = (double)c[2];
@@ -272,10 +446,11 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
     if (icount == 0u || (icount % 3u) != 0u) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): '%s' invalid triangle index count %zu (must be positive multiple of 3)\n",
+            "aware gfx3d_glb (%s:%d): '%s' primitive %lld invalid triangle index count %zu (must be positive multiple of 3)\n",
             __FILE__,
             __LINE__,
             cpath,
+            (long long)prim_index,
             (size_t)icount
         );
         fflush(stderr);
@@ -310,6 +485,14 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
         }
     }
 
+    if (flip_winding) {
+        for (cgltf_size i = 0u; i + 2u < icount; i += 3u) {
+            int64_t tmp = indices[i + 1u];
+            indices[i + 1u] = indices[i + 2u];
+            indices[i + 2u] = tmp;
+        }
+    }
+
     AwareConstSlice_Float vert_slice;
     vert_slice.ptr = verts;
     vert_slice.len = (int64_t)vert_floats;
@@ -325,27 +508,44 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
     return handle;
 }
 
-int64_t aware_gfx3d_load_glb_texture(AwareString path) {
+static int64_t glb_load_texture_impl(AwareString path, int64_t prim_index, const char *fn_label) {
     char cpath[AWARE_GLB_PATH_BUF_SIZE];
     if (!glb_copy_path(path, cpath, sizeof(cpath))) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): gfx3d_load_glb_texture received empty or overly long path\n",
+            "aware gfx3d_glb (%s:%d): %s received empty or overly long path\n",
             __FILE__,
-            __LINE__
+            __LINE__,
+            fn_label
         );
         fflush(stderr);
         return -1;
     }
 
-    cgltf_data *data = glb_open_and_load(cpath, "gfx3d_load_glb_texture");
+    cgltf_data *data = glb_open_and_load(cpath, fn_label, true);
     if (data == NULL) {
         return -1;
     }
 
-    const cgltf_primitive *prim = glb_first_primitive(data);
-    if (prim == NULL ||
-        prim->material == NULL ||
+    const cgltf_primitive *prim = NULL;
+    size_t total_prims = glb_resolve_primitive(data, prim_index, &prim, NULL);
+    if (total_prims == 0u || prim == NULL) {
+        fprintf(
+            stderr,
+            "aware gfx3d_glb (%s:%d): %s prim_index %lld out of range (valid: 0..%zu) for '%s'\n",
+            __FILE__,
+            __LINE__,
+            fn_label,
+            (long long)prim_index,
+            total_prims,
+            cpath
+        );
+        fflush(stderr);
+        cgltf_free(data);
+        return -1;
+    }
+
+    if (prim->material == NULL ||
         !prim->material->has_pbr_metallic_roughness ||
         prim->material->pbr_metallic_roughness.base_color_texture.texture == NULL ||
         prim->material->pbr_metallic_roughness.base_color_texture.texture->image == NULL) {
@@ -401,10 +601,11 @@ int64_t aware_gfx3d_load_glb_texture(AwareString path) {
     if (decoded == NULL || width <= 0 || height <= 0) {
         fprintf(
             stderr,
-            "aware gfx3d_glb (%s:%d): failed to decode embedded baseColorTexture in '%s' (%s)\n",
+            "aware gfx3d_glb (%s:%d): failed to decode embedded baseColorTexture in '%s' primitive %lld (%s)\n",
             __FILE__,
             __LINE__,
             cpath,
+            (long long)prim_index,
             (stbi_failure_reason() != NULL) ? stbi_failure_reason() : "unknown decode error"
         );
         fflush(stderr);
@@ -446,4 +647,20 @@ int64_t aware_gfx3d_load_glb_texture(AwareString path) {
     stbi_image_free(decoded);
     cgltf_free(data);
     return handle;
+}
+
+int64_t aware_gfx3d_load_glb_mesh(AwareString path) {
+    return glb_load_mesh_impl(path, 0, "gfx3d_load_glb_mesh");
+}
+
+int64_t aware_gfx3d_load_glb_texture(AwareString path) {
+    return glb_load_texture_impl(path, 0, "gfx3d_load_glb_texture");
+}
+
+int64_t aware_gfx3d_load_glb_mesh_at(AwareString path, int64_t prim_index) {
+    return glb_load_mesh_impl(path, prim_index, "gfx3d_load_glb_mesh_at");
+}
+
+int64_t aware_gfx3d_load_glb_texture_at(AwareString path, int64_t prim_index) {
+    return glb_load_texture_impl(path, prim_index, "gfx3d_load_glb_texture_at");
 }
