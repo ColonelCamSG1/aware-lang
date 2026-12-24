@@ -15197,30 +15197,57 @@ mod tests {
         audit_project_file(&ok_path, &parse(ok_src))
             .expect("valid gfx3d program should pass Stage 3");
 
-        // 1b. Pure count query gfx3d_glb_primitive_count succeeds with r [OsFs] w [] (no Display needed)
+        // 1b. Pure count query & cached doc open/count/close succeed with r [OsFs] w [] (no Display needed)
         let count_only_src = r#"
             import "os_bridge/gfx3d.aware";
 
             fn main() -> Int r [OsFs] w [] {
-                return gfx3d_glb_primitive_count("asset.glb");
+                let c0 = gfx3d_glb_primitive_count("asset.glb");
+                let doc = gfx3d_glb_open("asset.glb");
+                let c1 = gfx3d_glb_doc_primitive_count(doc);
+                gfx3d_glb_close(doc);
+                return c0 + c1;
             }
         "#;
         let count_only_path = dir.join("count_only.aware");
         std::fs::write(&count_only_path, count_only_src).unwrap();
         audit_project_file(&count_only_path, &parse(count_only_src))
-            .expect("gfx3d_glb_primitive_count should succeed with r [OsFs] w []");
+            .expect("gfx3d_glb_open / doc_primitive_count / close should succeed with r [OsFs] w []");
 
-        // 1c. Reject calling GLB query/load functions without r [OsFs]
+        // 1b2. Cached doc upload functions need w [Display] only (no OsFs needed once doc handle is passed)
+        let doc_upload_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn upload_part(doc: Int, idx: Int) -> Int r [] w [Display] {
+                let n = gfx3d_glb_doc_primitive_count(doc);
+                let m = gfx3d_glb_doc_load_mesh(doc, idx);
+                let t = gfx3d_glb_doc_load_texture(doc, idx);
+                gfx3d_glb_close(doc);
+                return n + m + t;
+            }
+
+            fn main() -> Int r [OsFs] w [Display] {
+                let doc = gfx3d_glb_open("asset.glb");
+                return upload_part(doc, 0);
+            }
+        "#;
+        let doc_upload_path = dir.join("doc_upload.aware");
+        std::fs::write(&doc_upload_path, doc_upload_src).unwrap();
+        audit_project_file(&doc_upload_path, &parse(doc_upload_src))
+            .expect("gfx3d_glb_doc_load_mesh / texture should succeed with r [] w [Display]");
+
+        // 1c. Reject calling GLB open/query/load functions without r [OsFs]
         let no_fs_src = r#"
             import "os_bridge/gfx3d.aware";
 
             fn main() -> Int r [] w [Display] {
+                let d = gfx3d_glb_open("asset.glb");
                 let c = gfx3d_glb_primitive_count("asset.glb");
                 let m = gfx3d_load_glb_mesh("asset.glb");
                 let t = gfx3d_load_glb_texture("asset.glb");
                 let m2 = gfx3d_load_glb_mesh_at("asset.glb", 0);
                 let t2 = gfx3d_load_glb_texture_at("asset.glb", 0);
-                return c + m + t + m2 + t2;
+                return d + c + m + t + m2 + t2;
             }
         "#;
         let no_fs_path = dir.join("no_fs.aware");
@@ -15228,6 +15255,8 @@ mod tests {
         let errs = audit_project_file(&no_fs_path, &parse(no_fs_src)).unwrap_err();
         assert!(
             errs.iter().any(|e| {
+                e.message.contains("OsFs") && e.message.contains("gfx3d_glb_open")
+            }) && errs.iter().any(|e| {
                 e.message.contains("OsFs") && e.message.contains("gfx3d_glb_primitive_count")
             }) && errs.iter().any(|e| {
                 e.message.contains("OsFs") && e.message.contains("gfx3d_load_glb_mesh_at")
@@ -15237,14 +15266,18 @@ mod tests {
             "expected r [OsFs] capability rejection for GLB loader calls, got: {errs:?}"
         );
 
-        // 1d. Reject calling gfx3d_load_glb_mesh_at / gfx3d_load_glb_texture_at without w [Display]
+        // 1d. Reject calling gfx3d_load_glb_*_at and gfx3d_glb_doc_load_* without w [Display]
         let no_disp_glb_src = r#"
             import "os_bridge/gfx3d.aware";
 
             fn main() -> Int r [OsFs] w [] {
+                let doc = gfx3d_glb_open("asset.glb");
                 let m = gfx3d_load_glb_mesh_at("asset.glb", 0);
                 let t = gfx3d_load_glb_texture_at("asset.glb", 0);
-                return m + t;
+                let dm = gfx3d_glb_doc_load_mesh(doc, 0);
+                let dt = gfx3d_glb_doc_load_texture(doc, 0);
+                gfx3d_glb_close(doc);
+                return m + t + dm + dt;
             }
         "#;
         let no_disp_glb_path = dir.join("no_disp_glb.aware");
@@ -15255,6 +15288,10 @@ mod tests {
                 e.message.contains("Display") && e.message.contains("gfx3d_load_glb_mesh_at")
             }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_load_glb_texture_at")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_glb_doc_load_mesh")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_glb_doc_load_texture")
             }),
             "expected w [Display] capability rejection for GLB loader calls, got: {errs:?}"
         );

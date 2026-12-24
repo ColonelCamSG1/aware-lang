@@ -55,6 +55,11 @@ extern fn aware_gfx3d_load_glb_mesh(path: String) -> Int r [OsFs] w [Display];
 extern fn aware_gfx3d_load_glb_texture(path: String) -> Int r [OsFs] w [Display];
 extern fn aware_gfx3d_load_glb_mesh_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display];
 extern fn aware_gfx3d_load_glb_texture_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display];
+extern fn aware_gfx3d_glb_open(path: String) -> Int r [OsFs] w [];
+extern fn aware_gfx3d_glb_close(doc: Int) -> Void r [] w [];
+extern fn aware_gfx3d_glb_doc_primitive_count(doc: Int) -> Int r [] w [];
+extern fn aware_gfx3d_glb_doc_load_mesh(doc: Int, prim_index: Int) -> Int r [] w [Display];
+extern fn aware_gfx3d_glb_doc_load_texture(doc: Int, prim_index: Int) -> Int r [] w [Display];
 extern fn aware_gfx3d_draw_mesh(handle: Int, in model_mat: [Float]) -> Void r [] w [Display];
 extern fn aware_gfx3d_draw_mesh_trs(
     handle: Int,
@@ -186,6 +191,32 @@ fn gfx3d_load_glb_mesh_at(path: String, prim_index: Int) -> Int r [OsFs] w [Disp
 
 fn gfx3d_load_glb_texture_at(path: String, prim_index: Int) -> Int r [OsFs] w [Display] {
     let handle: Int = aware_gfx3d_load_glb_texture_at(path, prim_index);
+    return handle;
+}
+
+// --- Cached GLB Document Handle API (parse once, deduplicate shared GPU textures) ---
+
+fn gfx3d_glb_open(path: String) -> Int r [OsFs] w [] {
+    let doc: Int = aware_gfx3d_glb_open(path);
+    return doc;
+}
+
+fn gfx3d_glb_close(doc: Int) -> Void r [] w [] {
+    aware_gfx3d_glb_close(doc);
+}
+
+fn gfx3d_glb_doc_primitive_count(doc: Int) -> Int r [] w [] {
+    let count: Int = aware_gfx3d_glb_doc_primitive_count(doc);
+    return count;
+}
+
+fn gfx3d_glb_doc_load_mesh(doc: Int, prim_index: Int) -> Int r [] w [Display] {
+    let handle: Int = aware_gfx3d_glb_doc_load_mesh(doc, prim_index);
+    return handle;
+}
+
+fn gfx3d_glb_doc_load_texture(doc: Int, prim_index: Int) -> Int r [] w [Display] {
+    let handle: Int = aware_gfx3d_glb_doc_load_texture(doc, prim_index);
     return handle;
 }
 

@@ -71,6 +71,11 @@ int64_t aware_gfx3d_load_glb_mesh(AwareString path);
 int64_t aware_gfx3d_load_glb_texture(AwareString path);
 int64_t aware_gfx3d_load_glb_mesh_at(AwareString path, int64_t prim_index);
 int64_t aware_gfx3d_load_glb_texture_at(AwareString path, int64_t prim_index);
+int64_t aware_gfx3d_glb_open(AwareString path);
+void aware_gfx3d_glb_close(int64_t doc);
+int64_t aware_gfx3d_glb_doc_primitive_count(int64_t doc);
+int64_t aware_gfx3d_glb_doc_load_mesh(int64_t doc, int64_t prim_index);
+int64_t aware_gfx3d_glb_doc_load_texture(int64_t doc, int64_t prim_index);
 void aware_gfx3d_draw_mesh(int64_t handle, AwareConstSlice_Float model_mat);
 void aware_gfx3d_draw_mesh_trs(
     int64_t handle,

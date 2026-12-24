@@ -10719,10 +10719,11 @@ mod tests {
         glb
     }
 
-    /// Builds a 2-primitive binary glTF 2.0 (`.glb`) assembly fixture with distinct
+    /// Builds a 3-primitive binary glTF 2.0 (`.glb`) assembly fixture with distinct
     /// scene node transforms (translation + scale):
-    ///   - primitive 0 (node 0 at [-1.0, 0.0, 0.0], scale [0.8, 0.8, 0.8]): textured quad (embedded 2x2 PNG)
-    ///   - primitive 1 (node 1 at [+1.0, 0.25, 0.0], scale [0.5, 0.5, 0.5]): untextured quad (returns 0 fallback)
+    ///   - primitive 0 (node 0 at [-1.0, 0.0, 0.0], scale [0.8, 0.8, 0.8]): textured quad (image 0)
+    ///   - primitive 1 (node 1 at [ 0.0, 0.25, 0.0], scale [0.6, 0.6, 0.6]): textured quad sharing image 0 (deduplicated!)
+    ///   - primitive 2 (node 2 at [+1.0, 0.0, 0.0], scale [0.5, 0.5, 0.5]): untextured quad with baseColorFactor (0.2, 0.8, 0.3, 1.0)
     fn build_test_multi_prim_glb_fixture() -> Vec<u8> {
         fn crc32(data: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
@@ -10815,10 +10816,11 @@ mod tests {
                 "{{",
                 "\"asset\":{{\"version\":\"2.0\"}},",
                 "\"scene\":0,",
-                "\"scenes\":[{{\"nodes\":[0,1]}}],",
+                "\"scenes\":[{{\"nodes\":[0,1,2]}}],",
                 "\"nodes\":[",
                 "{{\"mesh\":0,\"translation\":[-1.0,0.0,0.0],\"scale\":[0.8,0.8,0.8]}},",
-                "{{\"mesh\":1,\"translation\":[1.0,0.25,0.0],\"scale\":[0.5,0.5,0.5]}}",
+                "{{\"mesh\":1,\"translation\":[0.0,0.25,0.0],\"scale\":[0.6,0.6,0.6]}},",
+                "{{\"mesh\":2,\"translation\":[1.0,0.0,0.0],\"scale\":[0.5,0.5,0.5]}}",
                 "],",
                 "\"buffers\":[{{\"byteLength\":{buf_len}}}],",
                 "\"bufferViews\":[",
@@ -10836,10 +10838,14 @@ mod tests {
                 "],",
                 "\"images\":[{{\"bufferView\":4,\"mimeType\":\"image/png\"}}],",
                 "\"textures\":[{{\"source\":0}}],",
-                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"materials\":[",
+                "{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}},",
+                "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.2,0.8,0.3,1.0]}}}}",
+                "],",
                 "\"meshes\":[",
                 "{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":3,\"material\":0}}]}},",
-                "{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":3}}]}}",
+                "{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":3,\"material\":0}}]}},",
+                "{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":3,\"material\":1}}]}}",
                 "]",
                 "}}"
             ),
@@ -10989,17 +10995,26 @@ mod tests {
                 let glb_mesh = gfx3d_load_glb_mesh("{fixture}");
                 let glb_tex = gfx3d_load_glb_texture("{fixture}");
                 let multi_count = gfx3d_glb_primitive_count("{multi}");
-                let m0 = gfx3d_load_glb_mesh_at("{multi}", 0);
-                let t0 = gfx3d_load_glb_texture_at("{multi}", 0);
-                let m1 = gfx3d_load_glb_mesh_at("{multi}", 1);
-                let t1 = gfx3d_load_glb_texture_at("{multi}", 1);
-                let oob_hi = gfx3d_load_glb_mesh_at("{multi}", 99);
-                let oob_lo = gfx3d_load_glb_texture_at("{multi}", -1);
+                let doc = gfx3d_glb_open("{multi}");
+                let doc_count = gfx3d_glb_doc_primitive_count(doc);
+                let m0 = gfx3d_glb_doc_load_mesh(doc, 0);
+                let t0 = gfx3d_glb_doc_load_texture(doc, 0);
+                let m1 = gfx3d_glb_doc_load_mesh(doc, 1);
+                let t1 = gfx3d_glb_doc_load_texture(doc, 1);
+                let m2 = gfx3d_glb_doc_load_mesh(doc, 2);
+                let t2 = gfx3d_glb_doc_load_texture(doc, 2);
+                let oob_hi = gfx3d_glb_doc_load_mesh(doc, 99);
+                let oob_lo = gfx3d_glb_doc_load_texture(doc, -1);
+                gfx3d_glb_close(doc);
+                let bad_doc = gfx3d_glb_doc_primitive_count(99);
+                gfx3d_glb_close(99);
                 let missing_glb = gfx3d_load_glb_mesh("/nonexistent/aware_missing_fixture.glb");
                 os_log("glb_loaded", glb_mesh + glb_tex);
                 os_log("multi_count", multi_count);
-                os_log("multi_t1_fallback", t1);
-                os_log("multi_oob", oob_hi + oob_lo);
+                os_log("doc_count", doc_count);
+                os_log("doc_tex_dedup", t0 - t1);
+                os_log("multi_t2_fallback", t2);
+                os_log("multi_oob", oob_hi + oob_lo + bad_doc);
                 os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
@@ -11008,7 +11023,7 @@ mod tests {
                 let t0_us = gfx3d_time_ticks_us();
                 let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT);
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == 0) {{
+                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
@@ -11018,6 +11033,8 @@ mod tests {
                     gfx3d_draw_mesh(m0, model);
                     gfx3d_bind_texture(t1);
                     gfx3d_draw_mesh(m1, model);
+                    gfx3d_bind_texture(t2);
+                    gfx3d_draw_mesh(m2, model);
                     gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
                     gfx3d_bind_texture(-1);
@@ -11028,6 +11045,7 @@ mod tests {
                     os_println("gl_plain_println_ok");
                     os_log("gl_frame_rendered", 1);
                 }}
+                gfx3d_texture_destroy(t2);
                 gfx3d_texture_destroy(t1);
                 gfx3d_texture_destroy(t0);
                 gfx3d_texture_destroy(0);
@@ -11035,6 +11053,7 @@ mod tests {
                 gfx3d_texture_destroy(999);
                 gfx3d_texture_destroy(glb_tex);
                 gfx3d_texture_destroy(tex);
+                gfx3d_mesh_destroy(m2);
                 gfx3d_mesh_destroy(m1);
                 gfx3d_mesh_destroy(m0);
                 gfx3d_mesh_destroy(glb_mesh);
@@ -11113,15 +11132,18 @@ mod tests {
                 "expected exact os_println line without [aware] prefix, got:\n{stdout}"
             );
             assert!(
-                stdout.contains("[aware] multi_count: 2")
-                    && stdout.contains("[aware] multi_t1_fallback: 0")
-                    && stdout.contains("[aware] multi_oob: -2"),
-                "expected multi-primitive GLB count=2, untextured fallback=0, and OOB=-2, got:\n{stdout}"
+                stdout.contains("[aware] multi_count: 3")
+                    && stdout.contains("[aware] doc_count: 3")
+                    && stdout.contains("[aware] doc_tex_dedup: 0")
+                    && stdout.contains("[aware] multi_t2_fallback: 0")
+                    && stdout.contains("[aware] multi_oob: -3"),
+                "expected 3-primitive GLB count=3, deduped tex diff=0, fallback=0, and OOB=-3, got:\n{stdout}"
             );
             assert!(
                 stderr.contains("prim_index 99 out of range")
-                    && stderr.contains("prim_index -1 out of range"),
-                "expected out-of-range prim_index 99 and -1 diagnostics on stderr, got:\n{stderr}"
+                    && stderr.contains("prim_index -1 out of range")
+                    && stderr.contains("invalid or closed doc handle 99"),
+                "expected out-of-range prim_index and invalid doc handle 99 diagnostics on stderr, got:\n{stderr}"
             );
             assert!(
                 stdout.contains("[aware] glb_missing: -1"),
@@ -11290,17 +11312,26 @@ mod tests {
                 let glb_mesh = gfx3d_load_glb_mesh("{fixture}");
                 let glb_tex = gfx3d_load_glb_texture("{fixture}");
                 let multi_count = gfx3d_glb_primitive_count("{multi}");
-                let m0 = gfx3d_load_glb_mesh_at("{multi}", 0);
-                let t0 = gfx3d_load_glb_texture_at("{multi}", 0);
-                let m1 = gfx3d_load_glb_mesh_at("{multi}", 1);
-                let t1 = gfx3d_load_glb_texture_at("{multi}", 1);
-                let oob_hi = gfx3d_load_glb_mesh_at("{multi}", 99);
-                let oob_lo = gfx3d_load_glb_texture_at("{multi}", -1);
+                let doc = gfx3d_glb_open("{multi}");
+                let doc_count = gfx3d_glb_doc_primitive_count(doc);
+                let m0 = gfx3d_glb_doc_load_mesh(doc, 0);
+                let t0 = gfx3d_glb_doc_load_texture(doc, 0);
+                let m1 = gfx3d_glb_doc_load_mesh(doc, 1);
+                let t1 = gfx3d_glb_doc_load_texture(doc, 1);
+                let m2 = gfx3d_glb_doc_load_mesh(doc, 2);
+                let t2 = gfx3d_glb_doc_load_texture(doc, 2);
+                let oob_hi = gfx3d_glb_doc_load_mesh(doc, 99);
+                let oob_lo = gfx3d_glb_doc_load_texture(doc, -1);
+                gfx3d_glb_close(doc);
+                let bad_doc = gfx3d_glb_doc_primitive_count(99);
+                gfx3d_glb_close(99);
                 let missing_glb = gfx3d_load_glb_mesh("/nonexistent/aware_missing_fixture.glb");
                 os_log("glb_loaded", glb_mesh + glb_tex);
                 os_log("multi_count", multi_count);
-                os_log("multi_t1_fallback", t1);
-                os_log("multi_oob", oob_hi + oob_lo);
+                os_log("doc_count", doc_count);
+                os_log("doc_tex_dedup", t0 - t1);
+                os_log("multi_t2_fallback", t2);
+                os_log("multi_oob", oob_hi + oob_lo + bad_doc);
                 os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
@@ -11309,7 +11340,7 @@ mod tests {
                 let t0_us = gfx3d_time_ticks_us();
                 let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT);
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == 0) {{
+                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
@@ -11319,6 +11350,8 @@ mod tests {
                     gfx3d_draw_mesh(m0, model);
                     gfx3d_bind_texture(t1);
                     gfx3d_draw_mesh(m1, model);
+                    gfx3d_bind_texture(t2);
+                    gfx3d_draw_mesh(m2, model);
                     gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
                     gfx3d_bind_texture(-1);
@@ -11331,6 +11364,7 @@ mod tests {
                     os_println("vk_plain_println_ok");
                     os_log("vk_frame_rendered", 1);
                 }}
+                gfx3d_texture_destroy(t2);
                 gfx3d_texture_destroy(t1);
                 gfx3d_texture_destroy(t0);
                 gfx3d_texture_destroy(0);
@@ -11339,6 +11373,7 @@ mod tests {
                 gfx3d_texture_destroy(glb_tex);
                 gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(-1);
+                gfx3d_mesh_destroy(m2);
                 gfx3d_mesh_destroy(m1);
                 gfx3d_mesh_destroy(m0);
                 gfx3d_mesh_destroy(glb_mesh);
@@ -11417,15 +11452,18 @@ mod tests {
                 "expected Vulkan version string in stdout, got:\n{stdout}"
             );
             assert!(
-                stdout.contains("[aware] multi_count: 2")
-                    && stdout.contains("[aware] multi_t1_fallback: 0")
-                    && stdout.contains("[aware] multi_oob: -2"),
-                "expected multi-primitive GLB count=2, untextured fallback=0, and OOB=-2, got:\n{stdout}"
+                stdout.contains("[aware] multi_count: 3")
+                    && stdout.contains("[aware] doc_count: 3")
+                    && stdout.contains("[aware] doc_tex_dedup: 0")
+                    && stdout.contains("[aware] multi_t2_fallback: 0")
+                    && stdout.contains("[aware] multi_oob: -3"),
+                "expected 3-primitive GLB count=3, deduped tex diff=0, fallback=0, and OOB=-3, got:\n{stdout}"
             );
             assert!(
                 stderr.contains("prim_index 99 out of range")
-                    && stderr.contains("prim_index -1 out of range"),
-                "expected out-of-range prim_index 99 and -1 diagnostics on stderr, got:\n{stderr}"
+                    && stderr.contains("prim_index -1 out of range")
+                    && stderr.contains("invalid or closed doc handle 99"),
+                "expected out-of-range prim_index and invalid doc handle 99 diagnostics on stderr, got:\n{stderr}"
             );
             assert!(
                 stdout.contains("[aware] glb_missing: -1"),
