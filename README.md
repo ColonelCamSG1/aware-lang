@@ -12,7 +12,7 @@
 
 **Status:** Experimental alpha — under active development. Expect rough edges, breaking changes, and incomplete standard library coverage.
 
-Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming language designed for deterministic games and real-time simulations on `x86_64` Linux and Windows. Its compiler (`awarec`, written in Rust) lowers Aware code to portable C11 and enforces strict memory layouts, explicit `r`/`w` component contracts, OS-boundary isolation, and compile-time audit rules.
+Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming language designed for deterministic, high-performance native software and real-time simulations on `x86_64` Linux and Windows. Its compiler (`awarec`, written in Rust) lowers Aware code to portable C11 and enforces strict memory layouts, explicit `r`/`w` component contracts, OS-boundary isolation, and compile-time audit rules.
 
 > See [`GEMINI.md`](GEMINI.md) for the full language specification and grammar.
 
@@ -50,13 +50,75 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
 
 ---
 
-## Building the Compiler
+## Installation
+
+### Linux
+
+**1. Install dependencies:** Rust (`cargo`/`rustc`), GCC, Git, and SDL3 development files (plus optional Vulkan headers/loader for `--gfx3d=vulkan`):
 
 ```bash
-cargo build --release
+# Fedora
+sudo dnf install rust cargo gcc git SDL3-devel vulkan-headers vulkan-loader-devel
+
+# Arch Linux
+sudo pacman -S rust gcc git sdl3 vulkan-headers vulkan-icd-loader
 ```
 
-The compiled CLI lives at `target/release/awarec` (or install it into your `PATH` with `cargo install --path .`).
+*(On Debian/Ubuntu or other distros, install `gcc`, `git`, Rust via `rustup`, and your distro's SDL3 / Vulkan development packages.)*
+
+**2. Clone, build, and install `awarec`:**
+
+```bash
+mkdir -p ~/.local/bin
+git clone https://github.com/ColonelCamSG1/aware-lang.git && cd aware-lang && cargo build --release && cp target/release/awarec ~/.local/bin/awarec
+```
+
+*(Make sure `~/.local/bin` is on your `PATH`, or install directly via `cargo install --path .`.)*
+
+**3. Verify the installation:**
+
+```bash
+awarec --version
+```
+
+---
+
+### Windows (MSYS2 UCRT64 + Rust GNU Toolchain)
+
+**1. Install Git and Rust (GNU toolchain):**
+
+Install [Git for Windows](https://git-scm.com/download/win) and [Rustup](https://rustup.rs/), then switch Rust to the GNU target:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu
+rustup default stable-x86_64-pc-windows-gnu
+```
+
+**2. Install MSYS2 and native C11 / SDL3 dependencies:**
+
+Install [MSYS2](https://www.msys2.org/), open the **MSYS2 UCRT64** terminal, and install GCC and SDL3 (plus optional Vulkan headers/loader for `--gfx3d=vulkan`):
+
+```bash
+pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sdl3
+# Optional (for --gfx3d=vulkan):
+pacman -S mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader
+```
+
+*(Add `C:\msys64\ucrt64\bin` to your Windows `PATH` if you also want to invoke `awarec` from PowerShell or Command Prompt.)*
+
+**3. Clone, build, and install `awarec.exe` (inside the MSYS2 UCRT64 terminal):**
+
+```bash
+git clone https://github.com/ColonelCamSG1/aware-lang.git
+cd aware-lang
+cargo build --release
+cp target/release/awarec.exe "$USERPROFILE/.cargo/bin/awarec.exe"
+awarec --version
+```
+
+*(You can also copy `target\release\awarec.exe` into `%USERPROFILE%\.cargo\bin\` or any folder on your `PATH`. Run `cargo clean` afterward if you want to reclaim build artifacts — total setup footprint including Rust + MSYS2 is ~3.5–6 GB.)*
+
+> **Note:** Windows Smart App Control may block freshly compiled unsigned `.exe` binaries on strict systems unless Smart App Control is off or the executable is allowed.
 
 ---
 
@@ -81,3 +143,9 @@ awarec run --gfx3d=opengl
 awarec build
 awarec build app.aware -o dist/app
 ```
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
