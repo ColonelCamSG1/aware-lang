@@ -2853,7 +2853,10 @@ int64_t aware_gfx3d_texture_create(AwareConstSlice_Int rgba, int64_t width, int6
 }
 
 void aware_gfx3d_texture_destroy(int64_t handle) {
-    if (handle < 1 || handle > AWARE_GFX3D_MAX_TEXTURES) {
+    if (handle == 0) {
+        return; /* Built-in 1x1 white fallback texture: silent no-op */
+    }
+    if (handle < 0 || handle > AWARE_GFX3D_MAX_TEXTURES) {
         fprintf(
             stderr,
             "aware gfx3d_vk (%s:%d): gfx3d_texture_destroy invalid texture handle %lld\n",
@@ -3093,6 +3096,10 @@ int64_t aware_gfx3d_mouse_down(int64_t button) {
 
 int64_t aware_gfx3d_time_ticks_ms(void) {
     return (int64_t)SDL_GetTicks();
+}
+
+int64_t aware_gfx3d_time_ticks_us(void) {
+    return (int64_t)(SDL_GetTicksNS() / 1000u);
 }
 
 double aware_gfx3d_time_delta(void) {

@@ -3,8 +3,13 @@
 // listed and hash-verified in bridge.lock.
 
 extern fn aware_rt_log(tag: String, code: Int) -> Int;
+extern fn aware_rt_println(msg: String) -> Void;
 
 fn os_log(tag: String, code: Int) -> Int {
     let rc: Int = aware_rt_log(tag, code);
     return rc;
+}
+
+fn os_println(msg: String) -> Void {
+    aware_rt_println(msg);
 }

@@ -93,6 +93,7 @@ int64_t aware_gfx3d_mouse_x(void);
 int64_t aware_gfx3d_mouse_y(void);
 int64_t aware_gfx3d_mouse_down(int64_t button);
 int64_t aware_gfx3d_time_ticks_ms(void);
+int64_t aware_gfx3d_time_ticks_us(void);
 double aware_gfx3d_time_delta(void);
 
 #endif /* AWARE_GFX3D_VK_BRIDGE_H */

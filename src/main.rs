@@ -729,7 +729,7 @@ fn usage_text() -> &'static str {
         "\n",
         "Notes:\n",
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
-        "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3) with 11-float UV meshes, RGBA textures, and shared .glb loading (os_bridge/gfx3d_glb_loader.c).\n",
+        "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3) with 11-float UV meshes, RGBA textures, .glb loading (os_bridge/gfx3d_glb_loader.c), named KEY_* scancodes, and microsecond timing.\n",
         "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )
 }
@@ -814,6 +814,7 @@ mod tests {
         assert!(lock_before.exports.contains_key("display_open"));
         assert!(lock_before.exports.contains_key("display_draw_text"));
         assert!(lock_before.exports.contains_key("time_delta"));
+        assert!(lock_before.exports.contains_key("os_println"));
         assert!(lock_before.exports.contains_key("gfx3d_open"));
         assert!(lock_before.exports.contains_key("gfx3d_draw_mesh"));
         assert!(lock_before.exports.contains_key("gfx3d_texture_create"));
@@ -821,6 +822,7 @@ mod tests {
         assert!(lock_before.exports.contains_key("gfx3d_bind_texture"));
         assert!(lock_before.exports.contains_key("gfx3d_load_glb_mesh"));
         assert!(lock_before.exports.contains_key("gfx3d_load_glb_texture"));
+        assert!(lock_before.exports.contains_key("gfx3d_time_ticks_us"));
 
         let io_path = dir.join("os_bridge").join("io.aware");
         let mut updated_io = fs::read_to_string(&io_path).unwrap();

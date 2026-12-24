@@ -5,8 +5,8 @@
 #   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]
 
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
-file os_bridge/gfx3d.aware sha256=1c13fa44d71ac3eaa742869ac529c6d0ba0a8c572290dad2d3006dad70ab9147
-file os_bridge/io.aware sha256=d8d0bb0c4d9ed78901263c1b194f3bf9e92cd4f210f99c6517c6d06a0d267d66
+file os_bridge/gfx3d.aware sha256=140744198c2935a4954edcfb514eb704410c4787bd319304a116ad2c7aed9fe5
+file os_bridge/io.aware sha256=1768d2a28cebc058aaae8304ae693826fdca2bfd514c1435909f1c04113974f0
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
 file os_bridge/sdl3.aware sha256=0a75eb5cc9356ef9a511a2c9f3ad0ee08b9763076fae127a9b60cf7d307d9033
 
@@ -57,6 +57,7 @@ export gfx3d_texture_create from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_texture_destroy from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_time_delta from os_bridge/gfx3d.aware r=[Time] w=[]
 export gfx3d_time_ticks_ms from os_bridge/gfx3d.aware r=[Time] w=[]
+export gfx3d_time_ticks_us from os_bridge/gfx3d.aware r=[Time] w=[]
 export gfx3d_version_string from os_bridge/gfx3d.aware r=[Display] w=[]
 export input_key_down from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_down from os_bridge/sdl3.aware r=[Input] w=[]
@@ -64,6 +65,7 @@ export input_mouse_x from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_y from os_bridge/sdl3.aware r=[Input] w=[]
 export input_poll from os_bridge/sdl3.aware r=[Input] w=[]
 export os_log from os_bridge/io.aware r=[] w=[OsConsole]
+export os_println from os_bridge/io.aware r=[] w=[OsConsole]
 export proc_exec from os_bridge/proc.aware r=[] w=[OsProc]
 export time_delta from os_bridge/sdl3.aware r=[Time] w=[]
 export time_sleep_ms from os_bridge/sdl3.aware r=[Time] w=[]

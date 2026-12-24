@@ -3493,6 +3493,16 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 "#,
                     );
                 }
+                "aware_rt_println" => {
+                    self.out.push_str(
+                        r#"static inline void aware_rt_println(AwareString msg) {
+    printf("%.*s\n", (int)msg.len, msg.ptr);
+    fflush(stdout);
+}
+
+"#,
+                    );
+                }
                 "aware_rt_file_exists" => {
                     self.out.push_str(
                         r#"static inline bool aware_rt_file_exists(AwareString path) {
@@ -10836,8 +10846,10 @@ mod tests {
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
 
                 let dt = gfx3d_time_delta();
+                let t0_us = gfx3d_time_ticks_us();
+                let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT);
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1) {{
+                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
@@ -10848,9 +10860,14 @@ mod tests {
                     gfx3d_bind_texture(-1);
                     gfx3d_bind_texture(999);
                     gfx3d_end_frame();
+                    let elapsed_us = gfx3d_time_ticks_us() - t0_us;
+                    os_log("gl_frame_us", elapsed_us);
+                    os_println("gl_plain_println_ok");
                     os_log("gl_frame_rendered", 1);
                 }}
+                gfx3d_texture_destroy(0);
                 gfx3d_texture_destroy(-1);
+                gfx3d_texture_destroy(999);
                 gfx3d_texture_destroy(glb_tex);
                 gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(glb_mesh);
@@ -10924,6 +10941,10 @@ mod tests {
         );
         if stdout.contains("[aware] gl_frame_rendered: 1") {
             assert!(
+                stdout.lines().any(|line| line == "gl_plain_println_ok"),
+                "expected exact os_println line without [aware] prefix, got:\n{stdout}"
+            );
+            assert!(
                 stdout.contains("[aware] glb_missing: -1"),
                 "expected missing GLB to return -1, got:\n{stdout}"
             );
@@ -10936,8 +10957,13 @@ mod tests {
                 "expected invalid texture handle 999 diagnostic on stderr, got:\n{stderr}"
             );
             assert!(
-                stderr.contains("gfx3d_texture_destroy invalid texture handle -1"),
-                "expected invalid texture handle -1 diagnostic on stderr, got:\n{stderr}"
+                !stderr.contains("gfx3d_texture_destroy invalid texture handle 0"),
+                "gfx3d_texture_destroy(0) must be a silent no-op, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_texture_destroy invalid texture handle -1")
+                    && stderr.contains("gfx3d_texture_destroy invalid texture handle 999"),
+                "expected invalid texture handle -1 and 999 diagnostics on stderr, got:\n{stderr}"
             );
         }
     }
@@ -11089,8 +11115,10 @@ mod tests {
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
 
                 let dt = gfx3d_time_delta();
+                let t0_us = gfx3d_time_ticks_us();
+                let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT);
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1) {{
+                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
@@ -11103,9 +11131,14 @@ mod tests {
                     // Trigger invalid mesh handle diagnostic loudly on stderr
                     gfx3d_draw_mesh(999, model);
                     gfx3d_end_frame();
+                    let elapsed_us = gfx3d_time_ticks_us() - t0_us;
+                    os_log("vk_frame_us", elapsed_us);
+                    os_println("vk_plain_println_ok");
                     os_log("vk_frame_rendered", 1);
                 }}
+                gfx3d_texture_destroy(0);
                 gfx3d_texture_destroy(-1);
+                gfx3d_texture_destroy(999);
                 gfx3d_texture_destroy(glb_tex);
                 gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(-1);
@@ -11200,12 +11233,21 @@ mod tests {
                 "expected invalid mesh handle -1 diagnostic on stderr, got:\n{stderr}"
             );
             assert!(
+                stdout.lines().any(|line| line == "vk_plain_println_ok"),
+                "expected exact os_println line without [aware] prefix, got:\n{stdout}"
+            );
+            assert!(
                 stderr.contains("invalid texture handle 999"),
                 "expected invalid texture handle 999 diagnostic on stderr, got:\n{stderr}"
             );
             assert!(
-                stderr.contains("gfx3d_texture_destroy invalid texture handle -1"),
-                "expected invalid texture handle -1 diagnostic on stderr, got:\n{stderr}"
+                !stderr.contains("gfx3d_texture_destroy invalid texture handle 0"),
+                "gfx3d_texture_destroy(0) must be a silent no-op, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_texture_destroy invalid texture handle -1")
+                    && stderr.contains("gfx3d_texture_destroy invalid texture handle 999"),
+                "expected invalid texture handle -1 and 999 diagnostics on stderr, got:\n{stderr}"
             );
         }
     }

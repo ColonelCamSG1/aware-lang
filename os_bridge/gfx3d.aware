@@ -5,6 +5,22 @@
 // Importing "os_bridge/gfx3d.aware" automatically compiles the selected bridge
 // and links -lGL/-lopengl32 (OpenGL) or -lvulkan/-lvulkan-1 (Vulkan) plus -lSDL3.
 
+// --- Named SDL3 Scancode Constants (for gfx3d_key_down) ---
+const KEY_W: Int = 26;
+const KEY_A: Int = 4;
+const KEY_S: Int = 22;
+const KEY_D: Int = 7;
+const KEY_Q: Int = 20;
+const KEY_E: Int = 8;
+const KEY_SPACE: Int = 44;
+const KEY_ESCAPE: Int = 41;
+const KEY_ENTER: Int = 40;
+const KEY_UP: Int = 82;
+const KEY_DOWN: Int = 81;
+const KEY_LEFT: Int = 80;
+const KEY_RIGHT: Int = 79;
+const KEY_LSHIFT: Int = 225;
+
 // --- Raw C-FFI bindings (implemented in gfx3d_gl_bridge.c / gfx3d_vk_bridge.c) ---
 extern fn aware_gfx3d_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
 extern fn aware_gfx3d_close() -> Void r [] w [Display];
@@ -58,6 +74,7 @@ extern fn aware_gfx3d_mouse_x() -> Int r [Input] w [];
 extern fn aware_gfx3d_mouse_y() -> Int r [Input] w [];
 extern fn aware_gfx3d_mouse_down(button: Int) -> Int r [Input] w [];
 extern fn aware_gfx3d_time_ticks_ms() -> Int r [Time] w [];
+extern fn aware_gfx3d_time_ticks_us() -> Int r [Time] w [];
 extern fn aware_gfx3d_time_delta() -> Float r [Time] w [];
 
 // --- Lifecycle & Frame Control (w [Display]) ---
@@ -215,6 +232,11 @@ fn gfx3d_mouse_down(button: Int) -> Int r [Input] w [] {
 fn gfx3d_time_ticks_ms() -> Int r [Time] w [] {
     let ms: Int = aware_gfx3d_time_ticks_ms();
     return ms;
+}
+
+fn gfx3d_time_ticks_us() -> Int r [Time] w [] {
+    let us: Int = aware_gfx3d_time_ticks_us();
+    return us;
 }
 
 fn gfx3d_time_delta() -> Float r [Time] w [] {

@@ -394,7 +394,7 @@ fn default_bridge_permissions(name: &str, f: &FnDecl) -> (Vec<String>, Vec<Strin
         return (f.reads.clone(), f.writes.clone());
     }
     match name {
-        "os_log" => (vec![], vec!["OsConsole".to_string()]),
+        "os_log" | "os_println" => (vec![], vec!["OsConsole".to_string()]),
         "fs_read" | "fs_exists" => (vec!["OsFs".to_string()], vec![]),
         "fs_write" => (vec![], vec!["OsFs".to_string()]),
         "proc_exec" => (vec![], vec!["OsProc".to_string()]),
