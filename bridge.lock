@@ -5,7 +5,7 @@
 #   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]
 
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
-file os_bridge/gfx3d.aware sha256=897b87f5288a87501903fe17eb4678e467cd4af3600d5dc2e463733b8668b37c
+file os_bridge/gfx3d.aware sha256=1c13fa44d71ac3eaa742869ac529c6d0ba0a8c572290dad2d3006dad70ab9147
 file os_bridge/io.aware sha256=d8d0bb0c4d9ed78901263c1b194f3bf9e92cd4f210f99c6517c6d06a0d267d66
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
 file os_bridge/sdl3.aware sha256=0a75eb5cc9356ef9a511a2c9f3ad0ee08b9763076fae127a9b60cf7d307d9033
@@ -42,6 +42,8 @@ export gfx3d_draw_mesh from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_draw_mesh_trs from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_end_frame from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_key_down from os_bridge/gfx3d.aware r=[Input] w=[]
+export gfx3d_load_glb_mesh from os_bridge/gfx3d.aware r=[OsFs] w=[Display]
+export gfx3d_load_glb_texture from os_bridge/gfx3d.aware r=[OsFs] w=[Display]
 export gfx3d_mesh_create from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_mesh_destroy from os_bridge/gfx3d.aware r=[] w=[Display]
 export gfx3d_mouse_down from os_bridge/gfx3d.aware r=[Input] w=[]

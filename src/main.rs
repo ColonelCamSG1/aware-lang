@@ -28,6 +28,10 @@ const EMBED_GFX3D_GL_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_gl_bridge
 const EMBED_GFX3D_GL_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_gl_bridge.c");
 const EMBED_GFX3D_VK_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_vk_bridge.h");
 const EMBED_GFX3D_VK_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_vk_bridge.c");
+const EMBED_GFX3D_GLB_LOADER_H: &str = include_str!("../os_bridge/gfx3d_glb_loader.h");
+const EMBED_GFX3D_GLB_LOADER_C: &str = include_str!("../os_bridge/gfx3d_glb_loader.c");
+const EMBED_CGLTF_H: &str = include_str!("../os_bridge/cgltf.h");
+const EMBED_STB_IMAGE_H: &str = include_str!("../os_bridge/stb_image.h");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
 const EMBED_GEMINI_MD: &str = include_str!("../GEMINI.md");
 
@@ -225,6 +229,10 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("os_bridge/gfx3d_gl_bridge.c", EMBED_GFX3D_GL_BRIDGE_C),
         ("os_bridge/gfx3d_vk_bridge.h", EMBED_GFX3D_VK_BRIDGE_H),
         ("os_bridge/gfx3d_vk_bridge.c", EMBED_GFX3D_VK_BRIDGE_C),
+        ("os_bridge/gfx3d_glb_loader.h", EMBED_GFX3D_GLB_LOADER_H),
+        ("os_bridge/gfx3d_glb_loader.c", EMBED_GFX3D_GLB_LOADER_C),
+        ("os_bridge/cgltf.h", EMBED_CGLTF_H),
+        ("os_bridge/stb_image.h", EMBED_STB_IMAGE_H),
         ("bridge.lock", EMBED_BRIDGE_LOCK),
         ("GEMINI.md", EMBED_GEMINI_MD),
         ("main.aware", TEMPLATE_MAIN_AWARE),
@@ -550,18 +558,29 @@ fn compile_command(args: &[String]) {
     let mut temp_gfx3d_dir: Option<PathBuf> = None;
     if requires_gfx3d {
         let bridge_file = gfx3d_backend.bridge_c_filename();
-        let mut found_on_disk = false;
+        let mut found_backend_on_disk = false;
+        let mut found_glb_on_disk = false;
         if let Some(root) = &audited.project_root {
-            let gfx_c = root.join("os_bridge").join(bridge_file);
+            let bridge_dir = root.join("os_bridge");
+            let gfx_c = bridge_dir.join(bridge_file);
             if gfx_c.is_file() {
                 if !extra_c_sources.contains(&gfx_c) {
                     extra_c_sources.push(gfx_c);
                 }
-                found_on_disk = true;
+                found_backend_on_disk = true;
             }
-            let bridge_inc = root.join("os_bridge");
-            if bridge_inc.is_dir() && !extra_include_dirs.contains(&bridge_inc) {
-                extra_include_dirs.push(bridge_inc);
+            let glb_c = bridge_dir.join("gfx3d_glb_loader.c");
+            if glb_c.is_file()
+                && bridge_dir.join("cgltf.h").is_file()
+                && bridge_dir.join("stb_image.h").is_file()
+            {
+                if !extra_c_sources.contains(&glb_c) {
+                    extra_c_sources.push(glb_c);
+                }
+                found_glb_on_disk = true;
+            }
+            if bridge_dir.is_dir() && !extra_include_dirs.contains(&bridge_dir) {
+                extra_include_dirs.push(bridge_dir);
             }
         }
         let user_supplied_bridge = extra_c_sources.iter().any(|p| {
@@ -569,37 +588,58 @@ fn compile_command(args: &[String]) {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n == bridge_file)
         });
-        if !found_on_disk && !user_supplied_bridge {
-            // Fallback for pre-v0.20.0 projects that haven't scaffolded the selected backend yet:
-            // materialize the embedded bridge header + C source into a temporary directory.
+        let user_supplied_glb = extra_c_sources.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "gfx3d_glb_loader.c")
+        });
+        let need_fallback_backend = !found_backend_on_disk && !user_supplied_bridge;
+        let need_fallback_glb = !found_glb_on_disk && !user_supplied_glb;
+        if need_fallback_backend || need_fallback_glb {
+            // Fallback for older projects that haven't scaffolded the selected backend or GLB loader yet.
             let tmp_dir = env::temp_dir().join(format!("awarec_gfx3d_bridge_{}", process::id()));
             if let Err(err) = fs::create_dir_all(&tmp_dir) {
                 eprintln!(
-                    "awarec: failed to prepare embedded {bridge_file} in '{}': {err}",
+                    "awarec: failed to prepare embedded gfx3d bridge in '{}': {err}",
                     tmp_dir.display()
                 );
                 process::exit(1);
             }
-            let (h_name, h_src, c_src) = match gfx3d_backend {
-                Gfx3dBackend::OpenGl => (
-                    "gfx3d_gl_bridge.h",
-                    EMBED_GFX3D_GL_BRIDGE_H,
-                    EMBED_GFX3D_GL_BRIDGE_C,
-                ),
-                Gfx3dBackend::Vulkan => (
-                    "gfx3d_vk_bridge.h",
-                    EMBED_GFX3D_VK_BRIDGE_H,
-                    EMBED_GFX3D_VK_BRIDGE_C,
-                ),
-            };
-            let h_path = tmp_dir.join(h_name);
-            let c_path = tmp_dir.join(bridge_file);
-            if let Err(err) = fs::write(&h_path, h_src).and_then(|_| fs::write(&c_path, c_src)) {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                eprintln!("awarec: failed to write embedded {bridge_file}: {err}");
-                process::exit(1);
+            if need_fallback_backend {
+                let (h_name, h_src, c_src) = match gfx3d_backend {
+                    Gfx3dBackend::OpenGl => (
+                        "gfx3d_gl_bridge.h",
+                        EMBED_GFX3D_GL_BRIDGE_H,
+                        EMBED_GFX3D_GL_BRIDGE_C,
+                    ),
+                    Gfx3dBackend::Vulkan => (
+                        "gfx3d_vk_bridge.h",
+                        EMBED_GFX3D_VK_BRIDGE_H,
+                        EMBED_GFX3D_VK_BRIDGE_C,
+                    ),
+                };
+                let h_path = tmp_dir.join(h_name);
+                let c_path = tmp_dir.join(bridge_file);
+                if let Err(err) = fs::write(&h_path, h_src).and_then(|_| fs::write(&c_path, c_src)) {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    eprintln!("awarec: failed to write embedded {bridge_file}: {err}");
+                    process::exit(1);
+                }
+                extra_c_sources.push(c_path);
             }
-            extra_c_sources.push(c_path);
+            if need_fallback_glb {
+                let glb_c = tmp_dir.join("gfx3d_glb_loader.c");
+                let res = fs::write(tmp_dir.join("gfx3d_glb_loader.h"), EMBED_GFX3D_GLB_LOADER_H)
+                    .and_then(|_| fs::write(&glb_c, EMBED_GFX3D_GLB_LOADER_C))
+                    .and_then(|_| fs::write(tmp_dir.join("cgltf.h"), EMBED_CGLTF_H))
+                    .and_then(|_| fs::write(tmp_dir.join("stb_image.h"), EMBED_STB_IMAGE_H));
+                if let Err(err) = res {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    eprintln!("awarec: failed to write embedded gfx3d_glb_loader.c: {err}");
+                    process::exit(1);
+                }
+                extra_c_sources.push(glb_c);
+            }
             extra_include_dirs.push(tmp_dir.clone());
             temp_gfx3d_dir = Some(tmp_dir);
         }
@@ -689,7 +729,7 @@ fn usage_text() -> &'static str {
         "\n",
         "Notes:\n",
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
-        "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3) with 11-float UV meshes and RGBA textures.\n",
+        "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3) with 11-float UV meshes, RGBA textures, and shared .glb loading (os_bridge/gfx3d_glb_loader.c).\n",
         "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )
 }
@@ -708,7 +748,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 15);
+        assert_eq!(report.written.len(), 19);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -725,6 +765,10 @@ mod tests {
             "os_bridge/gfx3d_gl_bridge.c",
             "os_bridge/gfx3d_vk_bridge.h",
             "os_bridge/gfx3d_vk_bridge.c",
+            "os_bridge/gfx3d_glb_loader.h",
+            "os_bridge/gfx3d_glb_loader.c",
+            "os_bridge/cgltf.h",
+            "os_bridge/stb_image.h",
             "os_bridge/win32/include/SDL3/SDL.h",
             "os_bridge/win32/lib/libSDL3.dll.a",
             "os_bridge/win32/bin/SDL3.dll",
@@ -742,12 +786,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 15);
+        assert_eq!(second.skipped.len(), 19);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 15);
+        assert_eq!(forced.written.len(), 19);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock
@@ -775,6 +819,8 @@ mod tests {
         assert!(lock_before.exports.contains_key("gfx3d_texture_create"));
         assert!(lock_before.exports.contains_key("gfx3d_texture_destroy"));
         assert!(lock_before.exports.contains_key("gfx3d_bind_texture"));
+        assert!(lock_before.exports.contains_key("gfx3d_load_glb_mesh"));
+        assert!(lock_before.exports.contains_key("gfx3d_load_glb_texture"));
 
         let io_path = dir.join("os_bridge").join("io.aware");
         let mut updated_io = fs::read_to_string(&io_path).unwrap();

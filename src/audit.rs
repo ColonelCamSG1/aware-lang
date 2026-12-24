@@ -15138,11 +15138,11 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
-        // 1. Valid: full gfx3d lifecycle (11-float UV mesh + RGBA texture) with w [Display] r [Display, Input]
+        // 1. Valid: full gfx3d lifecycle (11-float UV mesh + RGBA texture + GLB loading) with r [Display, Input, OsFs] w [Display]
         let ok_src = r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input] w [Display] {
+            fn main() -> Int r [Display, Input, OsFs] w [Display] {
                 let ok = gfx3d_open("Test 3D", 640, 480);
                 if (ok == 0) {
                     return 0;
@@ -15165,6 +15165,8 @@ mod tests {
                 ];
                 let mesh = gfx3d_mesh_create(verts, idx);
                 let tex = gfx3d_texture_create(tex_rgba, 2, 2);
+                let glb_mesh = gfx3d_load_glb_mesh("asset.glb");
+                let glb_tex = gfx3d_load_glb_texture("asset.glb");
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 1.0, 1.0);
                 let quit = gfx3d_poll_event();
@@ -15172,6 +15174,8 @@ mod tests {
                     gfx3d_begin_frame(0.1, 0.1, 0.15);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
+                    gfx3d_bind_texture(glb_tex);
+                    gfx3d_draw_mesh(glb_mesh, model);
                     gfx3d_bind_texture(0);
                     gfx3d_end_frame();
                 }
@@ -15187,6 +15191,50 @@ mod tests {
         std::fs::write(&ok_path, ok_src).unwrap();
         audit_project_file(&ok_path, &parse(ok_src))
             .expect("valid gfx3d program should pass Stage 3");
+
+        // 1b. Reject calling gfx3d_load_glb_mesh / gfx3d_load_glb_texture without r [OsFs]
+        let no_fs_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [] w [Display] {
+                let m = gfx3d_load_glb_mesh("asset.glb");
+                let t = gfx3d_load_glb_texture("asset.glb");
+                return m + t;
+            }
+        "#;
+        let no_fs_path = dir.join("no_fs.aware");
+        std::fs::write(&no_fs_path, no_fs_src).unwrap();
+        let errs = audit_project_file(&no_fs_path, &parse(no_fs_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("OsFs") && e.message.contains("gfx3d_load_glb_mesh")
+            }) && errs.iter().any(|e| {
+                e.message.contains("OsFs") && e.message.contains("gfx3d_load_glb_texture")
+            }),
+            "expected r [OsFs] capability rejection for GLB loader calls, got: {errs:?}"
+        );
+
+        // 1c. Reject calling gfx3d_load_glb_mesh / gfx3d_load_glb_texture without w [Display]
+        let no_disp_glb_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [OsFs] w [] {
+                let m = gfx3d_load_glb_mesh("asset.glb");
+                let t = gfx3d_load_glb_texture("asset.glb");
+                return m + t;
+            }
+        "#;
+        let no_disp_glb_path = dir.join("no_disp_glb.aware");
+        std::fs::write(&no_disp_glb_path, no_disp_glb_src).unwrap();
+        let errs = audit_project_file(&no_disp_glb_path, &parse(no_disp_glb_src)).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_load_glb_mesh")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_load_glb_texture")
+            }),
+            "expected w [Display] capability rejection for GLB loader calls, got: {errs:?}"
+        );
 
         // 2. Reject calling gfx3d_open / gfx3d_texture_create / gfx3d_bind_texture / gfx3d_draw_mesh without w [Display]
         let no_cap_src = r#"

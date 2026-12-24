@@ -10567,6 +10567,148 @@ mod tests {
         );
     }
 
+    /// Builds a minimal, spec-compliant binary glTF 2.0 (`.glb`) fixture in memory:
+    /// a 2-triangle textured quad (`POSITION`, `NORMAL`, `TEXCOORD_0`, intentionally
+    /// omitting `COLOR_0` to exercise default white vertex colors + single warning)
+    /// with an embedded 2x2 RGBA PNG `baseColorTexture`.
+    fn build_test_glb_fixture() -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+
+        fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let crc_start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[crc_start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        // 1. Minimal valid 2x2 RGBA PNG (uncompressed zlib stored block)
+        let mut png: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&2u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&2u32.to_be_bytes()); // height
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+        let raw_scanlines: [u8; 18] = [
+            0, 240, 220, 60, 255, 30, 60, 200, 255, // row 0 (top)
+            0, 30, 60, 200, 255, 240, 220, 60, 255, // row 1 (bottom)
+        ];
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw_scanlines {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let len16 = raw_scanlines.len() as u16;
+        let mut zlib = Vec::with_capacity(2 + 5 + raw_scanlines.len() + 4);
+        zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+        zlib.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        push_png_chunk(&mut png, b"IDAT", &zlib);
+        push_png_chunk(&mut png, b"IEND", &[]);
+
+        // 2. Binary buffer chunk: positions (48B) + normals (48B) + uvs (32B) + indices (12B) + png
+        let mut bin = Vec::new();
+        let positions: [f32; 12] = [
+            -0.5, -0.5, 0.0,
+             0.5, -0.5, 0.0,
+             0.5,  0.5, 0.0,
+            -0.5,  0.5, 0.0,
+        ];
+        for f in positions {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let normals: [f32; 12] = [
+            0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+        ];
+        for f in normals {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uvs: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        for f in uvs {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        for idx in indices {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let png_offset = bin.len(); // 140 (4-byte aligned)
+        let png_len = png.len();
+        bin.extend_from_slice(&png);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        // 3. glTF 2.0 JSON chunk
+        let json_str = format!(
+            concat!(
+                "{{",
+                "\"asset\":{{\"version\":\"2.0\"}},",
+                "\"buffers\":[{{\"byteLength\":{buf_len}}}],",
+                "\"bufferViews\":[",
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48,\"target\":34962}},",
+                "{{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48,\"target\":34962}},",
+                "{{\"buffer\":0,\"byteOffset\":96,\"byteLength\":32,\"target\":34962}},",
+                "{{\"buffer\":0,\"byteOffset\":128,\"byteLength\":12,\"target\":34963}},",
+                "{{\"buffer\":0,\"byteOffset\":{png_offset},\"byteLength\":{png_len}}}",
+                "],",
+                "\"accessors\":[",
+                "{{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-0.5,-0.5,0.0],\"max\":[0.5,0.5,0.0]}},",
+                "{{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}},",
+                "{{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"}},",
+                "{{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}}",
+                "],",
+                "\"images\":[{{\"bufferView\":4,\"mimeType\":\"image/png\"}}],",
+                "\"textures\":[{{\"source\":0}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":3,\"material\":0}}]}}]",
+                "}}"
+            ),
+            buf_len = bin.len(),
+            png_offset = png_offset,
+            png_len = png_len
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+
+        let total_len = (12 + 8 + json.len() + 8 + bin.len()) as u32;
+        let mut glb = Vec::with_capacity(total_len as usize);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
+        glb.extend_from_slice(&2u32.to_le_bytes()); // version 2
+        glb.extend_from_slice(&total_len.to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
     #[test]
     fn gfx3d_opengl46_bridge_compiles_pedantic_zero_warnings_and_smoke_tests() {
         let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -10626,20 +10768,43 @@ mod tests {
             include_str!("../os_bridge/gfx3d_gl_bridge.c"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_glb_loader.h"),
+            include_str!("../os_bridge/gfx3d_glb_loader.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_glb_loader.c"),
+            include_str!("../os_bridge/gfx3d_glb_loader.c"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/cgltf.h"),
+            include_str!("../os_bridge/cgltf.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/stb_image.h"),
+            include_str!("../os_bridge/stb_image.h"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+        let fixture_path = dir.join("fixture.glb");
+        fs::write(&fixture_path, build_test_glb_fixture()).unwrap();
 
         let main_path = dir.join("main.aware");
-        let src = r#"
+        let src = format!(
+            r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input, Time] w [Display, OsConsole] {
+            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, OsConsole] {{
                 let backend = gfx3d_backend_name();
                 os_log(backend, backend.len());
                 let ok = gfx3d_open("Aware GL 4.6 Smoke", 320, 200);
-                if (ok == 0) {
+                if (ok == 0) {{
                     os_log("gl_context_unavailable", 0);
                     return 0;
-                }
+                }}
                 let ver = gfx3d_version_string();
                 os_log(ver, ver.len());
 
@@ -10662,29 +10827,41 @@ mod tests {
                 ];
                 let mesh = gfx3d_mesh_create(verts, idx);
                 let tex = gfx3d_texture_create(checker, 2, 2);
+                let glb_mesh = gfx3d_load_glb_mesh("{fixture}");
+                let glb_tex = gfx3d_load_glb_texture("{fixture}");
+                let missing_glb = gfx3d_load_glb_mesh("/nonexistent/aware_missing_fixture.glb");
+                os_log("glb_loaded", glb_mesh + glb_tex);
+                os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
 
                 let dt = gfx3d_time_delta();
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && mesh >= 0 && tex >= 1) {
+                if (quit == 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
+                    gfx3d_bind_texture(glb_tex);
+                    gfx3d_draw_mesh(glb_mesh, model);
                     gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
                     gfx3d_bind_texture(-1);
                     gfx3d_bind_texture(999);
                     gfx3d_end_frame();
                     os_log("gl_frame_rendered", 1);
-                }
+                }}
                 gfx3d_texture_destroy(-1);
+                gfx3d_texture_destroy(glb_tex);
                 gfx3d_texture_destroy(tex);
+                gfx3d_mesh_destroy(glb_mesh);
                 gfx3d_mesh_destroy(mesh);
                 gfx3d_close();
                 return 0;
-            }
-        "#;
+            }}
+        "#,
+            fixture = fixture_path.display()
+        );
+        let src = src.as_str();
         fs::write(&main_path, src).unwrap();
 
         let audited = crate::audit::audit_project_file(&main_path, &parse(src))
@@ -10710,7 +10887,10 @@ mod tests {
         let bin_path = dir.join("gfx3d_smoke");
         // Zero manual `-lGL` or `-lSDL3` flags in extra_link_flags: auto-linked via `requires_gfx3d`.
         let opts = BuildOptions {
-            extra_c_sources: vec![dir.join("os_bridge/gfx3d_gl_bridge.c")],
+            extra_c_sources: vec![
+                dir.join("os_bridge/gfx3d_gl_bridge.c"),
+                dir.join("os_bridge/gfx3d_glb_loader.c"),
+            ],
             extra_include_dirs: vec![dir.join("os_bridge")],
             extra_link_flags: vec!["-Werror".to_string(), "-pedantic".to_string()],
             requires_gfx3d: true,
@@ -10743,6 +10923,14 @@ mod tests {
             "expected backend name 'OpenGL 4.6 Core', got:\n{stdout}"
         );
         if stdout.contains("[aware] gl_frame_rendered: 1") {
+            assert!(
+                stdout.contains("[aware] glb_missing: -1"),
+                "expected missing GLB to return -1, got:\n{stdout}"
+            );
+            assert!(
+                stderr.contains("aware_missing_fixture.glb") && stderr.contains("file_not_found"),
+                "expected missing GLB diagnostic on stderr, got:\n{stderr}"
+            );
             assert!(
                 stderr.contains("invalid texture handle 999"),
                 "expected invalid texture handle 999 diagnostic on stderr, got:\n{stderr}"
@@ -10833,20 +11021,43 @@ mod tests {
             include_str!("../os_bridge/gfx3d_vk_bridge.c"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_glb_loader.h"),
+            include_str!("../os_bridge/gfx3d_glb_loader.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/gfx3d_glb_loader.c"),
+            include_str!("../os_bridge/gfx3d_glb_loader.c"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/cgltf.h"),
+            include_str!("../os_bridge/cgltf.h"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/stb_image.h"),
+            include_str!("../os_bridge/stb_image.h"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+        let fixture_path = dir.join("fixture.glb");
+        fs::write(&fixture_path, build_test_glb_fixture()).unwrap();
 
         let main_path = dir.join("main.aware");
-        let src = r#"
+        let src = format!(
+            r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input, Time] w [Display, OsConsole] {
+            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, OsConsole] {{
                 let backend = gfx3d_backend_name();
                 os_log(backend, backend.len());
                 let ok = gfx3d_open("Aware Vulkan 1.4 Smoke", 320, 200);
-                if (ok == 0) {
+                if (ok == 0) {{
                     os_log("vk_context_unavailable", 0);
                     return 0;
-                }
+                }}
                 let ver = gfx3d_version_string();
                 os_log(ver, ver.len());
 
@@ -10869,15 +11080,22 @@ mod tests {
                 ];
                 let mesh = gfx3d_mesh_create(verts, idx);
                 let tex = gfx3d_texture_create(checker, 2, 2);
+                let glb_mesh = gfx3d_load_glb_mesh("{fixture}");
+                let glb_tex = gfx3d_load_glb_texture("{fixture}");
+                let missing_glb = gfx3d_load_glb_mesh("/nonexistent/aware_missing_fixture.glb");
+                os_log("glb_loaded", glb_mesh + glb_tex);
+                os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
 
                 let dt = gfx3d_time_delta();
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && mesh >= 0 && tex >= 1) {
+                if (quit == 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
+                    gfx3d_bind_texture(glb_tex);
+                    gfx3d_draw_mesh(glb_mesh, model);
                     gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
                     gfx3d_bind_texture(-1);
@@ -10886,15 +11104,20 @@ mod tests {
                     gfx3d_draw_mesh(999, model);
                     gfx3d_end_frame();
                     os_log("vk_frame_rendered", 1);
-                }
+                }}
                 gfx3d_texture_destroy(-1);
+                gfx3d_texture_destroy(glb_tex);
                 gfx3d_texture_destroy(tex);
                 gfx3d_mesh_destroy(-1);
+                gfx3d_mesh_destroy(glb_mesh);
                 gfx3d_mesh_destroy(mesh);
                 gfx3d_close();
                 return 0;
-            }
-        "#;
+            }}
+        "#,
+            fixture = fixture_path.display()
+        );
+        let src = src.as_str();
         fs::write(&main_path, src).unwrap();
 
         let audited = crate::audit::audit_project_file(&main_path, &parse(src))
@@ -10920,7 +11143,10 @@ mod tests {
         let bin_path = dir.join("gfx3d_vk_smoke");
         // Zero manual `-lvulkan` or `-lSDL3` flags: auto-linked via `requires_gfx3d` + `Gfx3dBackend::Vulkan`.
         let opts = BuildOptions {
-            extra_c_sources: vec![dir.join("os_bridge/gfx3d_vk_bridge.c")],
+            extra_c_sources: vec![
+                dir.join("os_bridge/gfx3d_vk_bridge.c"),
+                dir.join("os_bridge/gfx3d_glb_loader.c"),
+            ],
             extra_include_dirs: vec![dir.join("os_bridge")],
             extra_link_flags: vec!["-Werror".to_string(), "-pedantic".to_string()],
             requires_gfx3d: true,
@@ -10956,6 +11182,14 @@ mod tests {
             assert!(
                 stdout.contains("[aware] Vulkan "),
                 "expected Vulkan version string in stdout, got:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("[aware] glb_missing: -1"),
+                "expected missing GLB to return -1, got:\n{stdout}"
+            );
+            assert!(
+                stderr.contains("aware_missing_fixture.glb") && stderr.contains("file_not_found"),
+                "expected missing GLB diagnostic on stderr, got:\n{stderr}"
             );
             assert!(
                 stderr.contains("invalid mesh handle 999"),
