@@ -59,6 +59,13 @@ extern fn aware_gfx3d_point_light_set(
 ) -> Void r [] w [Display];
 extern fn aware_gfx3d_point_light_disable(index: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_point_lights_clear() -> Void r [] w [Display];
+extern fn aware_gfx3d_shadows_set_enabled(enabled: Int) -> Void r [] w [Display];
+extern fn aware_gfx3d_shadows_set_bounds(
+    half_extent: Float,
+    near_plane: Float,
+    far_plane: Float
+) -> Void r [] w [Display];
+extern fn aware_gfx3d_shadows_set_bias(bias: Float) -> Void r [] w [Display];
 extern fn aware_gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display];
 extern fn aware_gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_texture_create(in rgba: [Int], width: Int, height: Int) -> Int r [] w [Display];
@@ -179,6 +186,22 @@ fn gfx3d_point_light_disable(index: Int) -> Void r [] w [Display] {
 
 fn gfx3d_point_lights_clear() -> Void r [] w [Display] {
     aware_gfx3d_point_lights_clear();
+}
+
+fn gfx3d_shadows_set_enabled(enabled: Int) -> Void r [] w [Display] {
+    aware_gfx3d_shadows_set_enabled(enabled);
+}
+
+fn gfx3d_shadows_set_bounds(
+    half_extent: Float,
+    near_plane: Float,
+    far_plane: Float
+) -> Void r [] w [Display] {
+    aware_gfx3d_shadows_set_bounds(half_extent, near_plane, far_plane);
+}
+
+fn gfx3d_shadows_set_bias(bias: Float) -> Void r [] w [Display] {
+    aware_gfx3d_shadows_set_bias(bias);
 }
 
 // --- Mesh & Texture Upload / Drawing (w [Display]) ---

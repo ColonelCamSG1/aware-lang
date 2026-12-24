@@ -37,6 +37,7 @@
 #define AWARE_GFX3D_MAX_TEXTURES 256
 #define AWARE_GFX3D_MAX_TEXTURE_DIM 8192
 #define AWARE_GFX3D_MAX_POINT_LIGHTS 8
+#define AWARE_GFX3D_SHADOW_MAP_SIZE 2048
 #define AWARE_GFX3D_VERTEX_STRIDE 11 /* px, py, pz, nx, ny, nz, r, g, b, u, v */
 
 /* --- OpenGL 4.6 Core Function Pointers (loaded via SDL_GL_GetProcAddress) --- */
@@ -82,8 +83,16 @@ typedef void (APIENTRYP AwarePFNGLDeleteTextures)(GLsizei n, const GLuint *textu
 typedef void (APIENTRYP AwarePFNGLActiveTexture)(GLenum texture);
 typedef void (APIENTRYP AwarePFNGLBindTexture)(GLenum target, GLuint texture);
 typedef void (APIENTRYP AwarePFNGLTexParameteri)(GLenum target, GLenum pname, GLint param);
+typedef void (APIENTRYP AwarePFNGLTexParameterfv)(GLenum target, GLenum pname, const GLfloat *params);
 typedef void (APIENTRYP AwarePFNGLTexImage2D)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels);
 typedef void (APIENTRYP AwarePFNGLPixelStorei)(GLenum pname, GLint param);
+typedef void (APIENTRYP AwarePFNGLGenFramebuffers)(GLsizei n, GLuint *framebuffers);
+typedef void (APIENTRYP AwarePFNGLDeleteFramebuffers)(GLsizei n, const GLuint *framebuffers);
+typedef void (APIENTRYP AwarePFNGLBindFramebuffer)(GLenum target, GLuint framebuffer);
+typedef void (APIENTRYP AwarePFNGLFramebufferTexture2D)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+typedef GLenum (APIENTRYP AwarePFNGLCheckFramebufferStatus)(GLenum target);
+typedef void (APIENTRYP AwarePFNGLDrawBuffer)(GLenum buf);
+typedef void (APIENTRYP AwarePFNGLReadBuffer)(GLenum src);
 
 typedef struct {
     AwarePFNGLGetString GetString;
@@ -128,9 +137,33 @@ typedef struct {
     AwarePFNGLActiveTexture ActiveTexture;
     AwarePFNGLBindTexture BindTexture;
     AwarePFNGLTexParameteri TexParameteri;
+    AwarePFNGLTexParameterfv TexParameterfv;
     AwarePFNGLTexImage2D TexImage2D;
     AwarePFNGLPixelStorei PixelStorei;
+    AwarePFNGLGenFramebuffers GenFramebuffers;
+    AwarePFNGLDeleteFramebuffers DeleteFramebuffers;
+    AwarePFNGLBindFramebuffer BindFramebuffer;
+    AwarePFNGLFramebufferTexture2D FramebufferTexture2D;
+    AwarePFNGLCheckFramebufferStatus CheckFramebufferStatus;
+    AwarePFNGLDrawBuffer DrawBuffer;
+    AwarePFNGLReadBuffer ReadBuffer;
 } AwareGL46Procs;
+
+typedef struct {
+    GLuint vao;
+    GLsizei index_count;
+    GLuint tex;
+    float model[16];
+    float mvp[16];
+} AwareGlDrawCmd;
+
+typedef struct {
+    bool is_mesh;
+    GLuint vao;
+    GLuint vbo;
+    GLuint ebo;
+    GLuint tex;
+} AwareGlDeferredDelete;
 
 typedef struct {
     bool active;
@@ -155,12 +188,36 @@ static bool g_gl_loaded = false;
 static GLuint g_shader_program = 0u;
 static GLint g_loc_mvp = -1;
 static GLint g_loc_model = -1;
+static GLint g_loc_light_vp = -1;
 static GLint g_loc_light_dir = -1;
 static GLint g_loc_light_color = -1;
 static GLint g_loc_ambient_color = -1;
 static GLint g_loc_pt_pos_radius = -1;
 static GLint g_loc_pt_color_intensity = -1;
+static GLint g_loc_shadow_params = -1;
 static GLint g_loc_tex = -1;
+static GLint g_loc_shadow_map = -1;
+
+static GLuint g_shadow_program = 0u;
+static GLint g_loc_shadow_mvp = -1;
+static GLuint g_shadow_fbo = 0u;
+static GLuint g_shadow_tex = 0u;
+
+static bool g_shadows_enabled = false;
+static float g_shadow_half_extent = 15.0f;
+static float g_shadow_near = 0.5f;
+static float g_shadow_far = 60.0f;
+static float g_shadow_bias = 0.002f;
+static float g_light_vp_mat[16];
+
+static bool g_gl_recording = false;
+static float g_gl_clear_color[3] = { 0.0f, 0.0f, 0.0f };
+static AwareGlDrawCmd *g_gl_draw_cmds = NULL;
+static size_t g_gl_draw_cmd_count = 0u;
+static size_t g_gl_draw_cmd_cap = 0u;
+static AwareGlDeferredDelete *g_gl_deferred_deletes = NULL;
+static size_t g_gl_deferred_delete_count = 0u;
+static size_t g_gl_deferred_delete_cap = 0u;
 
 static AwareGfx3dMeshSlot g_meshes[AWARE_GFX3D_MAX_MESHES];
 /* Slot 0 is reserved for the built-in 1x1 white fallback texture; user handles are 1..=256. */
@@ -197,6 +254,19 @@ static char g_version_buf[256] = "uninitialized";
 static size_t g_version_len = 13u;
 
 /* --- Default GLSL 4.60 Core Shaders --- */
+static const char *const k_shadow_vertex_shader_src =
+    "#version 460 core\n"
+    "layout(location = 0) in vec3 a_pos;\n"
+    "uniform mat4 u_light_mvp;\n"
+    "void main() {\n"
+    "    gl_Position = u_light_mvp * vec4(a_pos, 1.0);\n"
+    "}\n";
+
+static const char *const k_shadow_fragment_shader_src =
+    "#version 460 core\n"
+    "void main() {\n"
+    "}\n";
+
 static const char *const k_vertex_shader_src =
     "#version 460 core\n"
     "layout(location = 0) in vec3 a_pos;\n"
@@ -205,10 +275,12 @@ static const char *const k_vertex_shader_src =
     "layout(location = 3) in vec2 a_uv;\n"
     "uniform mat4 u_mvp;\n"
     "uniform mat4 u_model;\n"
+    "uniform mat4 u_light_vp;\n"
     "out vec3 v_world_normal;\n"
     "out vec3 v_color;\n"
     "out vec2 v_uv;\n"
     "out vec3 v_world_pos;\n"
+    "out vec4 v_light_pos;\n"
     "void main() {\n"
     "    vec4 wp = u_model * vec4(a_pos, 1.0);\n"
     "    gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
@@ -216,6 +288,7 @@ static const char *const k_vertex_shader_src =
     "    v_color = a_color;\n"
     "    v_uv = a_uv;\n"
     "    v_world_pos = wp.xyz;\n"
+    "    v_light_pos = u_light_vp * wp;\n"
     "}\n";
 
 static const char *const k_fragment_shader_src =
@@ -224,18 +297,40 @@ static const char *const k_fragment_shader_src =
     "in vec3 v_color;\n"
     "in vec2 v_uv;\n"
     "in vec3 v_world_pos;\n"
+    "in vec4 v_light_pos;\n"
     "uniform vec3 u_light_dir;\n"
     "uniform vec3 u_light_color;\n"
     "uniform vec3 u_ambient_color;\n"
     "uniform vec4 u_pt_pos_radius[8];\n"
     "uniform vec4 u_pt_color_intensity[8];\n"
+    "uniform vec3 u_shadow_params;\n"
     "uniform sampler2D u_tex;\n"
+    "uniform sampler2D u_shadow_map;\n"
     "out vec4 frag_color;\n"
     "void main() {\n"
     "    vec3 n = normalize(v_world_normal);\n"
     "    vec3 l = normalize(-u_light_dir);\n"
     "    float ndotl = max(dot(n, l), 0.0);\n"
-    "    vec3 illum = u_ambient_color + u_light_color * ndotl;\n"
+    "    float shadow_factor = 1.0;\n"
+    "    if (u_shadow_params.x > 0.5) {\n"
+    "        float safe_w = max(v_light_pos.w, 0.0001);\n"
+    "        vec3 proj = v_light_pos.xyz / safe_w;\n"
+    "        vec2 s_uv = proj.xy * 0.5 + 0.5;\n"
+    "        float cur_d = proj.z * 0.5 + 0.5;\n"
+    "        if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0 && cur_d > 0.0 && cur_d < 1.0) {\n"
+    "            float bias = u_shadow_params.y;\n"
+    "            float texel = u_shadow_params.z;\n"
+    "            float lit_sum = 0.0;\n"
+    "            for (int dy = -1; dy <= 1; ++dy) {\n"
+    "                for (int dx = -1; dx <= 1; ++dx) {\n"
+    "                    float map_d = texture(u_shadow_map, s_uv + vec2(float(dx), float(dy)) * texel).r;\n"
+    "                    lit_sum += ((cur_d - bias) <= map_d) ? 1.0 : 0.0;\n"
+    "                }\n"
+    "            }\n"
+    "            shadow_factor = lit_sum * (1.0 / 9.0);\n"
+    "        }\n"
+    "    }\n"
+    "    vec3 illum = u_ambient_color + u_light_color * (ndotl * shadow_factor);\n"
     "    for (int i = 0; i < 8; ++i) {\n"
     "        vec3 to_light = u_pt_pos_radius[i].xyz - v_world_pos;\n"
     "        float dist = length(to_light);\n"
@@ -248,9 +343,9 @@ static const char *const k_fragment_shader_src =
     "        float inten = u_pt_color_intensity[i].w;\n"
     "        illum += u_pt_color_intensity[i].xyz * (inten * atten * pt_ndotl);\n"
     "    }\n"
-    "    vec4 texel = texture(u_tex, v_uv);\n"
-    "    vec3 lit = (v_color * texel.rgb) * illum;\n"
-    "    frag_color = vec4(lit, texel.a);\n"
+    "    vec4 texel_col = texture(u_tex, v_uv);\n"
+    "    vec3 lit = (v_color * texel_col.rgb) * illum;\n"
+    "    frag_color = vec4(lit, texel_col.a);\n"
     "}\n";
 
 /* --- Helpers --- */
@@ -399,6 +494,35 @@ static void mat4_look_at(
     out[14] = (fx * eye[0] + fy * eye[1] + fz * eye[2]);
 }
 
+static void mat4_ortho_gl(
+    float half_extent,
+    float znear,
+    float zfar,
+    float out[16]
+) {
+    memset(out, 0, sizeof(float) * 16u);
+    out[0] = 1.0f / half_extent;
+    out[5] = 1.0f / half_extent;
+    out[10] = -2.0f / (zfar - znear);
+    out[14] = -(zfar + znear) / (zfar - znear);
+    out[15] = 1.0f;
+}
+
+static void rebuild_light_vp_matrix(void) {
+    float mid_dist = 0.5f * (g_shadow_near + g_shadow_far);
+    float light_eye[3];
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    light_eye[0] = -g_light_dir[0] * mid_dist;
+    light_eye[1] = -g_light_dir[1] * mid_dist;
+    light_eye[2] = -g_light_dir[2] * mid_dist;
+
+    float lview[16];
+    float lproj[16];
+    mat4_look_at(light_eye, origin, lview);
+    mat4_ortho_gl(g_shadow_half_extent, g_shadow_near, g_shadow_far, lproj);
+    mat4_mul(lproj, lview, g_light_vp_mat);
+}
+
 static void rebuild_camera_matrices(void) {
     float aspect = (g_fb_height > 0) ? ((float)g_fb_width / (float)g_fb_height) : 1.0f;
     mat4_look_at(g_eye, g_target, g_view_mat);
@@ -483,8 +607,16 @@ static bool load_gl46_procs(void) {
     AWARE_LOAD_GL(ActiveTexture, AwarePFNGLActiveTexture, "glActiveTexture");
     AWARE_LOAD_GL(BindTexture, AwarePFNGLBindTexture, "glBindTexture");
     AWARE_LOAD_GL(TexParameteri, AwarePFNGLTexParameteri, "glTexParameteri");
+    AWARE_LOAD_GL(TexParameterfv, AwarePFNGLTexParameterfv, "glTexParameterfv");
     AWARE_LOAD_GL(TexImage2D, AwarePFNGLTexImage2D, "glTexImage2D");
     AWARE_LOAD_GL(PixelStorei, AwarePFNGLPixelStorei, "glPixelStorei");
+    AWARE_LOAD_GL(GenFramebuffers, AwarePFNGLGenFramebuffers, "glGenFramebuffers");
+    AWARE_LOAD_GL(DeleteFramebuffers, AwarePFNGLDeleteFramebuffers, "glDeleteFramebuffers");
+    AWARE_LOAD_GL(BindFramebuffer, AwarePFNGLBindFramebuffer, "glBindFramebuffer");
+    AWARE_LOAD_GL(FramebufferTexture2D, AwarePFNGLFramebufferTexture2D, "glFramebufferTexture2D");
+    AWARE_LOAD_GL(CheckFramebufferStatus, AwarePFNGLCheckFramebufferStatus, "glCheckFramebufferStatus");
+    AWARE_LOAD_GL(DrawBuffer, AwarePFNGLDrawBuffer, "glDrawBuffer");
+    AWARE_LOAD_GL(ReadBuffer, AwarePFNGLReadBuffer, "glReadBuffer");
     return true;
 }
 
@@ -580,13 +712,154 @@ static bool build_default_pipeline(void) {
     g_shader_program = prog;
     g_loc_mvp = g_gl.GetUniformLocation(prog, "u_mvp");
     g_loc_model = g_gl.GetUniformLocation(prog, "u_model");
+    g_loc_light_vp = g_gl.GetUniformLocation(prog, "u_light_vp");
     g_loc_light_dir = g_gl.GetUniformLocation(prog, "u_light_dir");
     g_loc_light_color = g_gl.GetUniformLocation(prog, "u_light_color");
     g_loc_ambient_color = g_gl.GetUniformLocation(prog, "u_ambient_color");
     g_loc_pt_pos_radius = g_gl.GetUniformLocation(prog, "u_pt_pos_radius");
     g_loc_pt_color_intensity = g_gl.GetUniformLocation(prog, "u_pt_color_intensity");
+    g_loc_shadow_params = g_gl.GetUniformLocation(prog, "u_shadow_params");
     g_loc_tex = g_gl.GetUniformLocation(prog, "u_tex");
+    g_loc_shadow_map = g_gl.GetUniformLocation(prog, "u_shadow_map");
     return true;
+}
+
+static bool build_shadow_resources(void) {
+    GLuint svs = compile_shader(GL_VERTEX_SHADER, k_shadow_vertex_shader_src, "shadow_vertex");
+    if (svs == 0u) {
+        return false;
+    }
+    GLuint sfs = compile_shader(GL_FRAGMENT_SHADER, k_shadow_fragment_shader_src, "shadow_fragment");
+    if (sfs == 0u) {
+        g_gl.DeleteShader(svs);
+        return false;
+    }
+    GLuint sprog = g_gl.CreateProgram();
+    if (sprog == 0u) {
+        g_gl.DeleteShader(svs);
+        g_gl.DeleteShader(sfs);
+        return false;
+    }
+    g_gl.AttachShader(sprog, svs);
+    g_gl.AttachShader(sprog, sfs);
+    g_gl.LinkProgram(sprog);
+    g_gl.DeleteShader(svs);
+    g_gl.DeleteShader(sfs);
+
+    GLint linked = 0;
+    g_gl.GetProgramiv(sprog, GL_LINK_STATUS, &linked);
+    if (linked == 0) {
+        char log_buf[1024];
+        GLsizei log_len = 0;
+        g_gl.GetProgramInfoLog(sprog, (GLsizei)sizeof(log_buf), &log_len, log_buf);
+        log_buf[(log_len < (GLsizei)sizeof(log_buf)) ? log_len : ((GLsizei)sizeof(log_buf) - 1)] = '\0';
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): GLSL 4.60 shadow program link failed:\n%s\n",
+            __FILE__,
+            __LINE__,
+            log_buf
+        );
+        fflush(stderr);
+        g_gl.DeleteProgram(sprog);
+        return false;
+    }
+    g_shadow_program = sprog;
+    g_loc_shadow_mvp = g_gl.GetUniformLocation(sprog, "u_light_mvp");
+
+    g_gl.GenTextures(1, &g_shadow_tex);
+    if (g_shadow_tex == 0u) {
+        return false;
+    }
+    g_gl.ActiveTexture(GL_TEXTURE1);
+    g_gl.BindTexture(GL_TEXTURE_2D, g_shadow_tex);
+    g_gl.TexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_DEPTH_COMPONENT32F,
+        AWARE_GFX3D_SHADOW_MAP_SIZE,
+        AWARE_GFX3D_SHADOW_MAP_SIZE,
+        0,
+        GL_DEPTH_COMPONENT,
+        GL_FLOAT,
+        NULL
+    );
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    static const GLfloat k_border[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    g_gl.TexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, k_border);
+
+    g_gl.GenFramebuffers(1, &g_shadow_fbo);
+    if (g_shadow_fbo == 0u) {
+        return false;
+    }
+    g_gl.BindFramebuffer(GL_FRAMEBUFFER, g_shadow_fbo);
+    g_gl.FramebufferTexture2D(
+        GL_FRAMEBUFFER,
+        GL_DEPTH_ATTACHMENT,
+        GL_TEXTURE_2D,
+        g_shadow_tex,
+        0
+    );
+    g_gl.DrawBuffer(GL_NONE);
+    g_gl.ReadBuffer(GL_NONE);
+    GLenum status = g_gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): shadow framebuffer incomplete (status=0x%x)\n",
+            __FILE__,
+            __LINE__,
+            (unsigned int)status
+        );
+        fflush(stderr);
+        g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
+        return false;
+    }
+    g_gl.Clear(GL_DEPTH_BUFFER_BIT);
+    g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    return true;
+}
+
+static void flush_gl_deferred_deletes(void) {
+    if (g_gl_loaded) {
+        for (size_t i = 0u; i < g_gl_deferred_delete_count; ++i) {
+            AwareGlDeferredDelete *d = &g_gl_deferred_deletes[i];
+            if (d->is_mesh) {
+                if (d->ebo != 0u) {
+                    g_gl.DeleteBuffers(1, &d->ebo);
+                }
+                if (d->vbo != 0u) {
+                    g_gl.DeleteBuffers(1, &d->vbo);
+                }
+                if (d->vao != 0u) {
+                    g_gl.DeleteVertexArrays(1, &d->vao);
+                }
+            } else if (d->tex != 0u) {
+                g_gl.DeleteTextures(1, &d->tex);
+            }
+        }
+    }
+    g_gl_deferred_delete_count = 0u;
+}
+
+static void queue_gl_deferred_delete(const AwareGlDeferredDelete *item) {
+    if (g_gl_deferred_delete_count == g_gl_deferred_delete_cap) {
+        size_t new_cap = (g_gl_deferred_delete_cap == 0u) ? 32u : (g_gl_deferred_delete_cap * 2u);
+        AwareGlDeferredDelete *grown = (AwareGlDeferredDelete *)realloc(
+            g_gl_deferred_deletes,
+            new_cap * sizeof(AwareGlDeferredDelete)
+        );
+        if (grown == NULL) {
+            return;
+        }
+        g_gl_deferred_deletes = grown;
+        g_gl_deferred_delete_cap = new_cap;
+    }
+    g_gl_deferred_deletes[g_gl_deferred_delete_count++] = *item;
 }
 
 static bool create_gl_texture_rgba(
@@ -778,6 +1051,10 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
         aware_gfx3d_close();
         return 0;
     }
+    if (!build_shadow_resources()) {
+        aware_gfx3d_close();
+        return 0;
+    }
 
     static const uint8_t k_white_pixel[4] = { 255u, 255u, 255u, 255u };
     GLuint white_tex = 0u;
@@ -852,6 +1129,14 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     g_ambient_color[2] = 0.24f;
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
+    g_shadows_enabled = false;
+    g_shadow_half_extent = 15.0f;
+    g_shadow_near = 0.5f;
+    g_shadow_far = 60.0f;
+    g_shadow_bias = 0.002f;
+    rebuild_light_vp_matrix();
+    g_gl_recording = false;
+    g_gl_draw_cmd_count = 0u;
     g_lights_dirty = true;
 
     g_quit_requested = false;
@@ -861,25 +1146,66 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
 }
 
 void aware_gfx3d_close(void) {
+    flush_gl_deferred_deletes();
+    free(g_gl_deferred_deletes);
+    g_gl_deferred_deletes = NULL;
+    g_gl_deferred_delete_cap = 0u;
+    free(g_gl_draw_cmds);
+    g_gl_draw_cmds = NULL;
+    g_gl_draw_cmd_count = 0u;
+    g_gl_draw_cmd_cap = 0u;
+    g_gl_recording = false;
+
     destroy_all_meshes();
     destroy_all_textures();
-    if (g_gl_loaded && g_shader_program != 0u) {
-        g_gl.DeleteProgram(g_shader_program);
-        g_shader_program = 0u;
+    if (g_gl_loaded) {
+        if (g_shadow_fbo != 0u) {
+            g_gl.DeleteFramebuffers(1, &g_shadow_fbo);
+            g_shadow_fbo = 0u;
+        }
+        if (g_shadow_tex != 0u) {
+            g_gl.DeleteTextures(1, &g_shadow_tex);
+            g_shadow_tex = 0u;
+        }
+        if (g_shadow_program != 0u) {
+            g_gl.DeleteProgram(g_shadow_program);
+            g_shadow_program = 0u;
+        }
+        if (g_shader_program != 0u) {
+            g_gl.DeleteProgram(g_shader_program);
+            g_shader_program = 0u;
+        }
     }
     g_loc_mvp = -1;
     g_loc_model = -1;
+    g_loc_light_vp = -1;
     g_loc_light_dir = -1;
     g_loc_light_color = -1;
     g_loc_ambient_color = -1;
     g_loc_pt_pos_radius = -1;
     g_loc_pt_color_intensity = -1;
+    g_loc_shadow_params = -1;
     g_loc_tex = -1;
+    g_loc_shadow_map = -1;
+    g_loc_shadow_mvp = -1;
+    g_shadows_enabled = false;
+    g_shadow_half_extent = 15.0f;
+    g_shadow_near = 0.5f;
+    g_shadow_far = 60.0f;
+    g_shadow_bias = 0.002f;
     g_ambient_color[0] = 0.18f;
     g_ambient_color[1] = 0.20f;
     g_ambient_color[2] = 0.24f;
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
+    g_shadows_enabled = false;
+    g_shadow_half_extent = 15.0f;
+    g_shadow_near = 0.5f;
+    g_shadow_far = 60.0f;
+    g_shadow_bias = 0.002f;
+    rebuild_light_vp_matrix();
+    g_gl_recording = false;
+    g_gl_draw_cmd_count = 0u;
     g_lights_dirty = true;
     g_gl_loaded = false;
 
@@ -927,6 +1253,17 @@ static void upload_gl_lights(void) {
             g_pt_color_intensity
         );
     }
+    if (g_loc_light_vp >= 0) {
+        g_gl.UniformMatrix4fv(g_loc_light_vp, 1, GL_FALSE, g_light_vp_mat);
+    }
+    if (g_loc_shadow_params >= 0) {
+        g_gl.Uniform3f(
+            g_loc_shadow_params,
+            g_shadows_enabled ? 1.0f : 0.0f,
+            g_shadow_bias,
+            1.0f / (float)AWARE_GFX3D_SHADOW_MAP_SIZE
+        );
+    }
     g_lights_dirty = false;
 }
 
@@ -935,6 +1272,17 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
         return;
     }
     sync_viewport_if_needed();
+    if (g_shadows_enabled) {
+        g_gl_clear_color[0] = (float)r;
+        g_gl_clear_color[1] = (float)g;
+        g_gl_clear_color[2] = (float)b;
+        g_gl_draw_cmd_count = 0u;
+        g_gl_recording = true;
+        return;
+    }
+    g_gl_recording = false;
+    g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
+    g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
     g_gl.ClearColor((GLfloat)r, (GLfloat)g, (GLfloat)b, 1.0f);
     g_gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     g_gl.UseProgram(g_shader_program);
@@ -942,6 +1290,11 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     if (g_loc_tex >= 0) {
         g_gl.Uniform1i(g_loc_tex, 0);
     }
+    if (g_loc_shadow_map >= 0) {
+        g_gl.Uniform1i(g_loc_shadow_map, 1);
+    }
+    g_gl.ActiveTexture(GL_TEXTURE1);
+    g_gl.BindTexture(GL_TEXTURE_2D, g_shadow_tex);
     g_gl.ActiveTexture(GL_TEXTURE0);
     if (g_bound_texture >= 0 && g_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
         g_textures[g_bound_texture].active) {
@@ -954,6 +1307,57 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
 void aware_gfx3d_end_frame(void) {
     if (g_gfx_window == NULL || !g_gl_loaded) {
         return;
+    }
+    if (g_gl_recording) {
+        rebuild_light_vp_matrix();
+
+        /* Pass 1: 2048x2048 directional shadow depth map */
+        g_gl.BindFramebuffer(GL_FRAMEBUFFER, g_shadow_fbo);
+        g_gl.Viewport(0, 0, AWARE_GFX3D_SHADOW_MAP_SIZE, AWARE_GFX3D_SHADOW_MAP_SIZE);
+        g_gl.Clear(GL_DEPTH_BUFFER_BIT);
+        g_gl.UseProgram(g_shadow_program);
+        for (size_t i = 0u; i < g_gl_draw_cmd_count; ++i) {
+            const AwareGlDrawCmd *dc = &g_gl_draw_cmds[i];
+            float light_mvp[16];
+            mat4_mul(g_light_vp_mat, dc->model, light_mvp);
+            if (g_loc_shadow_mvp >= 0) {
+                g_gl.UniformMatrix4fv(g_loc_shadow_mvp, 1, GL_FALSE, light_mvp);
+            }
+            g_gl.BindVertexArray(dc->vao);
+            g_gl.DrawElements(GL_TRIANGLES, dc->index_count, GL_UNSIGNED_INT, (const void *)0);
+        }
+
+        /* Pass 2: Main color + depth pass sampling shadow map on texture unit 1 */
+        g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
+        g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
+        g_gl.ClearColor(g_gl_clear_color[0], g_gl_clear_color[1], g_gl_clear_color[2], 1.0f);
+        g_gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        g_gl.UseProgram(g_shader_program);
+        upload_gl_lights();
+        if (g_loc_tex >= 0) {
+            g_gl.Uniform1i(g_loc_tex, 0);
+        }
+        if (g_loc_shadow_map >= 0) {
+            g_gl.Uniform1i(g_loc_shadow_map, 1);
+        }
+        g_gl.ActiveTexture(GL_TEXTURE1);
+        g_gl.BindTexture(GL_TEXTURE_2D, g_shadow_tex);
+        g_gl.ActiveTexture(GL_TEXTURE0);
+        for (size_t i = 0u; i < g_gl_draw_cmd_count; ++i) {
+            const AwareGlDrawCmd *dc = &g_gl_draw_cmds[i];
+            g_gl.BindTexture(GL_TEXTURE_2D, dc->tex);
+            if (g_loc_mvp >= 0) {
+                g_gl.UniformMatrix4fv(g_loc_mvp, 1, GL_FALSE, dc->mvp);
+            }
+            if (g_loc_model >= 0) {
+                g_gl.UniformMatrix4fv(g_loc_model, 1, GL_FALSE, dc->model);
+            }
+            g_gl.BindVertexArray(dc->vao);
+            g_gl.DrawElements(GL_TRIANGLES, dc->index_count, GL_UNSIGNED_INT, (const void *)0);
+        }
+        g_gl_draw_cmd_count = 0u;
+        g_gl_recording = false;
+        flush_gl_deferred_deletes();
     }
     SDL_GL_SwapWindow(g_gfx_window);
     if (!g_has_delta_stamp) {
@@ -1011,6 +1415,7 @@ void aware_gfx3d_set_light(
     g_light_color[0] = (float)r;
     g_light_color[1] = (float)g;
     g_light_color[2] = (float)b;
+    rebuild_light_vp_matrix();
     g_lights_dirty = true;
 }
 
@@ -1095,6 +1500,55 @@ void aware_gfx3d_point_light_disable(int64_t index) {
 void aware_gfx3d_point_lights_clear(void) {
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_shadows_set_enabled(int64_t enabled) {
+    g_shadows_enabled = (enabled != 0);
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_shadows_set_bounds(double half_extent, double near_plane, double far_plane) {
+    if (half_extent <= 0.0 || near_plane <= 0.0 || far_plane <= near_plane) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_shadows_set_bounds invalid bounds (half_extent=%.4f, near=%.4f, far=%.4f); clamping to safe defaults\n",
+            __FILE__,
+            __LINE__,
+            half_extent,
+            near_plane,
+            far_plane
+        );
+        fflush(stderr);
+    }
+    float he = (half_extent > 0.0) ? (float)half_extent : 1.0f;
+    float np = (near_plane > 0.0) ? (float)near_plane : 0.1f;
+    float fp = (far_plane > (double)np + 0.01) ? (float)far_plane : (np + 10.0f);
+    g_shadow_half_extent = he;
+    g_shadow_near = np;
+    g_shadow_far = fp;
+    rebuild_light_vp_matrix();
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_shadows_set_bias(double bias) {
+    if (bias < 0.0 || bias > 0.1) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_shadows_set_bias out-of-range bias %.6f (clamping to 0.0..0.1)\n",
+            __FILE__,
+            __LINE__,
+            bias
+        );
+        fflush(stderr);
+    }
+    float b = (float)bias;
+    if (b < 0.0f) {
+        b = 0.0f;
+    } else if (b > 0.1f) {
+        b = 0.1f;
+    }
+    g_shadow_bias = b;
     g_lights_dirty = true;
 }
 
@@ -1269,7 +1723,15 @@ void aware_gfx3d_mesh_destroy(int64_t handle) {
     if (!slot->active) {
         return;
     }
-    if (g_gl_loaded) {
+    if (g_gl_recording) {
+        AwareGlDeferredDelete d;
+        memset(&d, 0, sizeof(d));
+        d.is_mesh = true;
+        d.vao = slot->vao;
+        d.vbo = slot->vbo;
+        d.ebo = slot->ebo;
+        queue_gl_deferred_delete(&d);
+    } else if (g_gl_loaded) {
         if (slot->ebo != 0u) {
             g_gl.DeleteBuffers(1, &slot->ebo);
         }
@@ -1410,7 +1872,13 @@ void aware_gfx3d_texture_destroy(int64_t handle) {
     if (!slot->active) {
         return;
     }
-    if (g_gl_loaded && slot->tex != 0u) {
+    if (g_gl_recording) {
+        AwareGlDeferredDelete d;
+        memset(&d, 0, sizeof(d));
+        d.is_mesh = false;
+        d.tex = slot->tex;
+        queue_gl_deferred_delete(&d);
+    } else if (g_gl_loaded && slot->tex != 0u) {
         g_gl.DeleteTextures(1, &slot->tex);
     }
     slot->active = false;
@@ -1474,11 +1942,36 @@ static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
         fflush(stderr);
         return;
     }
+    float mvp[16];
+    mat4_mul(g_view_proj_mat, model, mvp);
+    if (g_gl_recording) {
+        if (g_gl_draw_cmd_count == g_gl_draw_cmd_cap) {
+            size_t new_cap = (g_gl_draw_cmd_cap == 0u) ? 64u : (g_gl_draw_cmd_cap * 2u);
+            AwareGlDrawCmd *grown = (AwareGlDrawCmd *)realloc(
+                g_gl_draw_cmds,
+                new_cap * sizeof(AwareGlDrawCmd)
+            );
+            if (grown == NULL) {
+                return;
+            }
+            g_gl_draw_cmds = grown;
+            g_gl_draw_cmd_cap = new_cap;
+        }
+        AwareGlDrawCmd *dc = &g_gl_draw_cmds[g_gl_draw_cmd_count++];
+        dc->vao = g_meshes[handle].vao;
+        dc->index_count = g_meshes[handle].index_count;
+        int64_t tex_idx = (g_bound_texture >= 0 && g_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
+                           g_textures[g_bound_texture].active)
+            ? g_bound_texture
+            : 0;
+        dc->tex = g_textures[tex_idx].active ? g_textures[tex_idx].tex : 0u;
+        memcpy(dc->model, model, sizeof(dc->model));
+        memcpy(dc->mvp, mvp, sizeof(dc->mvp));
+        return;
+    }
     if (g_lights_dirty) {
         upload_gl_lights();
     }
-    float mvp[16];
-    mat4_mul(g_view_proj_mat, model, mvp);
     if (g_loc_mvp >= 0) {
         g_gl.UniformMatrix4fv(g_loc_mvp, 1, GL_FALSE, mvp);
     }

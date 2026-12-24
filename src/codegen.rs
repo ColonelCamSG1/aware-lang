@@ -11055,6 +11055,12 @@ mod tests {
                     let elapsed_us = gfx3d_time_ticks_us() - t0_us;
                     os_log("gl_frame_us", elapsed_us);
                     for churn_i in 0..8 {{
+                        if (churn_i == 4) {{
+                            gfx3d_shadows_set_enabled(1);
+                            gfx3d_shadows_set_bounds(-5.0, 0.0, -1.0);
+                            gfx3d_shadows_set_bounds(12.0, 0.5, 40.0);
+                            gfx3d_shadows_set_bias(0.002);
+                        }}
                         let cm = gfx3d_mesh_create(verts, idx);
                         let ct = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_begin_frame(0.04, 0.06, 0.10);
@@ -11068,6 +11074,7 @@ mod tests {
                         gfx3d_texture_destroy(ct_mid);
                         gfx3d_end_frame();
                     }}
+                    gfx3d_shadows_set_enabled(0);
                     os_println("gl_plain_println_ok");
                     os_log("gl_frame_rendered", 1);
                 }}
@@ -11196,8 +11203,9 @@ mod tests {
                 stderr.contains("gfx3d_point_light_set invalid light index -1")
                     && stderr.contains("gfx3d_point_light_set invalid light index 8")
                     && stderr.contains("gfx3d_point_light_disable invalid light index -1")
-                    && stderr.contains("gfx3d_point_light_disable invalid light index 8"),
-                "expected invalid point light index -1 and 8 diagnostics on stderr, got:\n{stderr}"
+                    && stderr.contains("gfx3d_point_light_disable invalid light index 8")
+                    && stderr.contains("gfx3d_shadows_set_bounds invalid bounds"),
+                "expected invalid point light index and shadow bounds diagnostics on stderr, got:\n{stderr}"
             );
         }
     }
@@ -11407,6 +11415,12 @@ mod tests {
                     let elapsed_us = gfx3d_time_ticks_us() - t0_us;
                     os_log("vk_frame_us", elapsed_us);
                     for churn_i in 0..8 {{
+                        if (churn_i == 4) {{
+                            gfx3d_shadows_set_enabled(1);
+                            gfx3d_shadows_set_bounds(-5.0, 0.0, -1.0);
+                            gfx3d_shadows_set_bounds(12.0, 0.5, 40.0);
+                            gfx3d_shadows_set_bias(0.002);
+                        }}
                         let cm = gfx3d_mesh_create(verts, idx);
                         let ct = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_begin_frame(0.04, 0.06, 0.10);
@@ -11420,6 +11434,7 @@ mod tests {
                         gfx3d_texture_destroy(ct_mid);
                         gfx3d_end_frame();
                     }}
+                    gfx3d_shadows_set_enabled(0);
                     os_println("vk_plain_println_ok");
                     os_log("vk_frame_rendered", 1);
                 }}
@@ -11561,8 +11576,9 @@ mod tests {
                 stderr.contains("gfx3d_point_light_set invalid light index -1")
                     && stderr.contains("gfx3d_point_light_set invalid light index 8")
                     && stderr.contains("gfx3d_point_light_disable invalid light index -1")
-                    && stderr.contains("gfx3d_point_light_disable invalid light index 8"),
-                "expected invalid point light index -1 and 8 diagnostics on stderr, got:\n{stderr}"
+                    && stderr.contains("gfx3d_point_light_disable invalid light index 8")
+                    && stderr.contains("gfx3d_shadows_set_bounds invalid bounds"),
+                "expected invalid point light index and shadow bounds diagnostics on stderr, got:\n{stderr}"
             );
         }
     }

@@ -73,6 +73,9 @@ void aware_gfx3d_point_light_set(
 );
 void aware_gfx3d_point_light_disable(int64_t index);
 void aware_gfx3d_point_lights_clear(void);
+void aware_gfx3d_shadows_set_enabled(int64_t enabled);
+void aware_gfx3d_shadows_set_bounds(double half_extent, double near_plane, double far_plane);
+void aware_gfx3d_shadows_set_bias(double bias);
 
 /* Mesh & Texture Handles and Drawing (w [Display]) */
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices);
