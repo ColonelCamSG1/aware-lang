@@ -8,6 +8,12 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 
 - **Source File Extension:** `.aware`
 - **Compiler:** `awarec` (implemented in Rust)
+- **CLI Commands:**
+  - `awarec run [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles (defaulting to `./main.aware`) to a temporary executable, runs it immediately, forwards any arguments after `--`, and exits with the program's exit code.
+  - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
+  - `awarec <file.aware> [options...]` — direct compilation syntax (equivalent to `awarec build <file.aware> [options...]`).
+  - `awarec init [dir] [--force]` — scaffolds a complete project (`os_bridge/`, `bridge.lock`, `GEMINI.md`, starter `main.aware`, `.gitignore`).
+  - `awarec lock [dir]` — regenerates `bridge.lock` with SHA-256 checksums and verified `r`/`w` exports for `os_bridge/*.aware`.
 - **Target Platforms:** `x86_64` Linux (`--target linux`, default) and `x86_64` Windows (`--target windows`)
 - **Backend Strategy:** C code generation (emitting deterministic portable C11) compiled and linked into a native ELF or Windows PE32+ binary via `gcc`/`clang` or `x86_64-w64-mingw32-gcc`.
 

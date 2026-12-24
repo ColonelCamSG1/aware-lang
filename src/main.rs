@@ -75,12 +75,30 @@ fn version_string() -> &'static str {
     concat!("awarec ", env!("CARGO_PKG_VERSION"))
 }
 
+fn flags_before_separator(args: &[String]) -> &[String] {
+    match args.iter().position(|arg| arg == "--") {
+        Some(pos) => &args[..pos],
+        None => args,
+    }
+}
+
 fn has_version_flag(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--version" || arg == "-V")
+    flags_before_separator(args)
+        .iter()
+        .any(|arg| arg == "--version" || arg == "-V")
 }
 
 fn has_help_flag(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--help" || arg == "-h")
+    flags_before_separator(args)
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompileMode {
+    Direct,
+    Build,
+    Run,
 }
 
 fn main() {
@@ -101,6 +119,14 @@ fn main() {
     }
 
     match args[0].as_str() {
+        "run" => {
+            compile_command(&args[1..], CompileMode::Run);
+            return;
+        }
+        "build" => {
+            compile_command(&args[1..], CompileMode::Build);
+            return;
+        }
         "init" => {
             let mut target_dir: Option<PathBuf> = None;
             let mut force = false;
@@ -198,7 +224,7 @@ fn main() {
         _ => {}
     }
 
-    compile_command(&args);
+    compile_command(&args, CompileMode::Direct);
 }
 
 struct ScaffoldReport {
@@ -274,51 +300,66 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
     Ok(report)
 }
 
-fn compile_command(args: &[String]) {
+fn compile_command(args: &[String], mode: CompileMode) {
     let mut show_tokens = false;
     let mut show_ast = false;
     let mut emit_c = false;
     let mut target = TargetPlatform::LinuxX86_64;
     let mut gfx3d_backend = Gfx3dBackend::OpenGl;
+    let mut gfx3d_explicit = false;
     let mut output_path: Option<PathBuf> = None;
     let mut file_path: Option<String> = None;
     let mut extra_link_flags: Vec<String> = Vec::new();
     let mut extra_include_dirs: Vec<PathBuf> = Vec::new();
     let mut extra_c_sources: Vec<PathBuf> = Vec::new();
+    let mut program_args: Vec<String> = Vec::new();
+
+    let (compiler_args, forwarded_args) = match args.iter().position(|a| a == "--") {
+        Some(pos) => (&args[..pos], &args[pos + 1..]),
+        None => (args, &[][..]),
+    };
+    if !forwarded_args.is_empty() {
+        if mode != CompileMode::Run {
+            eprintln!("awarec: '-- <args>' program argument forwarding is only supported with `awarec run`");
+            print_usage();
+            process::exit(1);
+        }
+        program_args.extend(forwarded_args.iter().cloned());
+    }
 
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = &args[idx];
+    while idx < compiler_args.len() {
+        let arg = &compiler_args[idx];
         match arg.as_str() {
             "--tokens" => show_tokens = true,
             "--ast" => show_ast = true,
             "--emit-c" => emit_c = true,
             "--link-arg" | "--link" => {
                 idx += 1;
-                if idx >= args.len() {
+                if idx >= compiler_args.len() {
                     eprintln!("awarec: '{arg}' requires a linker flag argument");
                     print_usage();
                     process::exit(1);
                 }
-                extra_link_flags.push(args[idx].clone());
+                extra_link_flags.push(compiler_args[idx].clone());
             }
             "--c-src" => {
                 idx += 1;
-                if idx >= args.len() {
+                if idx >= compiler_args.len() {
                     eprintln!("awarec: '--c-src' requires a C source file path");
                     print_usage();
                     process::exit(1);
                 }
-                extra_c_sources.push(PathBuf::from(&args[idx]));
+                extra_c_sources.push(PathBuf::from(&compiler_args[idx]));
             }
             "--target" => {
                 idx += 1;
-                if idx >= args.len() {
+                if idx >= compiler_args.len() {
                     eprintln!("awarec: '--target' requires a target platform ('linux' or 'windows')");
                     print_usage();
                     process::exit(1);
                 }
-                target = match TargetPlatform::parse(&args[idx]) {
+                target = match TargetPlatform::parse(&compiler_args[idx]) {
                     Ok(t) => t,
                     Err(err) => {
                         eprintln!("awarec: {err}");
@@ -338,18 +379,19 @@ fn compile_command(args: &[String]) {
             }
             "--gfx3d" => {
                 idx += 1;
-                if idx >= args.len() {
+                if idx >= compiler_args.len() {
                     eprintln!("awarec: '--gfx3d' requires a backend ('opengl' or 'vulkan')");
                     print_usage();
                     process::exit(1);
                 }
-                gfx3d_backend = match Gfx3dBackend::parse(&args[idx]) {
+                gfx3d_backend = match Gfx3dBackend::parse(&compiler_args[idx]) {
                     Ok(b) => b,
                     Err(err) => {
                         eprintln!("awarec: {err}");
                         process::exit(1);
                     }
                 };
+                gfx3d_explicit = true;
             }
             _ if arg.starts_with("--gfx3d=") => {
                 let val = &arg["--gfx3d=".len()..];
@@ -360,24 +402,25 @@ fn compile_command(args: &[String]) {
                         process::exit(1);
                     }
                 };
+                gfx3d_explicit = true;
             }
             "-o" => {
                 idx += 1;
-                if idx >= args.len() {
+                if idx >= compiler_args.len() {
                     eprintln!("awarec: '-o' requires an output path");
                     print_usage();
                     process::exit(1);
                 }
-                output_path = Some(PathBuf::from(&args[idx]));
+                output_path = Some(PathBuf::from(&compiler_args[idx]));
             }
             "-I" => {
                 idx += 1;
-                if idx >= args.len() {
+                if idx >= compiler_args.len() {
                     eprintln!("awarec: '-I' requires an include directory");
                     print_usage();
                     process::exit(1);
                 }
-                extra_include_dirs.push(PathBuf::from(&args[idx]));
+                extra_include_dirs.push(PathBuf::from(&compiler_args[idx]));
             }
             _ if arg.starts_with("-I") && arg.len() > 2 => {
                 extra_include_dirs.push(PathBuf::from(&arg[2..]));
@@ -402,10 +445,33 @@ fn compile_command(args: &[String]) {
         idx += 1;
     }
 
-    let Some(path) = file_path else {
-        print_usage();
-        process::exit(1);
+    let defaulted_to_main = file_path.is_none() && matches!(mode, CompileMode::Run | CompileMode::Build);
+    let path = match file_path {
+        Some(p) => p,
+        None if defaulted_to_main => "main.aware".to_string(),
+        None => {
+            print_usage();
+            process::exit(1);
+        }
     };
+
+    if defaulted_to_main && !Path::new(&path).is_file() {
+        let sub = if mode == CompileMode::Run { "run" } else { "build" };
+        eprintln!(
+            "awarec {sub}: could not find './main.aware' in the current directory."
+        );
+        eprintln!(
+            "  Pass a file path (`awarec {sub} path/to/app.aware`) or create a starter project with `awarec init`."
+        );
+        process::exit(1);
+    }
+
+    if mode == CompileMode::Run && target == TargetPlatform::WindowsX86_64 && !cfg!(windows) {
+        eprintln!(
+            "awarec run: cannot execute a Windows x86_64 binary directly on Linux; use `awarec build --target windows` instead."
+        );
+        process::exit(1);
+    }
 
     let source = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -472,8 +538,18 @@ fn compile_command(args: &[String]) {
         .iter()
         .any(|item| matches!(item, Item::Fn(f) if f.name == "main"));
 
+    let mut cleanup_temp_bin = false;
     let out_bin = match output_path {
         Some(p) => target.normalize_output_path(p),
+        None if mode == CompileMode::Run => {
+            cleanup_temp_bin = true;
+            let stem = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("aware_app");
+            let temp_name = format!("awarec_run_{stem}_{}", process::id());
+            target.normalize_output_path(env::temp_dir().join(temp_name))
+        }
         None => default_output_path(Path::new(&path), target),
     };
     let c_out_path = if emit_c {
@@ -485,6 +561,10 @@ fn compile_command(args: &[String]) {
     };
 
     if !has_main {
+        if mode == CompileMode::Run {
+            eprintln!("awarec run: '{path}' has no 'main' function to execute");
+            process::exit(1);
+        }
         if let Some(c_path) = &c_out_path {
             let c_source =
                 match generate_c_with_files(
@@ -676,6 +756,41 @@ fn compile_command(args: &[String]) {
         }
     };
 
+    if requires_gfx3d && !gfx3d_explicit {
+        let notice = format!(
+            "awarec: auto-selected 3D backend {} (pass --gfx3d=vulkan for Vulkan 1.4)",
+            gfx3d_backend.label()
+        );
+        if mode == CompileMode::Run {
+            eprintln!("{notice}");
+        } else {
+            println!("{notice}");
+        }
+    }
+
+    if mode == CompileMode::Run {
+        let run_status = process::Command::new(&out_bin).args(&program_args).status();
+        if cleanup_temp_bin {
+            let _ = fs::remove_file(&out_bin);
+        }
+        match run_status {
+            Ok(status) => {
+                let code = status.code().unwrap_or(1);
+                if code != 0 {
+                    process::exit(code);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "awarec run: failed to execute '{}': {err}",
+                    out_bin.display()
+                );
+                process::exit(1);
+            }
+        }
+    }
+
     println!(
         "awarec: compiled '{path}' -> '{}' ({})",
         out_bin.display(),
@@ -720,12 +835,31 @@ fn compile_command(args: &[String]) {
 
 fn usage_text() -> &'static str {
     concat!(
+        "Quick Start:\n",
+        "  awarec run                       Compile and run ./main.aware\n",
+        "  awarec run app.aware             Compile and run a specific file\n",
+        "  awarec run --gfx3d=vulkan        Choose 3D backend (opengl | vulkan)\n",
+        "  awarec build [file] [-o out]     Compile without running (default: ./main)\n",
+        "\n",
         "Usage:\n",
-        "  awarec --version | -V\n",
-        "  awarec --help | -h\n",
+        "  awarec run [file.aware] [options...] [-- <program-args...>]\n",
+        "  awarec build [file.aware] [options...]\n",
+        "  awarec <file.aware> [options...]\n",
         "  awarec init [dir] [--force]\n",
         "  awarec lock [dir]\n",
-        "  awarec <file.aware> [--target linux|windows] [--gfx3d opengl|vulkan] [-o <output>] [-l<lib>] [-L<dir>] [-I<dir>] [--link-arg <flag>] [--c-src <file.c>] [--emit-c] [--tokens] [--ast]\n",
+        "  awarec --version | -V\n",
+        "  awarec --help | -h\n",
+        "\n",
+        "Options:\n",
+        "  --target linux|windows           Target platform (default: linux)\n",
+        "  --gfx3d opengl|vulkan            3D backend for os_bridge/gfx3d.aware (default: opengl)\n",
+        "  -o <output>                      Output binary path (default: ./<stem>)\n",
+        "  -l<lib> -L<dir> -I<dir>          Extra linker/include flags\n",
+        "  --link-arg <flag>                Extra linker argument\n",
+        "  --c-src <file.c>                 Extra C11 source file\n",
+        "  --emit-c                         Keep generated C11 source next to the binary\n",
+        "  --tokens                         Print Stage 1 lexer tokens\n",
+        "  --ast                            Print Stage 2 parsed AST\n",
         "\n",
         "Notes:\n",
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",

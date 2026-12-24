@@ -44,14 +44,19 @@ fn cli_help_flags_print_usage_and_exit_zero() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("Usage:")
+            stdout.starts_with("Quick Start:\n")
+                && stdout.contains("awarec run")
+                && stdout.contains("awarec run app.aware")
+                && stdout.contains("awarec run --gfx3d=vulkan")
+                && stdout.contains("awarec build [file] [-o out]")
+                && stdout.contains("Usage:")
                 && stdout.contains("awarec --help | -h")
                 && stdout.contains("--gfx3d")
                 && stdout.contains("gfx3d_vk_bridge.c")
                 && stdout.contains("-lvulkan")
                 && stdout.contains("os_bridge/sdl3_bridge.c")
                 && stdout.contains("-lSDL3"),
-            "expected usage text and SDL3/gfx3d auto-link notes on stdout for '{flag}', got:\n{stdout}"
+            "expected Quick Start header, usage text, and SDL3/gfx3d auto-link notes on stdout for '{flag}', got:\n{stdout}"
         );
         assert!(
             out.stderr.is_empty(),
@@ -59,4 +64,17 @@ fn cli_help_flags_print_usage_and_exit_zero() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    // Running `awarec` with no arguments also leads with the Quick Start block
+    let no_args = Command::new(bin)
+        .output()
+        .expect("failed to execute awarec with no args");
+    assert!(!no_args.status.success());
+    let stderr = String::from_utf8_lossy(&no_args.stderr);
+    assert!(
+        stderr.starts_with("Quick Start:\n")
+            && stderr.contains("awarec run")
+            && stderr.contains("awarec build [file] [-o out]"),
+        "expected Quick Start header on no-arg awarec stderr, got:\n{stderr}"
+    );
 }
