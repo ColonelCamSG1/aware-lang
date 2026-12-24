@@ -45,6 +45,19 @@ extern fn aware_gfx3d_set_light(
     g: Float,
     b: Float
 ) -> Void r [] w [Display];
+extern fn aware_gfx3d_point_light_set(
+    index: Int,
+    x: Float,
+    y: Float,
+    z: Float,
+    r: Float,
+    g: Float,
+    b: Float,
+    intensity: Float,
+    radius: Float
+) -> Void r [] w [Display];
+extern fn aware_gfx3d_point_light_disable(index: Int) -> Void r [] w [Display];
+extern fn aware_gfx3d_point_lights_clear() -> Void r [] w [Display];
 extern fn aware_gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display];
 extern fn aware_gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_texture_create(in rgba: [Int], width: Int, height: Int) -> Int r [] w [Display];
@@ -139,6 +152,28 @@ fn gfx3d_set_light(
     b: Float
 ) -> Void r [] w [Display] {
     aware_gfx3d_set_light(dir_x, dir_y, dir_z, r, g, b);
+}
+
+fn gfx3d_point_light_set(
+    index: Int,
+    x: Float,
+    y: Float,
+    z: Float,
+    r: Float,
+    g: Float,
+    b: Float,
+    intensity: Float,
+    radius: Float
+) -> Void r [] w [Display] {
+    aware_gfx3d_point_light_set(index, x, y, z, r, g, b, intensity, radius);
+}
+
+fn gfx3d_point_light_disable(index: Int) -> Void r [] w [Display] {
+    aware_gfx3d_point_light_disable(index);
+}
+
+fn gfx3d_point_lights_clear() -> Void r [] w [Display] {
+    aware_gfx3d_point_lights_clear();
 }
 
 // --- Mesh & Texture Upload / Drawing (w [Display]) ---

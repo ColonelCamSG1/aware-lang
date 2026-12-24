@@ -59,6 +59,19 @@ void aware_gfx3d_set_light(
     double g,
     double b
 );
+void aware_gfx3d_point_light_set(
+    int64_t index,
+    double x,
+    double y,
+    double z,
+    double r,
+    double g,
+    double b,
+    double intensity,
+    double radius
+);
+void aware_gfx3d_point_light_disable(int64_t index);
+void aware_gfx3d_point_lights_clear(void);
 
 /* Mesh & Texture Handles and Drawing (w [Display]) */
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices);

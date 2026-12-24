@@ -36,6 +36,7 @@
 #define AWARE_GFX3D_MAX_MESHES 512
 #define AWARE_GFX3D_MAX_TEXTURES 256
 #define AWARE_GFX3D_MAX_TEXTURE_DIM 8192
+#define AWARE_GFX3D_MAX_POINT_LIGHTS 8
 #define AWARE_GFX3D_VERTEX_STRIDE 11 /* px, py, pz, nx, ny, nz, r, g, b, u, v */
 
 /* --- OpenGL 4.6 Core Function Pointers (loaded via SDL_GL_GetProcAddress) --- */
@@ -64,6 +65,7 @@ typedef void (APIENTRYP AwarePFNGLDeleteProgram)(GLuint program);
 typedef GLint (APIENTRYP AwarePFNGLGetUniformLocation)(GLuint program, const GLchar *name);
 typedef void (APIENTRYP AwarePFNGLUniformMatrix4fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 typedef void (APIENTRYP AwarePFNGLUniform3f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+typedef void (APIENTRYP AwarePFNGLUniform4fv)(GLint location, GLsizei count, const GLfloat *value);
 typedef void (APIENTRYP AwarePFNGLUniform1i)(GLint location, GLint v0);
 typedef void (APIENTRYP AwarePFNGLGenVertexArrays)(GLsizei n, GLuint *arrays);
 typedef void (APIENTRYP AwarePFNGLBindVertexArray)(GLuint array);
@@ -109,6 +111,7 @@ typedef struct {
     AwarePFNGLGetUniformLocation GetUniformLocation;
     AwarePFNGLUniformMatrix4fv UniformMatrix4fv;
     AwarePFNGLUniform3f Uniform3f;
+    AwarePFNGLUniform4fv Uniform4fv;
     AwarePFNGLUniform1i Uniform1i;
     AwarePFNGLGenVertexArrays GenVertexArrays;
     AwarePFNGLBindVertexArray BindVertexArray;
@@ -154,6 +157,8 @@ static GLint g_loc_mvp = -1;
 static GLint g_loc_model = -1;
 static GLint g_loc_light_dir = -1;
 static GLint g_loc_light_color = -1;
+static GLint g_loc_pt_pos_radius = -1;
+static GLint g_loc_pt_color_intensity = -1;
 static GLint g_loc_tex = -1;
 
 static AwareGfx3dMeshSlot g_meshes[AWARE_GFX3D_MAX_MESHES];
@@ -182,6 +187,9 @@ static float g_view_proj_mat[16];
 
 static float g_light_dir[3] = { -0.45f, -0.75f, -0.48f };
 static float g_light_color[3] = { 1.0f, 0.98f, 0.95f };
+static float g_pt_pos_radius[AWARE_GFX3D_MAX_POINT_LIGHTS * 4];
+static float g_pt_color_intensity[AWARE_GFX3D_MAX_POINT_LIGHTS * 4];
+static bool g_lights_dirty = true;
 
 static char g_version_buf[256] = "uninitialized";
 static size_t g_version_len = 13u;
@@ -198,11 +206,14 @@ static const char *const k_vertex_shader_src =
     "out vec3 v_world_normal;\n"
     "out vec3 v_color;\n"
     "out vec2 v_uv;\n"
+    "out vec3 v_world_pos;\n"
     "void main() {\n"
+    "    vec4 wp = u_model * vec4(a_pos, 1.0);\n"
     "    gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
     "    v_world_normal = normalize(mat3(u_model) * a_normal);\n"
     "    v_color = a_color;\n"
     "    v_uv = a_uv;\n"
+    "    v_world_pos = wp.xyz;\n"
     "}\n";
 
 static const char *const k_fragment_shader_src =
@@ -210,8 +221,11 @@ static const char *const k_fragment_shader_src =
     "in vec3 v_world_normal;\n"
     "in vec3 v_color;\n"
     "in vec2 v_uv;\n"
+    "in vec3 v_world_pos;\n"
     "uniform vec3 u_light_dir;\n"
     "uniform vec3 u_light_color;\n"
+    "uniform vec4 u_pt_pos_radius[8];\n"
+    "uniform vec4 u_pt_color_intensity[8];\n"
     "uniform sampler2D u_tex;\n"
     "out vec4 frag_color;\n"
     "void main() {\n"
@@ -219,8 +233,21 @@ static const char *const k_fragment_shader_src =
     "    vec3 l = normalize(-u_light_dir);\n"
     "    float ndotl = max(dot(n, l), 0.0);\n"
     "    vec3 ambient = vec3(0.18, 0.20, 0.24);\n"
+    "    vec3 illum = ambient + u_light_color * ndotl;\n"
+    "    for (int i = 0; i < 8; ++i) {\n"
+    "        vec3 to_light = u_pt_pos_radius[i].xyz - v_world_pos;\n"
+    "        float dist = length(to_light);\n"
+    "        float safe_dist = max(dist, 0.0001);\n"
+    "        vec3 pt_l = to_light / safe_dist;\n"
+    "        float pt_ndotl = max(dot(n, pt_l), 0.0);\n"
+    "        float safe_radius = max(u_pt_pos_radius[i].w, 0.0001);\n"
+    "        float t = 1.0 - clamp(dist / safe_radius, 0.0, 1.0);\n"
+    "        float atten = t * t;\n"
+    "        float inten = u_pt_color_intensity[i].w;\n"
+    "        illum += u_pt_color_intensity[i].xyz * (inten * atten * pt_ndotl);\n"
+    "    }\n"
     "    vec4 texel = texture(u_tex, v_uv);\n"
-    "    vec3 lit = (v_color * texel.rgb) * (ambient + u_light_color * ndotl);\n"
+    "    vec3 lit = (v_color * texel.rgb) * illum;\n"
     "    frag_color = vec4(lit, texel.a);\n"
     "}\n";
 
@@ -437,6 +464,7 @@ static bool load_gl46_procs(void) {
     AWARE_LOAD_GL(GetUniformLocation, AwarePFNGLGetUniformLocation, "glGetUniformLocation");
     AWARE_LOAD_GL(UniformMatrix4fv, AwarePFNGLUniformMatrix4fv, "glUniformMatrix4fv");
     AWARE_LOAD_GL(Uniform3f, AwarePFNGLUniform3f, "glUniform3f");
+    AWARE_LOAD_GL(Uniform4fv, AwarePFNGLUniform4fv, "glUniform4fv");
     AWARE_LOAD_GL(Uniform1i, AwarePFNGLUniform1i, "glUniform1i");
     AWARE_LOAD_GL(GenVertexArrays, AwarePFNGLGenVertexArrays, "glGenVertexArrays");
     AWARE_LOAD_GL(BindVertexArray, AwarePFNGLBindVertexArray, "glBindVertexArray");
@@ -552,6 +580,8 @@ static bool build_default_pipeline(void) {
     g_loc_model = g_gl.GetUniformLocation(prog, "u_model");
     g_loc_light_dir = g_gl.GetUniformLocation(prog, "u_light_dir");
     g_loc_light_color = g_gl.GetUniformLocation(prog, "u_light_color");
+    g_loc_pt_pos_radius = g_gl.GetUniformLocation(prog, "u_pt_pos_radius");
+    g_loc_pt_color_intensity = g_gl.GetUniformLocation(prog, "u_pt_color_intensity");
     g_loc_tex = g_gl.GetUniformLocation(prog, "u_tex");
     return true;
 }
@@ -814,6 +844,9 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     g_light_color[0] = 1.0f;
     g_light_color[1] = 0.98f;
     g_light_color[2] = 0.95f;
+    memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
+    memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
+    g_lights_dirty = true;
 
     g_quit_requested = false;
     g_last_delta_ns = SDL_GetTicksNS();
@@ -832,7 +865,12 @@ void aware_gfx3d_close(void) {
     g_loc_model = -1;
     g_loc_light_dir = -1;
     g_loc_light_color = -1;
+    g_loc_pt_pos_radius = -1;
+    g_loc_pt_color_intensity = -1;
     g_loc_tex = -1;
+    memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
+    memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
+    g_lights_dirty = true;
     g_gl_loaded = false;
 
     if (g_gfx_gl_ctx != NULL) {
@@ -851,6 +889,29 @@ void aware_gfx3d_close(void) {
     SDL_Quit();
 }
 
+static void upload_gl_lights(void) {
+    if (!g_gl_loaded || g_shader_program == 0u) {
+        return;
+    }
+    if (g_loc_light_dir >= 0) {
+        g_gl.Uniform3f(g_loc_light_dir, g_light_dir[0], g_light_dir[1], g_light_dir[2]);
+    }
+    if (g_loc_light_color >= 0) {
+        g_gl.Uniform3f(g_loc_light_color, g_light_color[0], g_light_color[1], g_light_color[2]);
+    }
+    if (g_loc_pt_pos_radius >= 0) {
+        g_gl.Uniform4fv(g_loc_pt_pos_radius, AWARE_GFX3D_MAX_POINT_LIGHTS, g_pt_pos_radius);
+    }
+    if (g_loc_pt_color_intensity >= 0) {
+        g_gl.Uniform4fv(
+            g_loc_pt_color_intensity,
+            AWARE_GFX3D_MAX_POINT_LIGHTS,
+            g_pt_color_intensity
+        );
+    }
+    g_lights_dirty = false;
+}
+
 void aware_gfx3d_begin_frame(double r, double g, double b) {
     if (g_gfx_window == NULL || !g_gl_loaded) {
         return;
@@ -859,12 +920,7 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     g_gl.ClearColor((GLfloat)r, (GLfloat)g, (GLfloat)b, 1.0f);
     g_gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     g_gl.UseProgram(g_shader_program);
-    if (g_loc_light_dir >= 0) {
-        g_gl.Uniform3f(g_loc_light_dir, g_light_dir[0], g_light_dir[1], g_light_dir[2]);
-    }
-    if (g_loc_light_color >= 0) {
-        g_gl.Uniform3f(g_loc_light_color, g_light_color[0], g_light_color[1], g_light_color[2]);
-    }
+    upload_gl_lights();
     if (g_loc_tex >= 0) {
         g_gl.Uniform1i(g_loc_tex, 0);
     }
@@ -937,6 +993,84 @@ void aware_gfx3d_set_light(
     g_light_color[0] = (float)r;
     g_light_color[1] = (float)g;
     g_light_color[2] = (float)b;
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_point_light_set(
+    int64_t index,
+    double x,
+    double y,
+    double z,
+    double r,
+    double g,
+    double b,
+    double intensity,
+    double radius
+) {
+    if (index < 0 || index >= AWARE_GFX3D_MAX_POINT_LIGHTS) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_point_light_set invalid light index %lld (valid: 0..%d)\n",
+            __FILE__,
+            __LINE__,
+            (long long)index,
+            AWARE_GFX3D_MAX_POINT_LIGHTS - 1
+        );
+        fflush(stderr);
+        return;
+    }
+    float rad = (radius > 0.0) ? (float)radius : 0.0f;
+    float inten = (intensity > 0.0) ? (float)intensity : 0.0f;
+    if (rad <= 0.0f || inten <= 0.0f) {
+        rad = 0.0f;
+        inten = 0.0f;
+    }
+    float cr = (r > 0.0) ? (float)r : 0.0f;
+    float cg = (g > 0.0) ? (float)g : 0.0f;
+    float cb = (b > 0.0) ? (float)b : 0.0f;
+
+    size_t base = (size_t)index * 4u;
+    g_pt_pos_radius[base + 0u] = (float)x;
+    g_pt_pos_radius[base + 1u] = (float)y;
+    g_pt_pos_radius[base + 2u] = (float)z;
+    g_pt_pos_radius[base + 3u] = rad;
+
+    g_pt_color_intensity[base + 0u] = cr;
+    g_pt_color_intensity[base + 1u] = cg;
+    g_pt_color_intensity[base + 2u] = cb;
+    g_pt_color_intensity[base + 3u] = inten;
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_point_light_disable(int64_t index) {
+    if (index < 0 || index >= AWARE_GFX3D_MAX_POINT_LIGHTS) {
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): gfx3d_point_light_disable invalid light index %lld (valid: 0..%d)\n",
+            __FILE__,
+            __LINE__,
+            (long long)index,
+            AWARE_GFX3D_MAX_POINT_LIGHTS - 1
+        );
+        fflush(stderr);
+        return;
+    }
+    size_t base = (size_t)index * 4u;
+    g_pt_pos_radius[base + 0u] = 0.0f;
+    g_pt_pos_radius[base + 1u] = 0.0f;
+    g_pt_pos_radius[base + 2u] = 0.0f;
+    g_pt_pos_radius[base + 3u] = 0.0f;
+    g_pt_color_intensity[base + 0u] = 0.0f;
+    g_pt_color_intensity[base + 1u] = 0.0f;
+    g_pt_color_intensity[base + 2u] = 0.0f;
+    g_pt_color_intensity[base + 3u] = 0.0f;
+    g_lights_dirty = true;
+}
+
+void aware_gfx3d_point_lights_clear(void) {
+    memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
+    memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
+    g_lights_dirty = true;
 }
 
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices) {
@@ -1314,6 +1448,9 @@ static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
         );
         fflush(stderr);
         return;
+    }
+    if (g_lights_dirty) {
+        upload_gl_lights();
     }
     float mvp[16];
     mat4_mul(g_view_proj_mat, model, mvp);

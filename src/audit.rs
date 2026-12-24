@@ -15172,6 +15172,10 @@ mod tests {
                 let glb_tex_at = gfx3d_load_glb_texture_at("asset.glb", 0);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 1.0, 1.0);
+                gfx3d_point_light_set(0, -2.0, 1.5, 2.0, 1.0, 0.2, 0.2, 2.0, 8.0);
+                gfx3d_point_light_set(1, 2.0, 1.5, 2.0, 0.2, 0.4, 1.0, 2.0, 8.0);
+                gfx3d_point_light_disable(1);
+                gfx3d_point_lights_clear();
                 let quit = gfx3d_poll_event();
                 if (quit == 0 && prim_count >= 0) {
                     gfx3d_begin_frame(0.1, 0.1, 0.15);
@@ -15312,6 +15316,9 @@ mod tests {
                     0.0, 0.0, 0.0, 1.0
                 ];
                 gfx3d_draw_mesh(ok, model);
+                gfx3d_point_light_set(0, 0.0, 1.0, 2.0, 1.0, 0.5, 0.2, 1.5, 6.0);
+                gfx3d_point_light_disable(0);
+                gfx3d_point_lights_clear();
                 gfx3d_texture_destroy(tex);
                 return 0;
             }
@@ -15326,8 +15333,14 @@ mod tests {
                 e.message.contains("Display") && e.message.contains("gfx3d_bind_texture")
             }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_texture_destroy")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_point_light_set")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_point_light_disable")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_point_lights_clear")
             }),
-            "expected w [Display] capability rejection for gfx3d texture calls, got: {errs:?}"
+            "expected w [Display] capability rejection for gfx3d texture and point light calls, got: {errs:?}"
         );
 
         // 3. Reject wrong slice element type passed to gfx3d_mesh_create and gfx3d_texture_create

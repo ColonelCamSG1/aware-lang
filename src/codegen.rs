@@ -11018,6 +11018,13 @@ mod tests {
                 os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
+                gfx3d_point_light_set(0, -2.5, 1.0, 2.0, 1.0, 0.2, 0.2, 2.5, 8.0);
+                gfx3d_point_light_set(1,  2.5, 1.0, 2.0, 0.2, 0.4, 1.0, 2.5, 8.0);
+                gfx3d_point_light_set(2,  0.0, 3.0, 1.0, 1.0, 0.9, 0.5, -1.0, -2.0);
+                gfx3d_point_light_set(-1, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 5.0);
+                gfx3d_point_light_set(8,  0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 5.0);
+                gfx3d_point_light_disable(-1);
+                gfx3d_point_light_disable(8);
 
                 let dt = gfx3d_time_delta();
                 let t0_us = gfx3d_time_ticks_us();
@@ -11035,8 +11042,11 @@ mod tests {
                     gfx3d_draw_mesh(m1, model);
                     gfx3d_bind_texture(t2);
                     gfx3d_draw_mesh(m2, model);
+                    gfx3d_point_light_disable(1);
                     gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
+                    gfx3d_point_lights_clear();
+                    gfx3d_draw_mesh(mesh, model);
                     gfx3d_bind_texture(-1);
                     gfx3d_bind_texture(999);
                     gfx3d_end_frame();
@@ -11165,6 +11175,13 @@ mod tests {
                 stderr.contains("gfx3d_texture_destroy invalid texture handle -1")
                     && stderr.contains("gfx3d_texture_destroy invalid texture handle 999"),
                 "expected invalid texture handle -1 and 999 diagnostics on stderr, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_point_light_set invalid light index -1")
+                    && stderr.contains("gfx3d_point_light_set invalid light index 8")
+                    && stderr.contains("gfx3d_point_light_disable invalid light index -1")
+                    && stderr.contains("gfx3d_point_light_disable invalid light index 8"),
+                "expected invalid point light index -1 and 8 diagnostics on stderr, got:\n{stderr}"
             );
         }
     }
@@ -11335,6 +11352,13 @@ mod tests {
                 os_log("glb_missing", missing_glb);
                 gfx3d_set_camera(0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
                 gfx3d_set_light(-0.5, -1.0, -0.5, 1.0, 0.98, 0.95);
+                gfx3d_point_light_set(0, -2.5, 1.0, 2.0, 1.0, 0.2, 0.2, 2.5, 8.0);
+                gfx3d_point_light_set(1,  2.5, 1.0, 2.0, 0.2, 0.4, 1.0, 2.5, 8.0);
+                gfx3d_point_light_set(2,  0.0, 3.0, 1.0, 1.0, 0.9, 0.5, -1.0, -2.0);
+                gfx3d_point_light_set(-1, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 5.0);
+                gfx3d_point_light_set(8,  0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 5.0);
+                gfx3d_point_light_disable(-1);
+                gfx3d_point_light_disable(8);
 
                 let dt = gfx3d_time_delta();
                 let t0_us = gfx3d_time_ticks_us();
@@ -11352,8 +11376,11 @@ mod tests {
                     gfx3d_draw_mesh(m1, model);
                     gfx3d_bind_texture(t2);
                     gfx3d_draw_mesh(m2, model);
+                    gfx3d_point_light_disable(1);
                     gfx3d_bind_texture(0);
                     gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, -1.0, 0.0, dt, 0.0, 1.0, 1.0, 1.0);
+                    gfx3d_point_lights_clear();
+                    gfx3d_draw_mesh(mesh, model);
                     gfx3d_bind_texture(-1);
                     gfx3d_bind_texture(999);
                     // Trigger invalid mesh handle diagnostic loudly on stderr
@@ -11497,6 +11524,13 @@ mod tests {
                 stderr.contains("gfx3d_texture_destroy invalid texture handle -1")
                     && stderr.contains("gfx3d_texture_destroy invalid texture handle 999"),
                 "expected invalid texture handle -1 and 999 diagnostics on stderr, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("gfx3d_point_light_set invalid light index -1")
+                    && stderr.contains("gfx3d_point_light_set invalid light index 8")
+                    && stderr.contains("gfx3d_point_light_disable invalid light index -1")
+                    && stderr.contains("gfx3d_point_light_disable invalid light index 8"),
+                "expected invalid point light index -1 and 8 diagnostics on stderr, got:\n{stderr}"
             );
         }
     }
