@@ -11060,8 +11060,12 @@ mod tests {
                         gfx3d_begin_frame(0.04, 0.06, 0.10);
                         gfx3d_bind_texture(ct);
                         gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
+                        let ct_mid = gfx3d_texture_create(checker, 2, 2);
+                        gfx3d_bind_texture(ct_mid);
+                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8);
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
+                        gfx3d_texture_destroy(ct_mid);
                         gfx3d_end_frame();
                     }}
                     os_println("gl_plain_println_ok");
@@ -11408,8 +11412,12 @@ mod tests {
                         gfx3d_begin_frame(0.04, 0.06, 0.10);
                         gfx3d_bind_texture(ct);
                         gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
+                        let ct_mid = gfx3d_texture_create(checker, 2, 2);
+                        gfx3d_bind_texture(ct_mid);
+                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8);
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
+                        gfx3d_texture_destroy(ct_mid);
                         gfx3d_end_frame();
                     }}
                     os_println("vk_plain_println_ok");

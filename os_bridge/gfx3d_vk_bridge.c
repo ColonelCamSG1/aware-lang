@@ -59,7 +59,8 @@ typedef struct {
 
 typedef enum {
     AWARE_VK_RETIRE_MESH = 1,
-    AWARE_VK_RETIRE_TEXTURE = 2
+    AWARE_VK_RETIRE_TEXTURE = 2,
+    AWARE_VK_RETIRE_STAGING = 3
 } AwareVkRetireKind;
 
 typedef struct {
@@ -73,7 +74,16 @@ typedef struct {
     VkDeviceMemory tex_mem;
     VkImageView view;
     VkDescriptorSet desc_set;
+    VkCommandBuffer upload_cmd;
 } AwareVkRetiredResource;
+
+typedef struct {
+    VkBuffer stage_buf;
+    VkDeviceMemory stage_mem;
+    VkImage image;
+    uint32_t width;
+    uint32_t height;
+} AwareVkPendingUpload;
 
 typedef struct {
     bool active;
@@ -356,6 +366,11 @@ static uint64_t g_vk_completed_epoch = 0u;
 static AwareVkRetiredResource *g_vk_retire_items = NULL;
 static size_t g_vk_retire_count = 0u;
 static size_t g_vk_retire_cap = 0u;
+
+/* Async out-of-frame texture staging uploads recorded before the next frame's render pass. */
+static AwareVkPendingUpload *g_vk_pending_uploads = NULL;
+static size_t g_vk_pending_upload_count = 0u;
+static size_t g_vk_pending_upload_cap = 0u;
 
 static AwareVkMeshSlot g_vk_meshes[AWARE_GFX3D_MAX_MESHES];
 /* Slot 0 is reserved for the built-in 1x1 white fallback texture; user handles are 1..=256. */
@@ -1177,6 +1192,17 @@ static void destroy_retired_resource(const AwareVkRetiredResource *item) {
         if (item->tex_mem != VK_NULL_HANDLE) {
             vkFreeMemory(g_vk_device, item->tex_mem, NULL);
         }
+    } else if (item->kind == AWARE_VK_RETIRE_STAGING) {
+        if (item->upload_cmd != VK_NULL_HANDLE && g_vk_cmd_pool != VK_NULL_HANDLE) {
+            VkCommandBuffer cb = item->upload_cmd;
+            vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cb);
+        }
+        if (item->vbuf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(g_vk_device, item->vbuf, NULL);
+        }
+        if (item->vmem != VK_NULL_HANDLE) {
+            vkFreeMemory(g_vk_device, item->vmem, NULL);
+        }
     }
 }
 
@@ -1238,6 +1264,258 @@ static void enqueue_vk_retired_resource(const AwareVkRetiredResource *item) {
         g_vk_retire_cap = new_cap;
     }
     g_vk_retire_items[g_vk_retire_count++] = *item;
+}
+
+static void record_vk_texture_upload_cmds(
+    VkCommandBuffer cmd,
+    VkBuffer stage_buf,
+    VkImage img,
+    uint32_t width,
+    uint32_t height
+) {
+    VkImageMemoryBarrier to_dst;
+    memset(&to_dst, 0, sizeof(to_dst));
+    to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = img;
+    to_dst.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_dst.subresourceRange.baseMipLevel = 0u;
+    to_dst.subresourceRange.levelCount = 1u;
+    to_dst.subresourceRange.baseArrayLayer = 0u;
+    to_dst.subresourceRange.layerCount = 1u;
+    to_dst.srcAccessMask = 0u;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u,
+        0u, NULL,
+        0u, NULL,
+        1u, &to_dst
+    );
+
+    VkBufferImageCopy region;
+    memset(&region, 0, sizeof(region));
+    region.bufferOffset = 0u;
+    region.bufferRowLength = 0u;
+    region.bufferImageHeight = 0u;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = 0u;
+    region.imageSubresource.baseArrayLayer = 0u;
+    region.imageSubresource.layerCount = 1u;
+    region.imageExtent.width = width;
+    region.imageExtent.height = height;
+    region.imageExtent.depth = 1u;
+
+    vkCmdCopyBufferToImage(
+        cmd,
+        stage_buf,
+        img,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1u,
+        &region
+    );
+
+    VkImageMemoryBarrier to_shader;
+    memset(&to_shader, 0, sizeof(to_shader));
+    to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_shader.image = img;
+    to_shader.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_shader.subresourceRange.baseMipLevel = 0u;
+    to_shader.subresourceRange.levelCount = 1u;
+    to_shader.subresourceRange.baseArrayLayer = 0u;
+    to_shader.subresourceRange.layerCount = 1u;
+    to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0u,
+        0u, NULL,
+        0u, NULL,
+        1u, &to_shader
+    );
+}
+
+static bool submit_vk_async_texture_upload(
+    VkBuffer stage_buf,
+    VkDeviceMemory stage_mem,
+    VkImage img,
+    uint32_t width,
+    uint32_t height,
+    uint64_t retire_epoch
+) {
+    VkCommandBufferAllocateInfo cb_info;
+    memset(&cb_info, 0, sizeof(cb_info));
+    cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_info.commandPool = g_vk_cmd_pool;
+    cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_info.commandBufferCount = 1u;
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkResult vr = vkAllocateCommandBuffers(g_vk_device, &cb_info, &cmd);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkAllocateCommandBuffers(texture upload) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkCommandBufferBeginInfo beg;
+    memset(&beg, 0, sizeof(beg));
+    beg.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beg.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vr = vkBeginCommandBuffer(cmd, &beg);
+    if (vr != VK_SUCCESS) {
+        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
+        return false;
+    }
+
+    record_vk_texture_upload_cmds(cmd, stage_buf, img, width, height);
+
+    vr = vkEndCommandBuffer(cmd);
+    if (vr != VK_SUCCESS) {
+        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
+        return false;
+    }
+
+    VkSubmitInfo submit;
+    memset(&submit, 0, sizeof(submit));
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &cmd;
+
+    /* Submit asynchronously on g_vk_gfx_queue (same-queue submission order + transfer->fragment
+     * barrier guarantees visibility to subsequent frame draws; frame fence guarantees safe free). */
+    vr = vkQueueSubmit(g_vk_gfx_queue, 1u, &submit, VK_NULL_HANDLE);
+    if (vr != VK_SUCCESS) {
+        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): texture upload queue submit failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    AwareVkRetiredResource retired;
+    memset(&retired, 0, sizeof(retired));
+    retired.kind = AWARE_VK_RETIRE_STAGING;
+    retired.retire_epoch = retire_epoch;
+    retired.vbuf = stage_buf;
+    retired.vmem = stage_mem;
+    retired.upload_cmd = cmd;
+    enqueue_vk_retired_resource(&retired);
+    return true;
+}
+
+static bool enqueue_pending_vk_texture_upload(
+    VkBuffer stage_buf,
+    VkDeviceMemory stage_mem,
+    VkImage img,
+    uint32_t width,
+    uint32_t height
+) {
+    if (g_vk_pending_upload_count == g_vk_pending_upload_cap) {
+        size_t new_cap = (g_vk_pending_upload_cap == 0u) ? 32u : (g_vk_pending_upload_cap * 2u);
+        AwareVkPendingUpload *grown = (AwareVkPendingUpload *)realloc(
+            g_vk_pending_uploads,
+            new_cap * sizeof(AwareVkPendingUpload)
+        );
+        if (grown == NULL) {
+            /* Safe fallback under OOM: submit async immediately and retire on next frame fence. */
+            return submit_vk_async_texture_upload(
+                stage_buf,
+                stage_mem,
+                img,
+                width,
+                height,
+                g_vk_frame_epoch + 1u
+            );
+        }
+        g_vk_pending_uploads = grown;
+        g_vk_pending_upload_cap = new_cap;
+    }
+    AwareVkPendingUpload *u = &g_vk_pending_uploads[g_vk_pending_upload_count++];
+    u->stage_buf = stage_buf;
+    u->stage_mem = stage_mem;
+    u->image = img;
+    u->width = width;
+    u->height = height;
+    return true;
+}
+
+static void flush_pending_vk_texture_uploads(VkCommandBuffer cmd, uint64_t retire_epoch) {
+    for (size_t i = 0u; i < g_vk_pending_upload_count; ++i) {
+        AwareVkPendingUpload *u = &g_vk_pending_uploads[i];
+        record_vk_texture_upload_cmds(cmd, u->stage_buf, u->image, u->width, u->height);
+        AwareVkRetiredResource retired;
+        memset(&retired, 0, sizeof(retired));
+        retired.kind = AWARE_VK_RETIRE_STAGING;
+        retired.retire_epoch = retire_epoch;
+        retired.vbuf = u->stage_buf;
+        retired.vmem = u->stage_mem;
+        enqueue_vk_retired_resource(&retired);
+    }
+    g_vk_pending_upload_count = 0u;
+}
+
+static bool cancel_pending_vk_texture_upload(VkImage img) {
+    for (size_t i = 0u; i < g_vk_pending_upload_count; ++i) {
+        if (g_vk_pending_uploads[i].image == img) {
+            if (g_vk_device != VK_NULL_HANDLE) {
+                if (g_vk_pending_uploads[i].stage_buf != VK_NULL_HANDLE) {
+                    vkDestroyBuffer(g_vk_device, g_vk_pending_uploads[i].stage_buf, NULL);
+                }
+                if (g_vk_pending_uploads[i].stage_mem != VK_NULL_HANDLE) {
+                    vkFreeMemory(g_vk_device, g_vk_pending_uploads[i].stage_mem, NULL);
+                }
+            }
+            size_t last = g_vk_pending_upload_count - 1u;
+            if (i != last) {
+                g_vk_pending_uploads[i] = g_vk_pending_uploads[last];
+            }
+            g_vk_pending_upload_count = last;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void free_pending_vk_texture_uploads(void) {
+    if (g_vk_device != VK_NULL_HANDLE) {
+        for (size_t i = 0u; i < g_vk_pending_upload_count; ++i) {
+            if (g_vk_pending_uploads[i].stage_buf != VK_NULL_HANDLE) {
+                vkDestroyBuffer(g_vk_device, g_vk_pending_uploads[i].stage_buf, NULL);
+            }
+            if (g_vk_pending_uploads[i].stage_mem != VK_NULL_HANDLE) {
+                vkFreeMemory(g_vk_device, g_vk_pending_uploads[i].stage_mem, NULL);
+            }
+        }
+    }
+    free(g_vk_pending_uploads);
+    g_vk_pending_uploads = NULL;
+    g_vk_pending_upload_count = 0u;
+    g_vk_pending_upload_cap = 0u;
 }
 
 static bool recreate_swapchain(void) {
@@ -1973,145 +2251,6 @@ static bool create_vk_texture_from_rgba(
         goto fail;
     }
 
-    VkCommandBufferAllocateInfo cb_info;
-    memset(&cb_info, 0, sizeof(cb_info));
-    cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cb_info.commandPool = g_vk_cmd_pool;
-    cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cb_info.commandBufferCount = 1u;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vr = vkAllocateCommandBuffers(g_vk_device, &cb_info, &cmd);
-    if (vr != VK_SUCCESS) {
-        fprintf(
-            stderr,
-            "aware gfx3d_vk (%s:%d): vkAllocateCommandBuffers(texture upload) failed (VkResult=%d)\n",
-            __FILE__,
-            __LINE__,
-            (int)vr
-        );
-        fflush(stderr);
-        goto fail;
-    }
-
-    VkCommandBufferBeginInfo beg;
-    memset(&beg, 0, sizeof(beg));
-    beg.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beg.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vr = vkBeginCommandBuffer(cmd, &beg);
-    if (vr != VK_SUCCESS) {
-        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
-        goto fail;
-    }
-
-    VkImageMemoryBarrier to_dst;
-    memset(&to_dst, 0, sizeof(to_dst));
-    to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_dst.image = img;
-    to_dst.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    to_dst.subresourceRange.baseMipLevel = 0u;
-    to_dst.subresourceRange.levelCount = 1u;
-    to_dst.subresourceRange.baseArrayLayer = 0u;
-    to_dst.subresourceRange.layerCount = 1u;
-    to_dst.srcAccessMask = 0u;
-    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0u,
-        0u, NULL,
-        0u, NULL,
-        1u, &to_dst
-    );
-
-    VkBufferImageCopy region;
-    memset(&region, 0, sizeof(region));
-    region.bufferOffset = 0u;
-    region.bufferRowLength = 0u;
-    region.bufferImageHeight = 0u;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0u;
-    region.imageSubresource.baseArrayLayer = 0u;
-    region.imageSubresource.layerCount = 1u;
-    region.imageExtent.width = width;
-    region.imageExtent.height = height;
-    region.imageExtent.depth = 1u;
-
-    vkCmdCopyBufferToImage(
-        cmd,
-        stage_buf,
-        img,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        1u,
-        &region
-    );
-
-    VkImageMemoryBarrier to_shader;
-    memset(&to_shader, 0, sizeof(to_shader));
-    to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_shader.image = img;
-    to_shader.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    to_shader.subresourceRange.baseMipLevel = 0u;
-    to_shader.subresourceRange.levelCount = 1u;
-    to_shader.subresourceRange.baseArrayLayer = 0u;
-    to_shader.subresourceRange.layerCount = 1u;
-    to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        0u,
-        0u, NULL,
-        0u, NULL,
-        1u, &to_shader
-    );
-
-    vr = vkEndCommandBuffer(cmd);
-    if (vr != VK_SUCCESS) {
-        vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
-        goto fail;
-    }
-
-    VkSubmitInfo submit;
-    memset(&submit, 0, sizeof(submit));
-    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.commandBufferCount = 1u;
-    submit.pCommandBuffers = &cmd;
-
-    vr = vkQueueSubmit(g_vk_gfx_queue, 1u, &submit, VK_NULL_HANDLE);
-    if (vr == VK_SUCCESS) {
-        vr = vkQueueWaitIdle(g_vk_gfx_queue);
-    }
-    vkFreeCommandBuffers(g_vk_device, g_vk_cmd_pool, 1u, &cmd);
-    if (vr != VK_SUCCESS) {
-        fprintf(
-            stderr,
-            "aware gfx3d_vk (%s:%d): texture upload queue submit failed (VkResult=%d)\n",
-            __FILE__,
-            __LINE__,
-            (int)vr
-        );
-        fflush(stderr);
-        goto fail;
-    }
-
-    vkDestroyBuffer(g_vk_device, stage_buf, NULL);
-    vkFreeMemory(g_vk_device, stage_mem, NULL);
-    stage_buf = VK_NULL_HANDLE;
-    stage_mem = VK_NULL_HANDLE;
-
     VkImageViewCreateInfo iv_info;
     memset(&iv_info, 0, sizeof(iv_info));
     iv_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -2183,6 +2322,29 @@ static bool create_vk_texture_from_rgba(
     wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wds.pImageInfo = &dimg;
     vkUpdateDescriptorSets(g_vk_device, 1u, &wds, 0u, NULL);
+
+    /* Schedule async staging upload with zero vkQueueWaitIdle stalls:
+     * - Out-of-frame: batched into the next begin_frame() command buffer before vkCmdBeginRenderPass.
+     * - Mid-frame (render pass active): submitted async on g_vk_gfx_queue before end_frame() submits
+     *   the frame command buffer; staging buffer & upload cmd retire after this frame's fence completes. */
+    if (!g_vk_in_frame) {
+        if (!enqueue_pending_vk_texture_upload(stage_buf, stage_mem, img, width, height)) {
+            goto fail;
+        }
+    } else {
+        if (!submit_vk_async_texture_upload(
+                stage_buf,
+                stage_mem,
+                img,
+                width,
+                height,
+                g_vk_frame_epoch + 1u
+            )) {
+            goto fail;
+        }
+    }
+    stage_buf = VK_NULL_HANDLE;
+    stage_mem = VK_NULL_HANDLE;
 
     out_slot->active = true;
     out_slot->image = img;
@@ -2659,6 +2821,7 @@ void aware_gfx3d_close(void) {
     if (g_vk_device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(g_vk_device);
     }
+    free_pending_vk_texture_uploads();
     free_vk_retire_queue();
     destroy_all_meshes();
     destroy_all_textures();
@@ -2825,6 +2988,9 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     if (vkBeginCommandBuffer(cmd, &beg_info) != VK_SUCCESS) {
         return;
     }
+
+    /* Record any queued out-of-frame texture staging copies before opening the render pass. */
+    flush_pending_vk_texture_uploads(cmd, g_vk_frame_epoch + 1u);
 
     VkClearValue clears[2];
     memset(clears, 0, sizeof(clears));
@@ -3387,6 +3553,7 @@ void aware_gfx3d_texture_destroy(int64_t handle) {
     if (!slot->active) {
         return;
     }
+    bool was_unsubmitted = cancel_pending_vk_texture_upload(slot->image);
     AwareVkRetiredResource retired;
     memset(&retired, 0, sizeof(retired));
     retired.kind = AWARE_VK_RETIRE_TEXTURE;
@@ -3399,7 +3566,12 @@ void aware_gfx3d_texture_destroy(int64_t handle) {
     if (g_vk_bound_texture == handle) {
         g_vk_bound_texture = 0;
     }
-    enqueue_vk_retired_resource(&retired);
+    if (was_unsubmitted) {
+        /* Never referenced by any submitted command buffer: reclaim immediately with zero GPU wait. */
+        destroy_retired_resource(&retired);
+    } else {
+        enqueue_vk_retired_resource(&retired);
+    }
 }
 
 void aware_gfx3d_bind_texture(int64_t handle) {
