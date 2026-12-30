@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use audit::{audit_project_file, generate_bridge_lock};
+use audit::{audit_project_file_with_options, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
     generate_c_with_files, program_uses_gfx3d, program_uses_sdl3, BuildOptions, Gfx3dBackend,
@@ -99,6 +99,7 @@ enum CompileMode {
     Direct,
     Build,
     Run,
+    Test,
 }
 
 fn main() {
@@ -125,6 +126,10 @@ fn main() {
         }
         "build" => {
             compile_command(&args[1..], CompileMode::Build);
+            return;
+        }
+        "test" => {
+            compile_command(&args[1..], CompileMode::Test);
             return;
         }
         "init" => {
@@ -304,6 +309,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
     let mut show_tokens = false;
     let mut show_ast = false;
     let mut emit_c = false;
+    let mut test_mode = mode == CompileMode::Test;
     let mut target = TargetPlatform::LinuxX86_64;
     let mut gfx3d_backend = Gfx3dBackend::OpenGl;
     let mut gfx3d_explicit = false;
@@ -319,8 +325,8 @@ fn compile_command(args: &[String], mode: CompileMode) {
         None => (args, &[][..]),
     };
     if !forwarded_args.is_empty() {
-        if mode != CompileMode::Run {
-            eprintln!("awarec: '-- <args>' program argument forwarding is only supported with `awarec run`");
+        if !matches!(mode, CompileMode::Run | CompileMode::Test) {
+            eprintln!("awarec: '-- <args>' program argument forwarding is only supported with `awarec run` or `awarec test`");
             print_usage();
             process::exit(1);
         }
@@ -334,6 +340,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
             "--tokens" => show_tokens = true,
             "--ast" => show_ast = true,
             "--emit-c" => emit_c = true,
+            "--test" => test_mode = true,
             "--link-arg" | "--link" => {
                 idx += 1;
                 if idx >= compiler_args.len() {
@@ -445,7 +452,8 @@ fn compile_command(args: &[String], mode: CompileMode) {
         idx += 1;
     }
 
-    let defaulted_to_main = file_path.is_none() && matches!(mode, CompileMode::Run | CompileMode::Build);
+    let defaulted_to_main =
+        file_path.is_none() && matches!(mode, CompileMode::Run | CompileMode::Build | CompileMode::Test);
     let path = match file_path {
         Some(p) => p,
         None if defaulted_to_main => "main.aware".to_string(),
@@ -456,7 +464,11 @@ fn compile_command(args: &[String], mode: CompileMode) {
     };
 
     if defaulted_to_main && !Path::new(&path).is_file() {
-        let sub = if mode == CompileMode::Run { "run" } else { "build" };
+        let sub = match mode {
+            CompileMode::Run => "run",
+            CompileMode::Test => "test",
+            _ => "build",
+        };
         eprintln!(
             "awarec {sub}: could not find './main.aware' in the current directory."
         );
@@ -466,9 +478,13 @@ fn compile_command(args: &[String], mode: CompileMode) {
         process::exit(1);
     }
 
-    if mode == CompileMode::Run && target == TargetPlatform::WindowsX86_64 && !cfg!(windows) {
+    if matches!(mode, CompileMode::Run | CompileMode::Test)
+        && target == TargetPlatform::WindowsX86_64
+        && !cfg!(windows)
+    {
+        let sub = if mode == CompileMode::Test { "test" } else { "run" };
         eprintln!(
-            "awarec run: cannot execute a Windows x86_64 binary directly on Linux; use `awarec build --target windows` instead."
+            "awarec {sub}: cannot execute a Windows x86_64 binary directly on Linux; use `awarec build --target windows` instead."
         );
         process::exit(1);
     }
@@ -508,7 +524,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
     };
 
     // Stage 3: Semantic & AI-Audit Pass
-    let audited = match audit_project_file(Path::new(&path), &program) {
+    let audited = match audit_project_file_with_options(Path::new(&path), &program, test_mode) {
         Ok(audited) => audited,
         Err(errors) => {
             eprintln!(
@@ -541,13 +557,14 @@ fn compile_command(args: &[String], mode: CompileMode) {
     let mut cleanup_temp_bin = false;
     let out_bin = match output_path {
         Some(p) => target.normalize_output_path(p),
-        None if mode == CompileMode::Run => {
+        None if matches!(mode, CompileMode::Run | CompileMode::Test) => {
             cleanup_temp_bin = true;
             let stem = Path::new(&path)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("aware_app");
-            let temp_name = format!("awarec_run_{stem}_{}", process::id());
+            let tag = if mode == CompileMode::Test { "test" } else { "run" };
+            let temp_name = format!("awarec_{tag}_{stem}_{}", process::id());
             target.normalize_output_path(env::temp_dir().join(temp_name))
         }
         None => default_output_path(Path::new(&path), target),
@@ -561,8 +578,9 @@ fn compile_command(args: &[String], mode: CompileMode) {
     };
 
     if !has_main {
-        if mode == CompileMode::Run {
-            eprintln!("awarec run: '{path}' has no 'main' function to execute");
+        if matches!(mode, CompileMode::Run | CompileMode::Test) {
+            let sub = if mode == CompileMode::Test { "test" } else { "run" };
+            eprintln!("awarec {sub}: '{path}' has no 'main' function to execute");
             process::exit(1);
         }
         if let Some(c_path) = &c_out_path {
@@ -761,14 +779,14 @@ fn compile_command(args: &[String], mode: CompileMode) {
             "awarec: auto-selected 3D backend {} (pass --gfx3d=vulkan for Vulkan 1.4)",
             gfx3d_backend.label()
         );
-        if mode == CompileMode::Run {
+        if matches!(mode, CompileMode::Run | CompileMode::Test) {
             eprintln!("{notice}");
         } else {
             println!("{notice}");
         }
     }
 
-    if mode == CompileMode::Run {
+    if matches!(mode, CompileMode::Run | CompileMode::Test) {
         let run_status = process::Command::new(&out_bin).args(&program_args).status();
         if cleanup_temp_bin {
             let _ = fs::remove_file(&out_bin);
@@ -782,8 +800,9 @@ fn compile_command(args: &[String], mode: CompileMode) {
                 return;
             }
             Err(err) => {
+                let sub = if mode == CompileMode::Test { "test" } else { "run" };
                 eprintln!(
-                    "awarec run: failed to execute '{}': {err}",
+                    "awarec {sub}: failed to execute '{}': {err}",
                     out_bin.display()
                 );
                 process::exit(1);
@@ -843,6 +862,7 @@ fn usage_text() -> &'static str {
         "\n",
         "Usage:\n",
         "  awarec run [file.aware] [options...] [-- <program-args...>]\n",
+        "  awarec test [file.aware] [options...] [-- <program-args...>]\n",
         "  awarec build [file.aware] [options...]\n",
         "  awarec <file.aware> [options...]\n",
         "  awarec init [dir] [--force]\n",
@@ -851,6 +871,7 @@ fn usage_text() -> &'static str {
         "  awarec --help | -h\n",
         "\n",
         "Options:\n",
+        "  --test                           Enable swappable test bridge `mock (...)` overrides\n",
         "  --target linux|windows           Target platform (default: linux)\n",
         "  --gfx3d opengl|vulkan            3D backend for os_bridge/gfx3d.aware (default: opengl)\n",
         "  -o <output>                      Output binary path (default: ./<stem>)\n",
@@ -875,6 +896,7 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::audit_project_file;
 
     #[test]
     fn init_and_lock_scaffold_valid_auditable_project() {

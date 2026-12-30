@@ -6,7 +6,7 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 use crate::lexer::{Lexer, Span};
 use crate::parser::{
     ArrayLen, AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl, Item,
-    ParamMode, Parser, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    MockBinding, ParamMode, Parser, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
 };
 
 /// The AI-Audit hard compile error rules enforced in Stage 3.
@@ -424,9 +424,19 @@ pub struct AuditedProject {
 /// Entry point used by `awarec` CLI: locates `bridge.lock` in the project root,
 /// verifies hashes of locked `/os_bridge/` files, resolves multi-file `import`
 /// graphs with cycle detection and Two-Zone isolation, and runs Stage 3 AI-Audit.
+#[cfg(test)]
 pub fn audit_project_file(
     source_path: &Path,
     program: &Program,
+) -> Result<AuditedProject, Vec<AuditError>> {
+    audit_project_file_with_options(source_path, program, false)
+}
+
+/// Entry point used by `awarec` CLI with explicit test-mode toggle (enables `mock (...)` blocks).
+pub fn audit_project_file_with_options(
+    source_path: &Path,
+    program: &Program,
+    test_mode: bool,
 ) -> Result<AuditedProject, Vec<AuditError>> {
     let abs_source = normalize_abs_path(&resolve_abs_path(source_path));
     let project_root = find_project_root(&abs_source);
@@ -617,6 +627,7 @@ pub fn audit_project_file(
         bridge_lock.as_ref(),
         &bridge_modules,
         &imported_fn_meta,
+        test_mode,
     )?;
 
     let fn_source_files: HashMap<String, String> = imported_fn_meta
@@ -1467,6 +1478,27 @@ impl<'a> ModuleRewriter<'a> {
                 body: self.rewrite_block(body, scopes),
                 span: *span,
             },
+            Stmt::Mock {
+                bindings,
+                body,
+                span,
+            } => {
+                let new_bindings = bindings
+                    .iter()
+                    .map(|b| MockBinding {
+                        bridge_fn: b.bridge_fn.clone(),
+                        bridge_span: b.bridge_span,
+                        stub_fn: self.resolve_mock_stub_name(&b.stub_fn, b.stub_span),
+                        stub_span: b.stub_span,
+                        span: b.span,
+                    })
+                    .collect();
+                Stmt::Mock {
+                    bindings: new_bindings,
+                    body: self.rewrite_block(body, scopes),
+                    span: *span,
+                }
+            }
             Stmt::Return { value, span } => Stmt::Return {
                 value: value.as_ref().map(|e| self.rewrite_expr(e, scopes)),
                 span: *span,
@@ -1482,6 +1514,49 @@ impl<'a> ModuleRewriter<'a> {
                 span: *span,
             },
         }
+    }
+
+    fn resolve_mock_stub_name(&mut self, name: &str, span: Span) -> String {
+        if let Some((prefix, sym)) = name.split_once("::") {
+            if let Some(target_abs) = self.current.direct_imports.get(prefix) {
+                if let Some(target) = self.modules.get(target_abs) {
+                    if target.own_fns.contains(sym) {
+                        return mangle_mod_symbol(target.id, &target.stem, sym);
+                    }
+                    self.errors.push(AuditError {
+                        rule: AuditRule::TypeSafety,
+                        file: self.current.rel_path.clone(),
+                        span: Some(span),
+                        message: format!(
+                            "module '{prefix}' ('{}') has no function '{sym}'",
+                            target.rel_path
+                        ),
+                    });
+                    return name.to_string();
+                }
+            }
+            self.errors.push(AuditError {
+                rule: AuditRule::TypeSafety,
+                file: self.current.rel_path.clone(),
+                span: Some(span),
+                message: format!("unknown imported module prefix '{prefix}' in '{name}'"),
+            });
+            return name.to_string();
+        }
+        if self.current.own_fns.contains(name) {
+            return mangle_mod_symbol(self.current.id, &self.current.stem, name);
+        }
+        if let Some((prefix, rel)) = self.unprefixed_hints.get(name) {
+            self.errors.push(AuditError {
+                rule: AuditRule::TypeSafety,
+                file: self.current.rel_path.clone(),
+                span: Some(span),
+                message: format!(
+                    "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
+                ),
+            });
+        }
+        name.to_string()
     }
 
     fn rewrite_expr(&mut self, expr: &Expr, scopes: &[HashSet<String>]) -> Expr {
@@ -1712,7 +1787,7 @@ pub fn audit_in_memory_with_warnings(
     bridge_lock: Option<&BridgeLock>,
     bridge_modules: &[(String, Program)],
 ) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
-    audit_in_memory_with_meta(source_path, program, bridge_lock, bridge_modules, &[])
+    audit_in_memory_with_meta(source_path, program, bridge_lock, bridge_modules, &[], false)
 }
 
 fn audit_in_memory_with_meta(
@@ -1721,6 +1796,7 @@ fn audit_in_memory_with_meta(
     bridge_lock: Option<&BridgeLock>,
     bridge_modules: &[(String, Program)],
     imported_fn_meta: &[ImportedFnMeta],
+    test_mode: bool,
 ) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
     let norm_path = normalize_rel_path(source_path);
     let mut auditor = Auditor::new(
@@ -1729,6 +1805,7 @@ fn audit_in_memory_with_meta(
         bridge_lock,
         bridge_modules,
         imported_fn_meta,
+        test_mode,
     );
     auditor.run();
     if auditor.errors.is_empty() {
@@ -1821,6 +1898,7 @@ struct Auditor<'a> {
     source_path: String,
     current_file: String,
     is_approved_bridge_file: bool,
+    test_mode: bool,
     program: &'a Program,
     bridge_lock: Option<&'a BridgeLock>,
     bridge_modules: &'a [(String, Program)],
@@ -1875,6 +1953,7 @@ impl<'a> Auditor<'a> {
         bridge_lock: Option<&'a BridgeLock>,
         bridge_modules: &'a [(String, Program)],
         imported_meta: &[ImportedFnMeta],
+        test_mode: bool,
     ) -> Self {
         let is_approved_bridge_file = bridge_lock
             .map(|lock| lock.is_locked_file(&source_path))
@@ -2005,6 +2084,7 @@ impl<'a> Auditor<'a> {
             current_file: source_path.clone(),
             source_path,
             is_approved_bridge_file,
+            test_mode,
             program,
             bridge_lock,
             bridge_modules,
@@ -2071,6 +2151,9 @@ impl<'a> Auditor<'a> {
 
         // List<T>, Str<N>, local type inference, and expression type safety
         self.check_list_type_safety();
+
+        // Swappable test bridge `mock (...) { ... }` validation
+        self.check_mock_blocks();
 
         // Scoped temporary memory `brief { ... }` loop & escape analysis
         self.check_brief_rules();
@@ -2394,6 +2477,12 @@ impl<'a> Auditor<'a> {
                 }
             }
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+                self.scan_block_accesses(body, env, reads, writes, calls);
+            }
+            Stmt::Mock { bindings, body, .. } => {
+                for b in bindings {
+                    calls.push((b.stub_fn.clone(), b.stub_span));
+                }
                 self.scan_block_accesses(body, env, reads, writes, calls);
             }
             Stmt::Return { value, .. } => {
@@ -3096,7 +3185,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_try_in_block(fn_name, enclosing_reads, enclosing_writes, body, env);
             }
             Stmt::TryCatch {
@@ -3541,7 +3630,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.verify_try_block_purity(
                     policy,
                     comps_display,
@@ -4038,7 +4127,7 @@ impl<'a> Auditor<'a> {
                 }
                 found
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.block_has_recovery_or_fail(scoped_comps, body, env)
             }
             Stmt::TryCatch {
@@ -4224,7 +4313,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_alive_block(body, env, guarded);
             }
             Stmt::TryCatch {
@@ -5178,7 +5267,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_list_types_block(body, ret_ty, env);
             }
             Stmt::Return { value, span } => {
@@ -6963,7 +7052,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_loop_and_const_in_block(body, loop_depth, locals, env);
             }
             Stmt::Return { value, .. } => {
@@ -7280,7 +7369,7 @@ impl<'a> Auditor<'a> {
                     self.check_perf_warnings_in_block(cb, loop_depth);
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_perf_warnings_in_block(body, loop_depth);
             }
             Stmt::Let { .. }
@@ -7435,7 +7524,7 @@ impl<'a> Auditor<'a> {
                     env.pop_scope();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.scan_parallel_for_block(body, outer_scopes, env);
             }
             Stmt::ParallelFor { var, body, .. } => {
@@ -7536,6 +7625,7 @@ impl<'a> Auditor<'a> {
         match stmt {
             Stmt::Brief { .. } => Some("'brief' arena block"),
             Stmt::Loan { .. } => Some("'loan' heap block"),
+            Stmt::Mock { .. } => Some("'mock' bridge override block"),
             Stmt::TryCatch { .. } => Some("'try' frame"),
             Stmt::Fail { .. } => Some("'fail' statement"),
             Stmt::ParallelFor { .. } => Some("nested 'parallel_for'"),
@@ -7778,6 +7868,14 @@ impl<'a> Auditor<'a> {
                     self.source_path.clone(),
                     Some(*span),
                     "'loan' heap blocks are not allowed inside 'parallel_for'",
+                );
+            }
+            Stmt::Mock { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'mock' bridge override blocks are not allowed inside 'parallel_for'",
                 );
             }
             Stmt::TryCatch { span, .. } => {
@@ -8860,6 +8958,254 @@ impl<'a> Auditor<'a> {
     }
 
     // ------------------------------------------------------------------------
+    // Swappable Test Bridges `mock (bridge_fn => stub_fn, ...) { ... }`
+    // ------------------------------------------------------------------------
+
+    fn check_mock_blocks(&mut self) {
+        let fns: Vec<&FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+
+        for f in fns {
+            let fn_file = self.fn_source_file(&f.name);
+            let env = self.make_type_env(f);
+            self.check_mock_in_block(&f.body, &fn_file, &env);
+        }
+    }
+
+    fn check_mock_in_block(&mut self, block: &Block, fn_file: &str, env: &TypeEnv) {
+        for stmt in &block.stmts {
+            self.check_mock_in_stmt(stmt, fn_file, env);
+        }
+    }
+
+    fn check_mock_in_stmt(&mut self, stmt: &Stmt, fn_file: &str, env: &TypeEnv) {
+        match stmt {
+            Stmt::Mock {
+                bindings,
+                body,
+                span,
+            } => {
+                if !self.test_mode {
+                    self.push_error(
+                        AuditRule::OsBridge,
+                        fn_file.to_string(),
+                        Some(*span),
+                        "'mock (...)' bridge overrides are only allowed in test builds (run with 'awarec test' or pass '--test')",
+                    );
+                }
+                if self.is_approved_bridge_file {
+                    self.push_error(
+                        AuditRule::OsBridge,
+                        fn_file.to_string(),
+                        Some(*span),
+                        "'mock (...)' bridge overrides are forbidden inside /os_bridge/ files",
+                    );
+                }
+
+                let mut seen_bridges: HashSet<&str> = HashSet::new();
+                for b in bindings {
+                    if !seen_bridges.insert(b.bridge_fn.as_str()) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            fn_file.to_string(),
+                            Some(b.bridge_span),
+                            format!(
+                                "duplicate bridge target '{}' in the same 'mock (...)' block",
+                                b.bridge_fn
+                            ),
+                        );
+                        continue;
+                    }
+
+                    let bridge_decl = if self.bridge_exports.contains_key(&b.bridge_fn) {
+                        self.bridge_fn_decls.get(&b.bridge_fn).copied()
+                    } else {
+                        None
+                    };
+                    if bridge_decl.is_none() {
+                        if self.fn_decls.contains_key(&b.bridge_fn) {
+                            self.push_error(
+                                AuditRule::OsBridge,
+                                fn_file.to_string(),
+                                Some(b.bridge_span),
+                                format!(
+                                    "cannot mock core function '{}': 'mock' may only override bridge.lock-approved /os_bridge/ functions",
+                                    self.display_fn_name(&b.bridge_fn)
+                                ),
+                            );
+                        } else {
+                            self.push_error(
+                                AuditRule::OsBridge,
+                                fn_file.to_string(),
+                                Some(b.bridge_span),
+                                format!(
+                                    "cannot mock '{}': function is not an approved /os_bridge/ export listed in bridge.lock",
+                                    b.bridge_fn
+                                ),
+                            );
+                        }
+                    }
+
+                    let stub_disp = self.display_fn_name(&b.stub_fn);
+                    let stub_decl = self.fn_decls.get(&b.stub_fn).copied();
+                    if stub_decl.is_none() {
+                        if self.extern_decls.contains(&b.stub_fn) {
+                            self.push_error(
+                                AuditRule::OsBridge,
+                                fn_file.to_string(),
+                                Some(b.stub_span),
+                                format!(
+                                    "mock stub '{stub_disp}' cannot be a raw extern function"
+                                ),
+                            );
+                        } else if self.bridge_exports.contains_key(&b.stub_fn) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                fn_file.to_string(),
+                                Some(b.stub_span),
+                                format!(
+                                    "mock stub '{stub_disp}' must be a local or imported Aware function, not an /os_bridge/ function"
+                                ),
+                            );
+                        } else {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                fn_file.to_string(),
+                                Some(b.stub_span),
+                                format!("mock stub '{stub_disp}' is not a declared function"),
+                            );
+                        }
+                    }
+
+                    if let (Some(b_decl), Some(s_decl)) = (bridge_decl, stub_decl) {
+                        if b_decl.params.len() != s_decl.params.len() {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                fn_file.to_string(),
+                                Some(b.span),
+                                format!(
+                                    "mock signature mismatch for '{} => {stub_disp}': bridge expects {} parameter(s), stub has {}",
+                                    b.bridge_fn,
+                                    b_decl.params.len(),
+                                    s_decl.params.len()
+                                ),
+                            );
+                        } else {
+                            for (idx, (bp, sp)) in
+                                b_decl.params.iter().zip(s_decl.params.iter()).enumerate()
+                            {
+                                if bp.mode != sp.mode {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        fn_file.to_string(),
+                                        Some(b.span),
+                                        format!(
+                                            "mock signature mismatch for '{} => {stub_disp}': parameter {} ('{}') expects '{}' passing mode, stub uses '{}'",
+                                            b.bridge_fn,
+                                            idx + 1,
+                                            bp.name,
+                                            bp.mode,
+                                            sp.mode
+                                        ),
+                                    );
+                                }
+                                if !env.types_eq(&bp.ty, &sp.ty) {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        fn_file.to_string(),
+                                        Some(b.span),
+                                        format!(
+                                            "mock signature mismatch for '{} => {stub_disp}': parameter {} ('{}') expects type '{}', stub has '{}'",
+                                            b.bridge_fn,
+                                            idx + 1,
+                                            bp.name,
+                                            env.resolve_type(&bp.ty),
+                                            env.resolve_type(&sp.ty)
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+
+                        if !env.types_eq(&b_decl.return_type, &s_decl.return_type) {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                fn_file.to_string(),
+                                Some(b.span),
+                                format!(
+                                    "mock signature mismatch for '{} => {stub_disp}': bridge returns '{}', stub returns '{}'",
+                                    b.bridge_fn,
+                                    env.resolve_type(&b_decl.return_type),
+                                    env.resolve_type(&s_decl.return_type)
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                self.check_mock_in_block(body, fn_file, env);
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_mock_in_block(then_branch, fn_file, env);
+                self.check_mock_in_block(else_branch, fn_file, env);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_mock_in_block(then_branch, fn_file, env);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => self.check_mock_in_block(b, fn_file, env),
+                        ElseBranch::If(nested) => self.check_mock_in_stmt(nested, fn_file, env),
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ParallelFor { body, .. }
+            | Stmt::Brief { body, .. }
+            | Stmt::Loan { body, .. } => {
+                self.check_mock_in_block(body, fn_file, env);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    self.check_mock_in_block(&arm.body, fn_file, env);
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                self.check_mock_in_block(try_block, fn_file, env);
+                if let Some(cb) = catch_block {
+                    self.check_mock_in_block(cb, fn_file, env);
+                }
+            }
+            Stmt::Let { .. }
+            | Stmt::Assign { .. }
+            | Stmt::Return { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Expr { .. } => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Scoped Temporary Memory `brief { ... }`: Loop Requirement & Escape Analysis
     // ------------------------------------------------------------------------
 
@@ -8960,6 +9306,17 @@ impl<'a> Auditor<'a> {
                     ret_ty,
                     brief_depth,
                     loan_depth + 1,
+                    loop_spans,
+                    scopes,
+                    env,
+                );
+            }
+            Stmt::Mock { body, .. } => {
+                self.check_brief_block(
+                    body,
+                    ret_ty,
+                    brief_depth,
+                    loan_depth,
                     loop_spans,
                     scopes,
                     env,
@@ -10330,6 +10687,7 @@ struct LivenessTracker<'a> {
     field_writes: Vec<(String, String, Span)>,
     struct_field_reads: HashSet<(String, String)>,
     struct_field_writes: Vec<(String, String, Span)>,
+    active_mock_reads: Vec<BTreeSet<String>>,
 }
 
 impl<'a> LivenessTracker<'a> {
@@ -10379,6 +10737,7 @@ impl<'a> LivenessTracker<'a> {
             field_writes: Vec::new(),
             struct_field_reads: HashSet::new(),
             struct_field_writes: Vec::new(),
+            active_mock_reads: Vec::new(),
         };
 
         for param in &func.params {
@@ -10933,6 +11292,17 @@ impl<'a> LivenessTracker<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
                 self.analyze_block(body, state);
             }
+            Stmt::Mock { bindings, body, .. } => {
+                let mut stub_reads = BTreeSet::new();
+                for b in bindings {
+                    if let Some(reads) = self.effective_reads.get(&b.stub_fn) {
+                        stub_reads.extend(reads.iter().cloned());
+                    }
+                }
+                self.active_mock_reads.push(stub_reads);
+                self.analyze_block(body, state);
+                self.active_mock_reads.pop();
+            }
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
                     self.analyze_expr(e, state);
@@ -11080,11 +11450,24 @@ impl<'a> LivenessTracker<'a> {
                             }
                         }
                     }
-                    // Any component read by the callee consumes live writes to that component.
+                    // Any component read by the callee (or active mock stubs) consumes live writes to that component.
                     if let Some(read_comps) = self.effective_reads.get(callee_name) {
                         for (k, wids) in &state.live {
                             if let WriteKey::Field(fk) = k {
                                 if read_comps.contains(fk.component()) {
+                                    self.used_writes.extend(wids.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                    if !self.active_mock_reads.is_empty() {
+                        for (k, wids) in &state.live {
+                            if let WriteKey::Field(fk) = k {
+                                if self
+                                    .active_mock_reads
+                                    .iter()
+                                    .any(|set| set.contains(fk.component()))
+                                {
                                     self.used_writes.extend(wids.iter().copied());
                                 }
                             }
@@ -11633,6 +12016,12 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
         }
         Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
             collect_raw_calls_in_block(body, calls)
+        }
+        Stmt::Mock { bindings, body, .. } => {
+            for b in bindings {
+                calls.push((b.stub_fn.clone(), b.stub_span));
+            }
+            collect_raw_calls_in_block(body, calls);
         }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
@@ -15473,6 +15862,177 @@ mod tests {
             audited_rel.imported_files.iter().any(|p| p == "os_bridge/gfx3d.aware"),
             "expected os_bridge/gfx3d.aware in imported_files, got: {:?}",
             audited_rel.imported_files
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_bridge_override_audit_rules_and_signature_checks() {
+        let dir = std::env::temp_dir().join(format!("awarec_mock_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        std::fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // 1. Valid mock in test_mode = true (also validates Rule 1 stub reachability,
+        //    Rule 2 with MockState component, and Rule 3 contract propagation).
+        let ok_src = r#"
+            import "os_bridge/fs.aware";
+
+            comp MockFs {
+                calls: Int,
+            }
+
+            fn fake_read(path: String) -> String r [MockFs] w [MockFs] {
+                MockFs[0].calls = MockFs[0].calls + path.len();
+                return "stubbed";
+            }
+
+            fn prod_loader(p: String) -> Int r [OsFs] w [] {
+                let txt = fs_read(p);
+                return txt.len();
+            }
+
+            fn main() -> Int r [MockFs, OsFs] w [MockFs] {
+                MockFs[0].calls = 1;
+                let mut total = 0;
+                mock (fs_read => fake_read) {
+                    total += prod_loader("abc");
+                }
+                return total + MockFs[0].calls;
+            }
+        "#;
+        let ok_path = dir.join("ok_mock.aware");
+        std::fs::write(&ok_path, ok_src).unwrap();
+        audit_project_file_with_options(&ok_path, &parse(ok_src), true)
+            .expect("valid mock block must pass Stage 3 in test mode");
+
+        // 2. Non-test build rejects `mock (...)` cleanly.
+        let non_test_errs = audit_project_file_with_options(&ok_path, &parse(ok_src), false)
+            .expect_err("mock must be rejected when test_mode is false");
+        assert!(
+            non_test_errs
+                .iter()
+                .any(|e| e.rule == AuditRule::OsBridge && e.message.contains("awarec test")),
+            "expected test-mode error, got: {non_test_errs:?}"
+        );
+
+        // 3. Signature mismatch (wrong parameter type & wrong return type) rejected.
+        let bad_sig_src = r#"
+            import "os_bridge/fs.aware";
+
+            fn wrong_read(path: Int) -> Int r [] w [] {
+                return path + 1;
+            }
+
+            fn main() -> Int r [OsFs] w [] {
+                mock (fs_read => wrong_read) {
+                    let s = fs_read("x");
+                    return s.len();
+                }
+            }
+        "#;
+        let bad_sig_path = dir.join("bad_sig.aware");
+        std::fs::write(&bad_sig_path, bad_sig_src).unwrap();
+        let sig_errs = audit_project_file_with_options(&bad_sig_path, &parse(bad_sig_src), true)
+            .expect_err("mismatched stub signature must fail Stage 3");
+        assert!(
+            sig_errs.iter().any(|e| e.rule == AuditRule::TypeSafety
+                && e.message.contains("expects type 'String', stub has 'Int'")),
+            "expected parameter type mismatch error, got: {sig_errs:?}"
+        );
+        assert!(
+            sig_errs.iter().any(|e| e.rule == AuditRule::TypeSafety
+                && e.message.contains("bridge returns 'String', stub returns 'Int'")),
+            "expected return type mismatch error, got: {sig_errs:?}"
+        );
+
+        // 4. Parameter mode mismatch (`in [Int]` vs `inout [Int]`) rejected.
+        let bad_mode_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn wrong_tex(inout rgba: [Int], w: Int, h: Int) -> Int r [] w [] {
+                rgba[0] = 0;
+                return w + h;
+            }
+
+            fn main() -> Int r [] w [Display] {
+                let px: [Int; 4] = [255, 255, 255, 255];
+                mock (gfx3d_texture_create => wrong_tex) {
+                    return gfx3d_texture_create(px, 1, 1);
+                }
+            }
+        "#;
+        let bad_mode_path = dir.join("bad_mode.aware");
+        std::fs::write(&bad_mode_path, bad_mode_src).unwrap();
+        let mode_errs = audit_project_file_with_options(&bad_mode_path, &parse(bad_mode_src), true)
+            .expect_err("parameter mode mismatch must fail Stage 3");
+        assert!(
+            mode_errs.iter().any(|e| e.rule == AuditRule::TypeSafety
+                && e.message.contains("expects 'in' passing mode, stub uses 'inout'")),
+            "expected parameter mode mismatch error, got: {mode_errs:?}"
+        );
+
+        // 5. Mocking a non-bridge core function rejected.
+        let bad_target_src = r#"
+            fn core_helper(x: Int) -> Int r [] w [] {
+                return x + 1;
+            }
+
+            fn stub_helper(x: Int) -> Int r [] w [] {
+                return x + 2;
+            }
+
+            fn main() -> Int r [] w [] {
+                mock (core_helper => stub_helper) {
+                    return core_helper(5);
+                }
+            }
+        "#;
+        let bad_target_path = dir.join("bad_target.aware");
+        std::fs::write(&bad_target_path, bad_target_src).unwrap();
+        let target_errs =
+            audit_project_file_with_options(&bad_target_path, &parse(bad_target_src), true)
+                .expect_err("mocking a core function must be rejected");
+        assert!(
+            target_errs
+                .iter()
+                .any(|e| e.rule == AuditRule::OsBridge && e.message.contains("cannot mock core function")),
+            "expected core function mock rejection, got: {target_errs:?}"
+        );
+
+        // 6. `mock` inside `parallel_for` rejected.
+        let par_mock_src = r#"
+            import "os_bridge/fs.aware";
+
+            fn fake_exists(path: String) -> Bool r [] w [] {
+                return path.len() > 0;
+            }
+
+            fn main() -> Int r [OsFs] w [] {
+                let mut out: [Int; 4] = [0; 4];
+                parallel_for i in 0..4 {
+                    mock (fs_exists => fake_exists) {
+                        out[i] = i;
+                    }
+                }
+                return out[0];
+            }
+        "#;
+        let par_mock_path = dir.join("par_mock.aware");
+        std::fs::write(&par_mock_path, par_mock_src).unwrap();
+        let par_errs = audit_project_file_with_options(&par_mock_path, &parse(par_mock_src), true)
+            .expect_err("mock inside parallel_for must be rejected");
+        assert!(
+            par_errs
+                .iter()
+                .any(|e| e.message.contains("not allowed inside 'parallel_for'")),
+            "expected parallel_for mock rejection, got: {par_errs:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

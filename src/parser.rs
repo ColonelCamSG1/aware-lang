@@ -194,6 +194,16 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+/// A single `bridge_fn => stub_fn` binding inside a `mock (...) { ... }` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MockBinding {
+    pub bridge_fn: String,
+    pub bridge_span: Span,
+    pub stub_fn: String,
+    pub stub_span: Span,
+    pub span: Span,
+}
+
 /// Built-in fault recovery policies for `try <policy> (CompA, CompB, ...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryPolicy {
@@ -293,6 +303,12 @@ pub enum Stmt {
     },
     /// Scoped runtime-sized heap memory block: `loan { ... }` (auto-freed on exit).
     Loan {
+        body: Block,
+        span: Span,
+    },
+    /// Scoped test-only bridge override block: `mock (bridge_fn => stub_fn, ...) { ... }`.
+    Mock {
+        bindings: Vec<MockBinding>,
         body: Block,
         span: Span,
     },
@@ -1023,6 +1039,7 @@ impl Parser {
             TokenKind::Try => self.parse_try_catch_stmt(),
             TokenKind::Brief => self.parse_brief_stmt(),
             TokenKind::Loan => self.parse_loan_stmt(),
+            TokenKind::Mock => self.parse_mock_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Fail => self.parse_fail_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
@@ -1328,6 +1345,55 @@ impl Parser {
         let body = self.parse_block()?;
         let end_span = body.span;
         Ok(Stmt::Loan {
+            body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_mock_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let start_span = self.expect(&TokenKind::Mock, "expected 'mock'")?.span;
+        self.expect(&TokenKind::LParen, "expected '(' after 'mock'")?;
+        let mut bindings = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+            let (bridge_fn, bridge_span) =
+                self.expect_ident("expected bridge function name in 'mock (...)'")?;
+            self.expect(
+                &TokenKind::FatArrow,
+                "expected '=>' after bridge function name in 'mock (...)'",
+            )?;
+            let (stub_first, stub_start_span) =
+                self.expect_ident("expected stub function name after '=>' in 'mock (...)'")?;
+            let (stub_fn, stub_span) = if self.eat(&TokenKind::ColonColon) {
+                let (member, member_span) =
+                    self.expect_ident("expected function name after '::' in mock stub")?;
+                (
+                    format!("{stub_first}::{member}"),
+                    stub_start_span.merge(member_span),
+                )
+            } else {
+                (stub_first, stub_start_span)
+            };
+            bindings.push(MockBinding {
+                bridge_fn,
+                bridge_span,
+                stub_fn,
+                stub_span,
+                span: bridge_span.merge(stub_span),
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        if bindings.is_empty() {
+            return Err(self.error_here(
+                "expected at least one 'bridge_fn => stub_fn' binding inside 'mock (...)'",
+            ));
+        }
+        self.expect(&TokenKind::RParen, "expected ')' after mock bindings")?;
+        let body = self.parse_block()?;
+        let end_span = body.span;
+        Ok(Stmt::Mock {
+            bindings,
             body,
             span: start_span.merge(end_span),
         })
@@ -2582,5 +2648,46 @@ mod tests {
             }
             _ => panic!("expected Fn"),
         }
+    }
+
+    #[test]
+    fn parses_mock_statement_and_rejects_empty_bindings() {
+        let src = r#"
+            fn main() -> Int r [OsFs] w [] {
+                mock (fs_read => fake_read, fs_exists => stubs::fake_exists,) {
+                    let s = fs_read("cfg.txt");
+                    return s.len();
+                }
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse mock statement with qualified stub");
+        match &prog.items[0] {
+            Item::Fn(f) => match &f.body.stmts[0] {
+                Stmt::Mock { bindings, body, .. } => {
+                    assert_eq!(bindings.len(), 2);
+                    assert_eq!(bindings[0].bridge_fn, "fs_read");
+                    assert_eq!(bindings[0].stub_fn, "fake_read");
+                    assert_eq!(bindings[1].bridge_fn, "fs_exists");
+                    assert_eq!(bindings[1].stub_fn, "stubs::fake_exists");
+                    assert_eq!(body.stmts.len(), 2);
+                }
+                other => panic!("expected Stmt::Mock, got {other:?}"),
+            },
+            _ => panic!("expected Fn"),
+        }
+
+        let empty_src = r#"
+            fn main() -> Int r [] w [] {
+                mock () {
+                    return 0;
+                }
+            }
+        "#;
+        let err = parse_src(empty_src).expect_err("empty mock () must be rejected");
+        assert!(
+            err.message.contains("at least one"),
+            "unexpected error for empty mock: {}",
+            err.message
+        );
     }
 }

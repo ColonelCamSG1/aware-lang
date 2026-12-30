@@ -10,7 +10,8 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 - **Compiler:** `awarec` (implemented in Rust)
 - **CLI Commands:**
   - `awarec run [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles (defaulting to `./main.aware`) to a temporary executable, runs it immediately, forwards any arguments after `--`, and exits with the program's exit code.
-  - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
+  - `awarec test [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles in test mode (enabling scoped `mock (...)` bridge overrides), runs the test executable immediately, forwards any arguments after `--`, and exits with its exit code.
+  - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan] [--test]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
   - `awarec <file.aware> [options...]` — direct compilation syntax (equivalent to `awarec build <file.aware> [options...]`).
   - `awarec init [dir] [--force]` — scaffolds a complete project (`os_bridge/`, `bridge.lock`, `GEMINI.md`, starter `main.aware`, `.gitignore`).
   - `awarec lock [dir]` — regenerates `bridge.lock` with SHA-256 checksums and verified `r`/`w` exports for `os_bridge/*.aware`.
@@ -454,6 +455,42 @@ A backend-agnostic, handle-based hardware Z-buffered 3D graphics interface with 
   ```
   Attempting to read an undeclared component, write to a read-only component, or omit either `r [...]` or `w [...]` on a core function is a **hard compile error**.
 
+### 4.4 Swappable Test Bridges (`mock (...) { ... }`)
+To test application logic deterministically without touching real files, windows, or hardware, test runs (`awarec test` or `--test`) allow scoped `mock` blocks that temporarily swap `bridge.lock`-approved `/os_bridge/` functions for local or imported Aware stub functions:
+
+```aware
+comp FakeFs {
+    reads: Int,
+}
+
+fn stub_fs_read(path: String) -> String r [] w [FakeFs] {
+    FakeFs[0].reads += path.len();
+    return "stubbed_payload";
+}
+
+fn load_config(path: String) -> String r [OsFs] w [] {
+    return fs_read(path); // production code unchanged
+}
+
+fn main() -> Int r [FakeFs, OsFs] w [FakeFs] {
+    FakeFs[0].reads = 0;
+    mock (fs_read => stub_fs_read) {
+        let data = load_config("config.ini");
+        if (data != "stubbed_payload" || FakeFs[0].reads != 10) {
+            return 1;
+        }
+    } // previous handler (NULL / outer mock) is deterministically restored here
+    return 0;
+}
+```
+
+- **Zero Production Overhead:** Normal builds (`awarec run` / `awarec build` without `--test`) reject `mock (...)` at compile time, keep `bridge.lock` unchanged, and emit direct C11 bridge calls with **zero** function-pointer indirection or dispatch checks.
+- **Strict Audit & Signature Enforcement:**
+  - `mock (...)` is only valid in test mode (`awarec test` / `--test`) and is forbidden inside `/os_bridge/` files and `parallel_for` loops.
+  - Each target must be a `bridge.lock`-approved `/os_bridge/` function (core functions cannot be mocked) and each stub must be a declared Aware function (local or `module::stub_fn`) with the **exact** same parameter count, parameter passing modes (`value` / `in` / `inout`), resolved parameter types, and return type.
+  - Rule 1, Rule 2, Rule 3, and Rule 4 stay fully enforced: stub functions count as reachable and propagate their `r`/`w` contracts into the enclosing test function while production functions keep their untouched `r`/`w` signatures.
+- **Deterministic Unwinding:** Exiting a `mock` block normally or early via `return`, `break`, `continue`, or `try` `longjmp` deterministically restores the previous bridge handler (supporting nested `mock` blocks cleanly with zero heap allocations).
+
 ---
 
 ## 5. Error Handling: Multi-Component Policy `try` Blocks
@@ -567,6 +604,7 @@ stmt           := let_stmt
                 | match_stmt
                 | brief_stmt
                 | loan_stmt
+                | mock_stmt
                 | try_stmt
                 | return_stmt
                 | fail_stmt
@@ -584,6 +622,8 @@ match_stmt     := "match" expr "{" match_arm* "}" ;
 match_arm      := IDENT ( "::" IDENT )? ( "::" | "." ) IDENT ( "(" IDENT ")" )? "=>" block ","? ;
 brief_stmt     := "brief" block ;
 loan_stmt      := "loan" block ;
+mock_binding   := IDENT "=>" qualified_ident ;
+mock_stmt      := "mock" "(" mock_binding ( "," mock_binding )* ","? ")" block ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;

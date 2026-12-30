@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -351,6 +351,12 @@ fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
                     .is_some_and(|cb| block_calls_any(cb, symbols))
         }
         Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => block_calls_any(body, symbols),
+        Stmt::Mock { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| symbols.contains(&b.bridge_fn) || symbols.contains(&b.stub_fn))
+                || block_calls_any(body, symbols)
+        }
         Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
         Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Fail { message, .. } => message.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
@@ -877,9 +883,13 @@ struct CGenerator<'a> {
     loop_brief_depth_stack: Vec<usize>,
     active_loan_frames: Vec<String>,
     loop_loan_depth_stack: Vec<usize>,
+    mocked_bridge_fns: HashSet<String>,
+    active_mock_frames: Vec<Vec<(String, String)>>,
+    loop_mock_depth_stack: Vec<usize>,
     try_counter: usize,
     brief_counter: usize,
     loan_counter: usize,
+    mock_counter: usize,
     match_counter: usize,
     for_counter: usize,
     parallel_counter: usize,
@@ -1140,9 +1150,13 @@ impl<'a> CGenerator<'a> {
             loop_brief_depth_stack: Vec::new(),
             active_loan_frames: Vec::new(),
             loop_loan_depth_stack: Vec::new(),
+            mocked_bridge_fns: collect_mocked_bridges_in_program(program),
+            active_mock_frames: Vec::new(),
+            loop_mock_depth_stack: Vec::new(),
             try_counter: 0,
             brief_counter: 0,
             loan_counter: 0,
+            mock_counter: 0,
             match_counter: 0,
             for_counter: 0,
             parallel_counter: 0,
@@ -1177,6 +1191,7 @@ impl<'a> CGenerator<'a> {
             self.emit_parallel_runtime();
         }
         self.emit_fn_prototypes();
+        self.emit_mock_dispatch_slots();
 
         // Emit bridge module functions first (as `static inline` so unused exports
         // never trigger `-Wunused-function`), then core functions (with any outlined
@@ -2738,7 +2753,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
                     self.var_scopes.pop();
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.collect_array_types_in_block(body, seen);
             }
             Stmt::Return { value, .. } => {
@@ -3885,6 +3900,33 @@ static inline void aware_parallel_for(
         self.out.push('\n');
     }
 
+    fn emit_mock_dispatch_slots(&mut self) {
+        if self.mocked_bridge_fns.is_empty() {
+            return;
+        }
+        self.out
+            .push_str("/* === Swappable Test Bridge Dispatch Slots === */\n");
+        let bridge_fns = self.bridge_fns.clone();
+        for f in bridge_fns {
+            if !self.mocked_bridge_fns.contains(&f.name) {
+                continue;
+            }
+            let ret = self.c_type(&f.return_type);
+            let params = self.format_c_params(&f.params);
+            let _ = writeln!(
+                self.out,
+                "typedef {ret} (*AwareMockFn_{})({params});",
+                f.name
+            );
+            let _ = writeln!(
+                self.out,
+                "static AwareMockFn_{} aware_mock_{} = NULL;",
+                f.name, f.name
+            );
+        }
+        self.out.push('\n');
+    }
+
     fn current_source_file_c(&self) -> String {
         if self.current_source_file == self.source_file {
             "AWARE_SOURCE_FILE".to_string()
@@ -3914,6 +3956,8 @@ static inline void aware_parallel_for(
         self.loop_brief_depth_stack.clear();
         self.active_loan_frames.clear();
         self.loop_loan_depth_stack.clear();
+        self.active_mock_frames.clear();
+        self.loop_mock_depth_stack.clear();
         let mut root = HashMap::new();
         for p in &f.params {
             let resolved_pty = self.resolve_type(&p.ty);
@@ -3929,6 +3973,28 @@ static inline void aware_parallel_for(
         self.var_scopes.push(root);
 
         self.indent = 1;
+        if is_bridge && self.mocked_bridge_fns.contains(&f.name) {
+            let call_args = f
+                .params
+                .iter()
+                .map(|p| format!("aware_v_{}", p.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.write_indent();
+            let _ = writeln!(self.out, "if (aware_mock_{} != NULL) {{", f.name);
+            self.indent += 1;
+            self.write_indent();
+            if self.resolve_type(&f.return_type) == Type::Void {
+                let _ = writeln!(self.out, "aware_mock_{}({call_args});", f.name);
+                self.write_indent();
+                self.out.push_str("return;\n");
+            } else {
+                let _ = writeln!(self.out, "return aware_mock_{}({call_args});", f.name);
+            }
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+        }
         for stmt in &f.body.stmts {
             self.emit_stmt(stmt)?;
         }
@@ -4183,7 +4249,10 @@ static inline void aware_parallel_for(
                     .push(self.active_brief_frames.len());
                 self.loop_loan_depth_stack
                     .push(self.active_loan_frames.len());
+                self.loop_mock_depth_stack
+                    .push(self.active_mock_frames.len());
                 self.emit_block(body)?;
+                self.loop_mock_depth_stack.pop();
                 self.loop_loan_depth_stack.pop();
                 self.loop_brief_depth_stack.pop();
                 self.loop_try_depth_stack.pop();
@@ -4215,6 +4284,8 @@ static inline void aware_parallel_for(
                     .push(self.active_brief_frames.len());
                 self.loop_loan_depth_stack
                     .push(self.active_loan_frames.len());
+                self.loop_mock_depth_stack
+                    .push(self.active_mock_frames.len());
                 self.var_scopes.push(HashMap::new());
                 if let Some(top) = self.var_scopes.last_mut() {
                     top.insert(var.clone(), Type::Int);
@@ -4223,6 +4294,7 @@ static inline void aware_parallel_for(
                     self.emit_stmt(s)?;
                 }
                 self.var_scopes.pop();
+                self.loop_mock_depth_stack.pop();
                 self.loop_loan_depth_stack.pop();
                 self.loop_brief_depth_stack.pop();
                 self.loop_try_depth_stack.pop();
@@ -4240,6 +4312,7 @@ static inline void aware_parallel_for(
                 self.emit_parallel_for_stmt(var, start, end, body)?;
             }
             Stmt::Break { .. } => {
+                self.emit_loop_mock_unwind();
                 self.emit_loop_loan_unwind();
                 self.emit_loop_brief_unwind();
                 self.emit_loop_try_unwind();
@@ -4247,6 +4320,7 @@ static inline void aware_parallel_for(
                 self.out.push_str("break;\n");
             }
             Stmt::Continue { .. } => {
+                self.emit_loop_mock_unwind();
                 self.emit_loop_loan_unwind();
                 self.emit_loop_brief_unwind();
                 self.emit_loop_try_unwind();
@@ -4402,6 +4476,16 @@ static inline void aware_parallel_for(
                     }
                 }
 
+                let mut try_mock_bridges: BTreeSet<String> = BTreeSet::new();
+                collect_mocked_bridges_in_block(try_block, &mut try_mock_bridges);
+                for b in &try_mock_bridges {
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "AwareMockFn_{b} aware_try_mock_{frame_id}_{b} = aware_mock_{b};"
+                    );
+                }
+
                 self.write_indent();
                 let _ = writeln!(self.out, "AwareTryFrame {frame_var};");
                 self.write_indent();
@@ -4447,6 +4531,13 @@ static inline void aware_parallel_for(
                 let _ = writeln!(self.out, "aware_brief_depth = {frame_var}.brief_depth;");
                 self.write_indent();
                 let _ = writeln!(self.out, "aware_loan_unwind_to({frame_var}.loan_top);");
+                for b in &try_mock_bridges {
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "aware_mock_{b} = aware_try_mock_{frame_id}_{b};"
+                    );
+                }
 
                 if *policy == TryPolicy::Rollback {
                     for (snap_var, global_var) in &snaps {
@@ -4538,8 +4629,42 @@ static inline void aware_parallel_for(
                 self.write_indent();
                 self.out.push_str("}\n");
             }
+            Stmt::Mock { bindings, body, .. } => {
+                let mock_id = self.mock_counter;
+                self.mock_counter += 1;
+                let mut frame: Vec<(String, String)> = Vec::with_capacity(bindings.len());
+                self.write_indent();
+                let _ = writeln!(self.out, "{{ /* mock */");
+                self.indent += 1;
+                for (idx, b) in bindings.iter().enumerate() {
+                    let saved_var = format!("aware_mock_saved_{mock_id}_{idx}");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "AwareMockFn_{} {saved_var} = aware_mock_{};",
+                        b.bridge_fn, b.bridge_fn
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "aware_mock_{} = aware_fn_{};",
+                        b.bridge_fn, b.stub_fn
+                    );
+                    frame.push((b.bridge_fn.clone(), saved_var));
+                }
+                self.active_mock_frames.push(frame.clone());
+                self.emit_block(body)?;
+                self.active_mock_frames.pop();
+                for (bridge_fn, saved_var) in frame.iter().rev() {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_mock_{bridge_fn} = {saved_var};");
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
             Stmt::Return { value, span } => {
-                // Evaluate return value BEFORE unwinding active try/brief/loan frames & freeing rollback snapshots.
+                // Evaluate return value BEFORE unwinding active mock/try/brief/loan frames & freeing rollback snapshots.
                 let outer_setjmp_frame = self
                     .active_try_frames
                     .iter()
@@ -4548,8 +4673,11 @@ static inline void aware_parallel_for(
                 let outer_brief = self.active_brief_frames.first().cloned();
                 let brief_count = self.active_brief_frames.len();
                 let outer_loan = self.active_loan_frames.first().cloned();
-                let needs_unwind =
-                    outer_setjmp_frame.is_some() || outer_brief.is_some() || outer_loan.is_some();
+                let active_mocks = self.active_mock_frames.clone();
+                let needs_unwind = outer_setjmp_frame.is_some()
+                    || outer_brief.is_some()
+                    || outer_loan.is_some()
+                    || !active_mocks.is_empty();
 
                 let ret_ty_expected = self.current_fn_return_type.clone();
                 if needs_unwind {
@@ -4577,6 +4705,12 @@ static inline void aware_parallel_for(
                         self.indent += 1;
                         self.write_indent();
                         let _ = writeln!(self.out, "{c_ty} aware_ret_tmp = {ret_code};");
+                        for frame in active_mocks.iter().rev() {
+                            for (bridge_fn, saved_var) in frame.iter().rev() {
+                                self.write_indent();
+                                let _ = writeln!(self.out, "aware_mock_{bridge_fn} = {saved_var};");
+                            }
+                        }
                         if let Some(loan_frame) = outer_loan {
                             self.write_indent();
                             let _ = writeln!(
@@ -4608,6 +4742,12 @@ static inline void aware_parallel_for(
                         self.write_indent();
                         self.out.push_str("}\n");
                     } else {
+                        for frame in active_mocks.iter().rev() {
+                            for (bridge_fn, saved_var) in frame.iter().rev() {
+                                self.write_indent();
+                                let _ = writeln!(self.out, "aware_mock_{bridge_fn} = {saved_var};");
+                            }
+                        }
                         if let Some(loan_frame) = outer_loan {
                             self.write_indent();
                             let _ = writeln!(
@@ -5538,6 +5678,20 @@ static inline void aware_parallel_for(
         }
     }
 
+    fn emit_loop_mock_unwind(&mut self) {
+        let base_depth = self.loop_mock_depth_stack.last().copied().unwrap_or(0);
+        if self.active_mock_frames.len() <= base_depth {
+            return;
+        }
+        let frames = self.active_mock_frames[base_depth..].to_vec();
+        for frame in frames.iter().rev() {
+            for (bridge_fn, saved_var) in frame.iter().rev() {
+                self.write_indent();
+                let _ = writeln!(self.out, "aware_mock_{bridge_fn} = {saved_var};");
+            }
+        }
+    }
+
     fn emit_loop_loan_unwind(&mut self) {
         let base_depth = self.loop_loan_depth_stack.last().copied().unwrap_or(0);
         if self.active_loan_frames.len() <= base_depth {
@@ -6024,6 +6178,8 @@ static inline void aware_parallel_for(
         let saved_loop_brief = std::mem::take(&mut self.loop_brief_depth_stack);
         let saved_loan = std::mem::take(&mut self.active_loan_frames);
         let saved_loop_loan = std::mem::take(&mut self.loop_loan_depth_stack);
+        let saved_mock = std::mem::take(&mut self.active_mock_frames);
+        let saved_loop_mock = std::mem::take(&mut self.loop_mock_depth_stack);
 
         let _ = writeln!(self.out, "typedef struct {{");
         if struct_fields.is_empty() {
@@ -6085,6 +6241,8 @@ static inline void aware_parallel_for(
         self.loop_brief_depth_stack = saved_loop_brief;
         self.active_loan_frames = saved_loan;
         self.loop_loan_depth_stack = saved_loop_loan;
+        self.active_mock_frames = saved_mock;
+        self.loop_mock_depth_stack = saved_loop_mock;
 
         emit_res?;
         self.parallel_helpers.push_str(&helper_code);
@@ -6155,7 +6313,8 @@ fn stmt_uses_parallel_for(stmt: &Stmt) -> bool {
         Stmt::While { body, .. }
         | Stmt::ForRange { body, .. }
         | Stmt::Brief { body, .. }
-        | Stmt::Loan { body, .. } => block_uses_parallel_for(body),
+        | Stmt::Loan { body, .. }
+        | Stmt::Mock { body, .. } => block_uses_parallel_for(body),
         Stmt::Match { arms, .. } => arms.iter().any(|a| block_uses_parallel_for(&a.body)),
         Stmt::TryCatch {
             try_block,
@@ -6560,6 +6719,81 @@ fn collect_par_captures_expr(
     }
 }
 
+fn collect_mocked_bridges_in_program(program: &Program) -> HashSet<String> {
+    let mut out = BTreeSet::new();
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            collect_mocked_bridges_in_block(&f.body, &mut out);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn collect_mocked_bridges_in_block(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        collect_mocked_bridges_in_stmt(stmt, out);
+    }
+}
+
+fn collect_mocked_bridges_in_stmt(stmt: &Stmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        Stmt::Mock { bindings, body, .. } => {
+            for b in bindings {
+                out.insert(b.bridge_fn.clone());
+            }
+            collect_mocked_bridges_in_block(body, out);
+        }
+        Stmt::IfAlive {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_mocked_bridges_in_block(then_branch, out);
+            collect_mocked_bridges_in_block(else_branch, out);
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_mocked_bridges_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => collect_mocked_bridges_in_block(b, out),
+                    ElseBranch::If(nested) => collect_mocked_bridges_in_stmt(nested, out),
+                }
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::ForRange { body, .. }
+        | Stmt::ParallelFor { body, .. }
+        | Stmt::Brief { body, .. }
+        | Stmt::Loan { body, .. } => collect_mocked_bridges_in_block(body, out),
+        Stmt::Match { arms, .. } => {
+            for arm in arms {
+                collect_mocked_bridges_in_block(&arm.body, out);
+            }
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_mocked_bridges_in_block(try_block, out);
+            if let Some(cb) = catch_block {
+                collect_mocked_bridges_in_block(cb, out);
+            }
+        }
+        Stmt::Let { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Return { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Fail { .. }
+        | Stmt::Expr { .. } => {}
+    }
+}
+
 fn block_has_fail_stmt(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_fail_stmt)
 }
@@ -6595,7 +6829,9 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
             block_has_fail_stmt(try_block)
                 || catch_block.as_ref().is_some_and(block_has_fail_stmt)
         }
-        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => block_has_fail_stmt(body),
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
+            block_has_fail_stmt(body)
+        }
         Stmt::Let { .. }
         | Stmt::Assign { .. }
         | Stmt::Break { .. }
@@ -6805,7 +7041,7 @@ fn collect_list_types_in_stmt(
                 collect_list_types_in_block(cb, const_int_values, seen, out);
             }
         }
-        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
             collect_list_types_in_block(body, const_int_values, seen, out)
         }
         Stmt::Return { value, .. } => {
@@ -11595,5 +11831,202 @@ mod tests {
                 "expected invalid point light index and shadow bounds diagnostics on stderr, got:\n{stderr}"
             );
         }
+    }
+
+    #[test]
+    fn codegen_swappable_test_bridge_mock_executes_and_unwinds_cleanly() {
+        let dir = env::temp_dir().join(format!("awarec_codegen_mock_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
+        fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
+        fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // 1. Production build without `mock`: verify zero `aware_mock_` indirection in C11.
+        let prod_src = r#"
+            import "os_bridge/fs.aware";
+
+            fn check_path(p: String) -> Bool r [OsFs] w [] {
+                return fs_exists(p);
+            }
+
+            fn main() -> Int r [OsFs] w [] {
+                if (check_path("/nonexistent_aware_path_12345")) {
+                    return 1;
+                }
+                return 0;
+            }
+        "#;
+        let prod_path = dir.join("prod.aware");
+        fs::write(&prod_path, prod_src).unwrap();
+        let prod_tokens = Lexer::new(prod_src).tokenize().unwrap();
+        let prod_prog = Parser::new(prod_tokens).parse_program().unwrap();
+        let prod_audited =
+            crate::audit::audit_project_file_with_options(&prod_path, &prod_prog, false)
+                .expect("production file should audit cleanly");
+        let prod_c = generate_c_with_files(
+            "prod.aware",
+            &prod_audited.fn_source_files,
+            &prod_audited.merged_program,
+            &prod_audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("production codegen should succeed");
+        assert!(
+            prod_c.contains("aware_fn_fs_exists("),
+            "expected direct bridge call in production C11"
+        );
+        assert!(
+            !prod_c.contains("aware_mock_") && !prod_c.contains("AwareMockFn_"),
+            "production C11 must have zero mock dispatch overhead"
+        );
+
+        // 2. Test build with `mock`: verify stubbing, nested restore, early return restore,
+        //    loop break restore, and `try skip` longjmp restore under -Wall -Wextra -Wpedantic -Werror.
+        let test_src = r#"
+            import "os_bridge/fs.aware";
+            import "os_bridge/io.aware";
+
+            comp FakeFs {
+                hits: Int,
+            }
+
+            fn stub_exists_true(path: String) -> Bool r [FakeFs] w [FakeFs] {
+                FakeFs[0].hits = FakeFs[0].hits + path.len();
+                return true;
+            }
+
+            fn stub_exists_false_heavy(path: String) -> Bool r [FakeFs] w [FakeFs] {
+                FakeFs[0].hits = FakeFs[0].hits + path.len() * 10;
+                return false;
+            }
+
+            fn stub_read_ok(path: String) -> String r [FakeFs] w [FakeFs] {
+                FakeFs[0].hits = FakeFs[0].hits + path.len();
+                return "mock_data_42";
+            }
+
+            fn prod_probe(p: String) -> Bool r [OsFs] w [] {
+                return fs_exists(p);
+            }
+
+            fn early_return_under_mock() -> Bool r [FakeFs, OsFs] w [FakeFs] {
+                mock (fs_exists => stub_exists_true) {
+                    return prod_probe("ab");
+                }
+            }
+
+            fn main() -> Int r [FakeFs, OsFs] w [FakeFs, OsConsole] {
+                FakeFs[0].hits = 0;
+
+                // Unmocked call hits real bridge (missing path => false)
+                if (prod_probe("/definitely_missing_aware_mock_test_file")) {
+                    return 1;
+                }
+
+                // Scoped + nested mock
+                mock (fs_exists => stub_exists_true, fs_read => stub_read_ok) {
+                    let a = prod_probe("abcd");
+                    let txt = fs_read("xy");
+                    if (!a || txt != "mock_data_42") {
+                        return 2;
+                    }
+                    mock (fs_exists => stub_exists_false_heavy) {
+                        if (prod_probe("z")) {
+                            return 3;
+                        }
+                    }
+                    // Restored to outer stub_exists_true
+                    if (!prod_probe("p")) {
+                        return 4;
+                    }
+                }
+
+                // Restored to unmocked after scope exit
+                if (prod_probe("/definitely_missing_aware_mock_test_file")) {
+                    return 5;
+                }
+
+                // Early return unwind restores handler
+                if (!early_return_under_mock()) {
+                    return 6;
+                }
+                if (prod_probe("/definitely_missing_aware_mock_test_file")) {
+                    return 7;
+                }
+
+                // Loop break unwind restores handler
+                for i in 0..3 {
+                    mock (fs_exists => stub_exists_true) {
+                        if (i == 0 && prod_probe("k")) {
+                            break;
+                        }
+                    }
+                }
+                if (prod_probe("/definitely_missing_aware_mock_test_file")) {
+                    return 8;
+                }
+
+                // try skip longjmp unwind restores handler
+                try skip (FakeFs) {
+                    mock (fs_exists => stub_exists_true) {
+                        FakeFs[0].hits = FakeFs[0].hits + 1;
+                        fail "abort_inside_mock";
+                    }
+                }
+                if (prod_probe("/definitely_missing_aware_mock_test_file")) {
+                    return 9;
+                }
+
+                os_log("mock_hits", FakeFs[0].hits);
+                return 0;
+            }
+        "#;
+        let test_path = dir.join("test_mock.aware");
+        fs::write(&test_path, test_src).unwrap();
+        let test_tokens = Lexer::new(test_src).tokenize().unwrap();
+        let test_prog = Parser::new(test_tokens).parse_program().unwrap();
+        let test_audited =
+            crate::audit::audit_project_file_with_options(&test_path, &test_prog, true)
+                .expect("test mock program should pass Stage 3 in test mode");
+        let test_c = generate_c_with_files(
+            "test_mock.aware",
+            &test_audited.fn_source_files,
+            &test_audited.merged_program,
+            &test_audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+        )
+        .expect("test mock codegen should succeed");
+
+        let bin_path = dir.join("test_mock_bin");
+        compile_c_to_binary_with_options(
+            &test_c,
+            &bin_path,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &BuildOptions::default(),
+        )
+        .expect("generated mock C11 must compile cleanly under -Wall -Wextra -Wpedantic -Werror");
+
+        let out = Command::new(&bin_path)
+            .output()
+            .expect("failed to execute mock test binary");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "mock test binary exited {:?}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Hits: "abcd"(4) + "xy"(2) + "z"*10(10) + "p"(1) + "ab"(2) + "k"(1) + 1 = 21
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("[aware] mock_hits: 21"),
+            "expected '[aware] mock_hits: 21', got:\n{stdout}"
+        );
     }
 }
