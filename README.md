@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.31.0 Alpha ]
+                       [ v0.32.0 Alpha ]
 
 ---
 
@@ -142,7 +142,8 @@ cd my_app
 # Compile and run ./main.aware immediately
 awarec run
 
-# Run tests with swappable `mock (...)` bridges and `forall (...)` property checks
+# Auto-discover and run all *_test.aware files (or pass a specific file)
+awarec test
 awarec test tests.aware --seed=42
 
 # Compile and run a specific file (forwarding extra args after --)

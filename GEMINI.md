@@ -10,7 +10,7 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 - **Compiler:** `awarec` (implemented in Rust)
 - **CLI Commands:**
   - `awarec run [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles (defaulting to `./main.aware`) to a temporary executable, runs it immediately, forwards any arguments after `--`, and exits with the program's exit code.
-  - `awarec test [file.aware] [--seed=<u64>] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles in test mode (enabling scoped `mock (...)` bridge overrides and `forall (...)` property-based tests), runs the test executable immediately, forwards any arguments after `--`, and exits with its exit code.
+  - `awarec test [file.aware] [--seed=<u64>] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles in test mode (enabling scoped `mock (...)` bridge overrides and `forall (...)` property-based tests), runs immediately, forwards any arguments after `--`, and exits with its status. When `[file.aware]` is omitted, discovers and runs all `*_test.aware` files in the current directory in sorted order (falling back to `./main.aware` if none exist).
   - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan] [--test] [--seed=<u64>]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
   - `awarec <file.aware> [options...]` — direct compilation syntax (equivalent to `awarec build <file.aware> [options...]`).
   - `awarec init [dir] [--force]` — scaffolds a complete project (`os_bridge/`, `std/`, `bridge.lock`, `GEMINI.md`, starter `main.aware`, `.gitignore`).
@@ -305,9 +305,9 @@ import "os_bridge/sdl3.aware";                       // locked Zone 1 OS bridge
 - **Prefix Collision & Cycle Rejection:** Importing two different files with the same filename stem in the same file (e.g., `a/utils.aware` and `b/utils.aware`) or forming a circular import chain is a **hard compile error**. Repeated or diamond imports of the same file are deduplicated automatically.
 - **Caller-Enforced `r`/`w` Ceilings:** Every function inside an imported core file may only declare/use (directly or transitively) `r` and `w` components within the importing ceiling (`r [] w []` by default when omitted). If the same file is imported from multiple sites with different ceilings, Stage 3 enforces the **strictest ceiling** (intersection of all callers' ceilings) so access is never silently widened.
 - **Standard Library (`std/`):** Resolves against the project root (nearest ancestor containing `bridge.lock`) from both the root and nested subdirectories, tree-shakes unused `std/` functions cleanly out of generated C11, and enforces `r`/`w` ceilings on every reachable `std/` function:
-  - `std/str.aware` (`str::`, pure `r [] w []`): `str_len`, `str_eq`, `str_contains`, `str_starts_with`, `str_find`, `str_is_space`, `str_trim`, `str_slice`, `str_split_first`, `str_split_at`, `str_parse_int`, `str_parse_float` with explicit result structs (`StrSliceResult`, `StrSplitResult`, `IntParseResult`, `FloatParseResult`).
+  - `std/str.aware` (`str::`, pure `r [] w []`): `str_len`, `str_eq`, `str_contains`, `str_starts_with`, `str_find`, `str_find_from`, `str_is_space`, `str_trim`, `str_slice`, `str_split_first`, `str_split_at`, `str_parse_int`, `str_parse_float` with explicit result structs (`StrSliceResult`, `StrSplitResult`, `IntParseResult`, `FloatParseResult`).
   - `std/vec.aware` (`vec::`, pure `r [] w []`): zero-heap fixed-capacity stack vectors `IntVec` / `FloatVec` (`VEC_MAX_CAP = 256`) with `vec_int_new`/`vec_float_new`, `push`, `get`, `set`, `pop`, `len`, `cap`, and `clear` (`IntVecResult` / `FloatVecResult`).
-  - `std/fs.aware` (`fs::`, built on locked `os_bridge/fs.aware`): `exists`, `read_text` (`FsReadResult`), `write_text`, and pure line helpers `count_lines`, `next_line`, `line_at` (`FsLineSplit`).
+  - `std/fs.aware` (`fs::`, built on locked `os_bridge/fs.aware`): `exists`, `read_text` (`FsReadResult`), `write_text`, and pure line helpers `count_lines`, `next_line`, `next_line_from` (`FsLineCursor`), `line_at` (`FsLineSplit`).
 
 ### 3.7 Fixed-Size Persistent Strings (`Str<N>`)
 Persistent strings that live in `comp` tables, value `struct`s, fixed arrays (`[Str<32>; 8]`), local bindings, or function parameters/returns use `Str<N>`, where `N` is a positive compile-time integer literal or top-level `Int` `const`:
@@ -470,7 +470,7 @@ comp FakeFs {
     reads: Int,
 }
 
-fn stub_fs_read(path: String) -> String r [] w [FakeFs] {
+fn stub_fs_read(path: String) -> String r [FakeFs] w [FakeFs] {
     FakeFs[0].reads += path.len();
     return "stubbed_payload";
 }

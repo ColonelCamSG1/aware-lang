@@ -14,6 +14,12 @@ struct FsLineSplit {
     rest: String,
 }
 
+struct FsLineCursor {
+    found: Bool,
+    line: String,
+    next_pos: Int,
+}
+
 fn exists(path: String) -> Bool r [OsFs] w [] {
     return fs_exists(path);
 }
@@ -82,6 +88,38 @@ fn next_line(text: String) -> FsLineSplit r [] w [] {
         found: true,
         line: text.slice(0, line_end),
         rest: text.slice(nl + 1, n),
+    };
+}
+
+fn next_line_from(text: String, pos: Int) -> FsLineCursor r [] w [] {
+    let n = text.len();
+    if (pos < 0 || pos >= n) {
+        return FsLineCursor {
+            found: false,
+            line: "",
+            next_pos: n,
+        };
+    }
+    let nl = text.find_from("\n", pos);
+    if (nl < 0) {
+        let mut end = n;
+        if (end > pos && text.byte_at(end - 1) == 13) {
+            end -= 1;
+        }
+        return FsLineCursor {
+            found: true,
+            line: text.slice(pos, end),
+            next_pos: n,
+        };
+    }
+    let mut line_end = nl;
+    if (line_end > pos && text.byte_at(line_end - 1) == 13) {
+        line_end -= 1;
+    }
+    return FsLineCursor {
+        found: true,
+        line: text.slice(pos, line_end),
+        next_pos: nl + 1,
     };
 }
 

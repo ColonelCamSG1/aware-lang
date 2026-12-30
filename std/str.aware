@@ -42,6 +42,13 @@ fn str_find(s: String, sub: String) -> Int r [] w [] {
     return s.find(sub);
 }
 
+fn str_find_from(s: String, sub: String, start: Int) -> Int r [] w [] {
+    if (start < 0 || start > s.len()) {
+        return -1;
+    }
+    return s.find_from(sub, start);
+}
+
 fn str_is_space(b: Int) -> Bool r [] w [] {
     return b == 32 || b == 9 || b == 10 || b == 13;
 }

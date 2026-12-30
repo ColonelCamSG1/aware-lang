@@ -319,6 +319,41 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
     Ok(report)
 }
 
+struct CompileConfig {
+    show_tokens: bool,
+    show_ast: bool,
+    emit_c: bool,
+    test_mode: bool,
+    prop_seed: Option<u64>,
+    target: TargetPlatform,
+    gfx3d_backend: Gfx3dBackend,
+    gfx3d_explicit: bool,
+    output_path: Option<PathBuf>,
+    extra_link_flags: Vec<String>,
+    extra_include_dirs: Vec<PathBuf>,
+    extra_c_sources: Vec<PathBuf>,
+    program_args: Vec<String>,
+}
+
+fn discover_test_files_in_dir(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with("_test.aware") {
+                    found.push(name.to_string());
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 fn compile_command(args: &[String], mode: CompileMode) {
     let mut show_tokens = false;
     let mut show_ast = false;
@@ -497,32 +532,6 @@ fn compile_command(args: &[String], mode: CompileMode) {
         idx += 1;
     }
 
-    let defaulted_to_main =
-        file_path.is_none() && matches!(mode, CompileMode::Run | CompileMode::Build | CompileMode::Test);
-    let path = match file_path {
-        Some(p) => p,
-        None if defaulted_to_main => "main.aware".to_string(),
-        None => {
-            print_usage();
-            process::exit(1);
-        }
-    };
-
-    if defaulted_to_main && !Path::new(&path).is_file() {
-        let sub = match mode {
-            CompileMode::Run => "run",
-            CompileMode::Test => "test",
-            _ => "build",
-        };
-        eprintln!(
-            "awarec {sub}: could not find './main.aware' in the current directory."
-        );
-        eprintln!(
-            "  Pass a file path (`awarec {sub} path/to/app.aware`) or create a starter project with `awarec init`."
-        );
-        process::exit(1);
-    }
-
     if matches!(mode, CompileMode::Run | CompileMode::Test)
         && target == TargetPlatform::WindowsX86_64
         && !cfg!(windows)
@@ -534,11 +543,111 @@ fn compile_command(args: &[String], mode: CompileMode) {
         process::exit(1);
     }
 
-    let source = match fs::read_to_string(&path) {
+    let cfg = CompileConfig {
+        show_tokens,
+        show_ast,
+        emit_c,
+        test_mode,
+        prop_seed,
+        target,
+        gfx3d_backend,
+        gfx3d_explicit,
+        output_path,
+        extra_link_flags,
+        extra_include_dirs,
+        extra_c_sources,
+        program_args,
+    };
+
+    if mode == CompileMode::Test && file_path.is_none() {
+        let discovered = discover_test_files_in_dir(Path::new("."));
+        if !discovered.is_empty() {
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            for test_file in &discovered {
+                println!("running {test_file}...");
+                let code = compile_single_file(test_file, mode, &cfg);
+                if code == 0 {
+                    println!("test {test_file} ... ok");
+                    passed += 1;
+                } else {
+                    eprintln!("test {test_file} ... FAILED (exit {code})");
+                    failed += 1;
+                }
+            }
+            println!(
+                "awarec test: {passed} passed, {failed} failed ({} file(s))",
+                discovered.len()
+            );
+            if failed > 0 {
+                process::exit(1);
+            }
+            return;
+        }
+        if !Path::new("main.aware").is_file() {
+            eprintln!(
+                "awarec test: no '*_test.aware' files or './main.aware' found in the current directory."
+            );
+            eprintln!(
+                "  Create a '*_test.aware' file or pass a file path (`awarec test path/to/file_test.aware`)."
+            );
+            process::exit(1);
+        }
+        let code = compile_single_file("main.aware", mode, &cfg);
+        if code != 0 {
+            process::exit(code);
+        }
+        return;
+    }
+
+    let defaulted_to_main =
+        file_path.is_none() && matches!(mode, CompileMode::Run | CompileMode::Build);
+    let path = match file_path {
+        Some(p) => p,
+        None if defaulted_to_main => "main.aware".to_string(),
+        None => {
+            print_usage();
+            process::exit(1);
+        }
+    };
+
+    if defaulted_to_main && !Path::new(&path).is_file() {
+        let sub = if mode == CompileMode::Run { "run" } else { "build" };
+        eprintln!(
+            "awarec {sub}: could not find './main.aware' in the current directory."
+        );
+        eprintln!(
+            "  Pass a file path (`awarec {sub} path/to/app.aware`) or create a starter project with `awarec init`."
+        );
+        process::exit(1);
+    }
+
+    let code = compile_single_file(&path, mode, &cfg);
+    if code != 0 {
+        process::exit(code);
+    }
+}
+
+fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i32 {
+    let show_tokens = cfg.show_tokens;
+    let show_ast = cfg.show_ast;
+    let emit_c = cfg.emit_c;
+    let test_mode = cfg.test_mode;
+    let prop_seed = cfg.prop_seed;
+    let target = cfg.target;
+    let gfx3d_backend = cfg.gfx3d_backend;
+    let gfx3d_explicit = cfg.gfx3d_explicit;
+    let output_path = cfg.output_path.clone();
+    let extra_link_flags = cfg.extra_link_flags.clone();
+    let mut extra_include_dirs = cfg.extra_include_dirs.clone();
+    let mut extra_c_sources = cfg.extra_c_sources.clone();
+    let program_args = &cfg.program_args;
+
+    let source = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("awarec: failed to read '{path}': {err}");
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -550,14 +659,14 @@ fn compile_command(args: &[String], mode: CompileMode) {
                 &diag::Diagnostic {
                     code: "E0101",
                     message: &err.message,
-                    file: &path,
+                    file: path,
                     span: Some(err.span),
                     help: diag::lex_error_help(&err.message),
                 },
                 Some(&source),
             );
             eprint!("{formatted}");
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -577,26 +686,26 @@ fn compile_command(args: &[String], mode: CompileMode) {
                 &diag::Diagnostic {
                     code: "E0201",
                     message: &err.message,
-                    file: &path,
+                    file: path,
                     span: Some(err.span),
                     help: diag::parse_error_help(&err.message),
                 },
                 Some(&source),
             );
             eprint!("{formatted}");
-            process::exit(1);
+            return 1;
         }
     };
 
     // Stage 3: Semantic & AI-Audit Pass
-    let audited = match audit_project_file_with_options(Path::new(&path), &program, test_mode) {
+    let audited = match audit_project_file_with_options(Path::new(path), &program, test_mode) {
         Ok(audited) => audited,
         Err(errors) => {
-            let proj_root = find_project_root_for(Path::new(&path));
+            let proj_root = find_project_root_for(Path::new(path));
             for err in &errors {
                 let err_src = diag::load_source_for_file(
                     &err.file,
-                    &path,
+                    path,
                     &source,
                     proj_root.as_deref(),
                 );
@@ -616,7 +725,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
                 "awarec: compilation aborted due to {} error(s)",
                 errors.len()
             );
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -641,7 +750,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
         Some(p) => target.normalize_output_path(p),
         None if matches!(mode, CompileMode::Run | CompileMode::Test) => {
             cleanup_temp_bin = true;
-            let stem = Path::new(&path)
+            let stem = Path::new(path)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("aware_app");
@@ -649,7 +758,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
             let temp_name = format!("awarec_{tag}_{stem}_{}", process::id());
             target.normalize_output_path(env::temp_dir().join(temp_name))
         }
-        None => default_output_path(Path::new(&path), target),
+        None => default_output_path(Path::new(path), target),
     };
     let c_out_path = if emit_c {
         let mut p = out_bin.clone();
@@ -663,27 +772,26 @@ fn compile_command(args: &[String], mode: CompileMode) {
         if matches!(mode, CompileMode::Run | CompileMode::Test) {
             let sub = if mode == CompileMode::Test { "test" } else { "run" };
             eprintln!("awarec {sub}: '{path}' has no 'main' function to execute");
-            process::exit(1);
+            return 1;
         }
         if let Some(c_path) = &c_out_path {
-            let c_source =
-                match generate_c_with_options(
-                    &path,
-                    &audited.fn_source_files,
-                    &audited.merged_program,
-                    &audited.bridge_modules,
-                    target,
-                    prop_seed,
-                ) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        eprintln!("awarec: {err}");
-                        process::exit(1);
-                    }
-                };
+            let c_source = match generate_c_with_options(
+                path,
+                &audited.fn_source_files,
+                &audited.merged_program,
+                &audited.bridge_modules,
+                target,
+                prop_seed,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("awarec: {err}");
+                    return 1;
+                }
+            };
             if let Err(err) = fs::write(c_path, c_source) {
                 eprintln!("awarec: failed to write '{}': {err}", c_path.display());
-                process::exit(1);
+                return 1;
             }
         }
         println!(
@@ -695,11 +803,11 @@ fn compile_command(args: &[String], mode: CompileMode) {
         if let Some(c_path) = &c_out_path {
             println!("  Stage 4 (Codegen):  emitted '{}'", c_path.display());
         }
-        return;
+        return 0;
     }
 
     let c_source = match generate_c_with_options(
-        &path,
+        path,
         &audited.fn_source_files,
         &audited.merged_program,
         &audited.bridge_modules,
@@ -709,7 +817,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("awarec: {err}");
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -785,7 +893,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
                     "awarec: failed to prepare embedded gfx3d bridge in '{}': {err}",
                     tmp_dir.display()
                 );
-                process::exit(1);
+                return 1;
             }
             if need_fallback_backend {
                 let (h_name, h_src, c_src) = match gfx3d_backend {
@@ -805,7 +913,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
                 if let Err(err) = fs::write(&h_path, h_src).and_then(|_| fs::write(&c_path, c_src)) {
                     let _ = fs::remove_dir_all(&tmp_dir);
                     eprintln!("awarec: failed to write embedded {bridge_file}: {err}");
-                    process::exit(1);
+                    return 1;
                 }
                 extra_c_sources.push(c_path);
             }
@@ -818,7 +926,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
                 if let Err(err) = res {
                     let _ = fs::remove_dir_all(&tmp_dir);
                     eprintln!("awarec: failed to write embedded gfx3d_glb_loader.c: {err}");
-                    process::exit(1);
+                    return 1;
                 }
                 extra_c_sources.push(glb_c);
             }
@@ -854,7 +962,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
         Ok(cc) => cc,
         Err(err) => {
             eprintln!("awarec: {err}");
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -871,25 +979,19 @@ fn compile_command(args: &[String], mode: CompileMode) {
     }
 
     if matches!(mode, CompileMode::Run | CompileMode::Test) {
-        let run_status = process::Command::new(&out_bin).args(&program_args).status();
+        let run_status = process::Command::new(&out_bin).args(program_args).status();
         if cleanup_temp_bin {
             let _ = fs::remove_file(&out_bin);
         }
         match run_status {
-            Ok(status) => {
-                let code = status.code().unwrap_or(1);
-                if code != 0 {
-                    process::exit(code);
-                }
-                return;
-            }
+            Ok(status) => return status.code().unwrap_or(1),
             Err(err) => {
                 let sub = if mode == CompileMode::Test { "test" } else { "run" };
                 eprintln!(
                     "awarec {sub}: failed to execute '{}': {err}",
                     out_bin.display()
                 );
-                process::exit(1);
+                return 1;
             }
         }
     }
@@ -934,6 +1036,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
             dll_dir.join("SDL3.dll").display()
         );
     }
+    0
 }
 
 fn usage_text() -> &'static str {
@@ -1119,5 +1222,21 @@ mod tests {
         assert!(has_version_flag(&["--version".to_string()]));
         assert!(has_version_flag(&["-V".to_string()]));
         assert!(!has_version_flag(&["test.aware".to_string()]));
+    }
+
+    #[test]
+    fn discover_test_files_in_dir_returns_sorted_matches() {
+        let dir = env::temp_dir().join(format!("awarec_discover_test_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dir_test.aware")).unwrap();
+        fs::write(dir.join("zeta_test.aware"), "").unwrap();
+        fs::write(dir.join("alpha_test.aware"), "").unwrap();
+        fs::write(dir.join("main.aware"), "").unwrap();
+        fs::write(dir.join("notes.txt"), "").unwrap();
+
+        let found = discover_test_files_in_dir(&dir);
+        assert_eq!(found, vec!["alpha_test.aware", "zeta_test.aware"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

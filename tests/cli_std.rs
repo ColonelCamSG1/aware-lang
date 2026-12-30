@@ -29,6 +29,25 @@ fn cli_std_modules_work_with_mock_forall_ceilings_and_nested_subdir_imports() {
                 assert(str::str_starts_with("std/str", "std/"));
                 assert(str::str_find("abc_def", "def") == 4);
                 assert(str::str_find("abc", "z") == -1);
+                assert(str::str_find_from("ab_ab_ab", "ab", 0) == 0);
+                assert(str::str_find_from("ab_ab_ab", "ab", 1) == 3);
+                assert(str::str_find_from("ab_ab_ab", "ab", 4) == 6);
+                assert(str::str_find_from("ab_ab_ab", "ab", 7) == -1);
+                assert(str::str_find_from("ab_ab_ab", "ab", 8) == -1);
+                assert(str::str_find_from("ab_ab_ab", "ab", -1) == -1);
+                assert(str::str_find_from("ab_ab_ab", "ab", 99) == -1);
+                // O(n) forward scan loop using str_find_from
+                let mut scan_pos = 0;
+                let mut scan_hits = 0;
+                while (scan_pos >= 0) {
+                    let hit = str::str_find_from("x,y,z,w", ",", scan_pos);
+                    if (hit < 0) {
+                        break;
+                    }
+                    scan_hits += 1;
+                    scan_pos = hit + 1;
+                }
+                assert(scan_hits == 3);
                 assert(str::str_is_space(32) && str::str_is_space(9) && !str::str_is_space(65));
 
                 assert(str::str_eq(str::str_trim("  \t hello \r\n "), "hello"));
@@ -280,6 +299,51 @@ fn cli_std_modules_work_with_mock_forall_ceilings_and_nested_subdir_imports() {
                     assert(at1.found && str::str_eq(at1.line, "beta=20") && str::str_eq(at1.rest, "gamma=30"));
                     let at_oob = fs::line_at(got.content, 5);
                     assert(!at_oob.found && str::str_eq(at_oob.line, "") && str::str_eq(at_oob.rest, ""));
+
+                    // Index-based cursor `next_line_from`: empty, single line, LF, CRLF, trailing newline, O(n) brief loop
+                    let emp = fs::next_line_from("", 0);
+                    assert(!emp.found && str::str_eq(emp.line, "") && emp.next_pos == 0);
+                    let neg_p = fs::next_line_from("hi", -1);
+                    assert(!neg_p.found && str::str_eq(neg_p.line, "") && neg_p.next_pos == 2);
+
+                    let solo = fs::next_line_from("single_line", 0);
+                    assert(solo.found && str::str_eq(solo.line, "single_line") && solo.next_pos == 11);
+                    let solo_end = fs::next_line_from("single_line", solo.next_pos);
+                    assert(!solo_end.found && str::str_eq(solo_end.line, "") && solo_end.next_pos == 11);
+
+                    // LF + trailing newline
+                    let lf_text = "one\ntwo\n";
+                    let lf0 = fs::next_line_from(lf_text, 0);
+                    assert(lf0.found && str::str_eq(lf0.line, "one") && lf0.next_pos == 4);
+                    let lf1 = fs::next_line_from(lf_text, lf0.next_pos);
+                    assert(lf1.found && str::str_eq(lf1.line, "two") && lf1.next_pos == 8);
+                    let lf2 = fs::next_line_from(lf_text, lf1.next_pos);
+                    assert(!lf2.found && str::str_eq(lf2.line, "") && lf2.next_pos == 8);
+
+                    // CRLF + empty lines inside a brief loop (O(n) scratch usage)
+                    let crlf_text = "first\r\n\r\nthird\r\n";
+                    let mut cursor = 0;
+                    let mut seen_lines = 0;
+                    let mut total_chars = 0;
+                    while (cursor < crlf_text.len()) {
+                        brief {
+                            let cur = fs::next_line_from(crlf_text, cursor);
+                            if (!cur.found) {
+                                break;
+                            }
+                            if (seen_lines == 0) {
+                                assert(str::str_eq(cur.line, "first"));
+                            } else if (seen_lines == 1) {
+                                assert(str::str_eq(cur.line, ""));
+                            } else if (seen_lines == 2) {
+                                assert(str::str_eq(cur.line, "third"));
+                            }
+                            total_chars += cur.line.len();
+                            seen_lines += 1;
+                            cursor = cur.next_pos;
+                        }
+                    }
+                    assert(seen_lines == 3 && total_chars == 10);
 
                     let wrote = fs::write_text("out.txt", "saved");
                     assert(wrote && MockDisk[0].writes == 12);
