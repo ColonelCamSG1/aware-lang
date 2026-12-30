@@ -497,5 +497,46 @@ fn cli_std_modules_work_with_mock_forall_ceilings_and_nested_subdir_imports() {
     let lock_after = fs::read_to_string(dir.join("bridge.lock")).unwrap();
     assert_eq!(lock_before, lock_after);
 
+    // 6. v0.34.0 E2E: StrVec with only vec_str_len (no vec_str_get), brief outer assign, and nested `for _ in 0..N`
+    let v034_test = dir.join("test_v034_ergonomics.aware");
+    fs::write(
+        &v034_test,
+        r#"
+            import "std/vec.aware";
+
+            fn main() -> Int r [] w [] {
+                let mut sv = vec::vec_str_new(4);
+                assert(vec::vec_str_push(sv, "target_a"));
+                let mut computed = 0;
+                brief {
+                    let tag = "hit_" + int_to_str(vec::vec_str_len(sv));
+                    computed = tag.len();
+                }
+                assert(computed == 5);
+
+                let mut ticks = 0;
+                for _ in 0..5 {
+                    for _ in 0..3 {
+                        ticks += 1;
+                    }
+                }
+                assert(ticks == 15);
+                return 0;
+            }
+        "#,
+    )
+    .unwrap();
+    let v034_out = Command::new(bin)
+        .args(["test", "test_v034_ergonomics.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run test_v034_ergonomics.aware");
+    assert!(
+        v034_out.status.success(),
+        "`awarec test test_v034_ergonomics.aware` failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&v034_out.stdout),
+        String::from_utf8_lossy(&v034_out.stderr)
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

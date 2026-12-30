@@ -5,10 +5,10 @@
 #   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]
 
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
-file os_bridge/gfx3d.aware sha256=4e0f6be0e01cb74cdfd9fef1935554dc32c2e5c195e3bf7173e45bcbd672bea8
+file os_bridge/gfx3d.aware sha256=d3f4e229e59e585a795459f9e145a85af1d691d9c8edcdb572c5b974fd779069
 file os_bridge/io.aware sha256=1768d2a28cebc058aaae8304ae693826fdca2bfd514c1435909f1c04113974f0
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
-file os_bridge/sdl3.aware sha256=0a75eb5cc9356ef9a511a2c9f3ad0ee08b9763076fae127a9b60cf7d307d9033
+file os_bridge/sdl3.aware sha256=77e450cedde1cc6f68275b7346ab8ac6b040a20406d64cdbb00290bb50196640
 
 export audio_beep from os_bridge/sdl3.aware r=[] w=[Audio]
 export audio_play_wav from os_bridge/sdl3.aware r=[] w=[Audio]
@@ -77,9 +77,12 @@ export gfx3d_time_ticks_us from os_bridge/gfx3d.aware r=[Time] w=[]
 export gfx3d_version_string from os_bridge/gfx3d.aware r=[Display] w=[]
 export input_key_down from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_down from os_bridge/sdl3.aware r=[Input] w=[]
+export input_mouse_dx from os_bridge/sdl3.aware r=[Input] w=[]
+export input_mouse_dy from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_x from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_y from os_bridge/sdl3.aware r=[Input] w=[]
 export input_poll from os_bridge/sdl3.aware r=[Input] w=[]
+export input_set_relative_mouse from os_bridge/sdl3.aware r=[] w=[Input]
 export os_log from os_bridge/io.aware r=[] w=[OsConsole]
 export os_println from os_bridge/io.aware r=[] w=[OsConsole]
 export proc_exec from os_bridge/proc.aware r=[] w=[OsProc]

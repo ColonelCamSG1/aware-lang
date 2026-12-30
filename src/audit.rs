@@ -645,7 +645,7 @@ pub fn audit_project_file_with_options(
         return Err(loader.errors);
     }
 
-    let (merged_items, imported_fn_meta) = loader.rewrite_and_merge();
+    let (merged_items, imported_fn_meta, std_struct_names) = loader.rewrite_and_merge();
     if !loader.errors.is_empty() {
         return Err(loader.errors);
     }
@@ -659,6 +659,7 @@ pub fn audit_project_file_with_options(
         bridge_lock.as_ref(),
         &bridge_modules,
         &imported_fn_meta,
+        &std_struct_names,
         test_mode,
     )?;
 
@@ -1052,9 +1053,10 @@ impl<'a> ModuleLoader<'a> {
         self.load_order.push(abs_path.to_path_buf());
     }
 
-    fn rewrite_and_merge(&mut self) -> (Vec<Item>, Vec<ImportedFnMeta>) {
+    fn rewrite_and_merge(&mut self) -> (Vec<Item>, Vec<ImportedFnMeta>, HashSet<String>) {
         let mut merged_items = Vec::new();
         let mut imported_fn_meta = Vec::new();
+        let mut std_struct_names = HashSet::new();
 
         // Collect all global ECS component names across all loaded modules.
         let mut global_comps: HashSet<String> = HashSet::new();
@@ -1169,6 +1171,9 @@ impl<'a> ModuleLoader<'a> {
                     Item::Struct(s) => {
                         let mut ns = s.clone();
                         ns.name = mangle_mod_symbol(m.id, &m.stem, &s.name);
+                        if !m.is_entry && is_under_std(&m.rel_path) {
+                            std_struct_names.insert(ns.name.clone());
+                        }
                         for f in &mut ns.fields {
                             f.ty = rewriter.rewrite_type(&f.ty, f.span);
                         }
@@ -1221,7 +1226,7 @@ impl<'a> ModuleLoader<'a> {
             }
         }
 
-        (merged_items, imported_fn_meta)
+        (merged_items, imported_fn_meta, std_struct_names)
     }
 }
 
@@ -1892,8 +1897,17 @@ pub fn audit_in_memory_with_warnings(
     bridge_lock: Option<&BridgeLock>,
     bridge_modules: &[(String, Program)],
 ) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
-    audit_in_memory_with_meta(source_path, program, bridge_lock, bridge_modules, &[], false)
-        .map(|(warnings, _)| warnings)
+    let empty_std_structs = HashSet::new();
+    audit_in_memory_with_meta(
+        source_path,
+        program,
+        bridge_lock,
+        bridge_modules,
+        &[],
+        &empty_std_structs,
+        false,
+    )
+    .map(|(warnings, _)| warnings)
 }
 
 fn audit_in_memory_with_meta(
@@ -1902,6 +1916,7 @@ fn audit_in_memory_with_meta(
     bridge_lock: Option<&BridgeLock>,
     bridge_modules: &[(String, Program)],
     imported_fn_meta: &[ImportedFnMeta],
+    std_struct_names: &HashSet<String>,
     test_mode: bool,
 ) -> Result<(Vec<AuditWarning>, HashSet<String>), Vec<AuditError>> {
     let norm_path = normalize_rel_path(source_path);
@@ -1911,6 +1926,7 @@ fn audit_in_memory_with_meta(
         bridge_lock,
         bridge_modules,
         imported_fn_meta,
+        std_struct_names.clone(),
         test_mode,
     );
     auditor.run();
@@ -2037,6 +2053,7 @@ struct Auditor<'a> {
     bridge_fn_decls: HashMap<String, &'a FnDecl>,
     bridge_exports: HashMap<String, BridgeExport>,
     imported_fn_meta: HashMap<String, ImportedFnMeta>,
+    std_struct_names: HashSet<String>,
 
     /// Per-function direct reads/writes and calls collected during analysis.
     direct_reads: HashMap<String, Vec<(String, Span)>>,
@@ -2069,6 +2086,7 @@ impl<'a> Auditor<'a> {
         bridge_lock: Option<&'a BridgeLock>,
         bridge_modules: &'a [(String, Program)],
         imported_meta: &[ImportedFnMeta],
+        std_struct_names: HashSet<String>,
         test_mode: bool,
     ) -> Self {
         let is_approved_bridge_file = bridge_lock
@@ -2225,6 +2243,7 @@ impl<'a> Auditor<'a> {
                 .iter()
                 .map(|m| (m.mangled_name.clone(), m.clone()))
                 .collect(),
+            std_struct_names,
             direct_reads: HashMap::new(),
             direct_writes: HashMap::new(),
             direct_calls: HashMap::new(),
@@ -5343,7 +5362,9 @@ impl<'a> Auditor<'a> {
                     }
                 }
                 env.push_scope();
-                env.insert(var.clone(), Type::Int);
+                if !(matches!(stmt, Stmt::ForRange { .. }) && var == "_") {
+                    env.insert(var.clone(), Type::Int);
+                }
                 for s in &body.stmts {
                     self.check_list_types_stmt(s, ret_ty, env);
                 }
@@ -6829,11 +6850,15 @@ impl<'a> Auditor<'a> {
         }
 
         // Program-wide unread struct fields (initialized/written in reachable code, never read anywhere).
+        // Imported `std/` library structs (e.g., `StrVec.data`) are exempt so callers that only use a
+        // subset of a std type's API do not get spurious unread-field errors; all user-defined structs
+        // remain strictly checked.
         let mut reported_struct_fields: HashSet<(String, String)> = HashSet::new();
         for (sname, field, span, file) in &self.global_struct_field_writes.clone() {
-            if !self
-                .global_struct_field_reads
-                .contains(&(sname.clone(), field.clone()))
+            if !self.std_struct_names.contains(sname)
+                && !self
+                    .global_struct_field_reads
+                    .contains(&(sname.clone(), field.clone()))
                 && !intra_dead_field_spans.contains(span)
                 && reported_struct_fields.insert((sname.clone(), field.clone()))
             {
@@ -7230,19 +7255,24 @@ impl<'a> Auditor<'a> {
             } => {
                 self.check_ref_calls_in_expr(start, locals, env);
                 self.check_ref_calls_in_expr(end, locals, env);
+                let is_wildcard = matches!(stmt, Stmt::ForRange { .. }) && var == "_";
                 let mut scope = HashMap::new();
-                scope.insert(
-                    var.clone(),
-                    LocalBinding {
-                        mutable: false,
-                        is_param: false,
-                        param_mode: ParamMode::Value,
-                        ty: Some(Type::Int),
-                    },
-                );
+                if !is_wildcard {
+                    scope.insert(
+                        var.clone(),
+                        LocalBinding {
+                            mutable: false,
+                            is_param: false,
+                            param_mode: ParamMode::Value,
+                            ty: Some(Type::Int),
+                        },
+                    );
+                }
                 locals.push(scope);
                 env.push_scope();
-                env.insert(var.clone(), Type::Int);
+                if !is_wildcard {
+                    env.insert(var.clone(), Type::Int);
+                }
                 for s in &body.stmts {
                     self.check_loop_and_const_in_stmt(s, loop_depth + 1, locals, env);
                 }
@@ -7788,9 +7818,15 @@ impl<'a> Auditor<'a> {
                 self.scan_parallel_for_block(body, outer_scopes, env);
             }
             Stmt::ForRange { var, body, .. } => {
-                outer_scopes.push(HashSet::from([var.clone()]));
+                if var == "_" {
+                    outer_scopes.push(HashSet::new());
+                } else {
+                    outer_scopes.push(HashSet::from([var.clone()]));
+                }
                 env.push_scope();
-                env.insert(var.clone(), Type::Int);
+                if var != "_" {
+                    env.insert(var.clone(), Type::Int);
+                }
                 for s in &body.stmts {
                     self.scan_parallel_for_stmt(s, outer_scopes, env);
                 }
@@ -9755,7 +9791,9 @@ impl<'a> Auditor<'a> {
             }
             Stmt::ForRange { var, body, .. } | Stmt::ParallelFor { var, body, .. } => {
                 env.push_scope();
-                env.insert(var.clone(), Type::Int);
+                if !(matches!(stmt, Stmt::ForRange { .. }) && var == "_") {
+                    env.insert(var.clone(), Type::Int);
+                }
                 for s in &body.stmts {
                     self.check_forall_in_stmt(s, fn_file, env, inside_forall);
                 }
@@ -10167,18 +10205,25 @@ impl<'a> Auditor<'a> {
             } => {
                 self.check_brief_expr(start, brief_depth, loan_depth, loop_spans, scopes, env);
                 self.check_brief_expr(end, brief_depth, loan_depth, loop_spans, scopes, env);
+                let is_wildcard = matches!(stmt, Stmt::ForRange { .. }) && var == "_";
                 loop_spans.push(*span);
-                scopes.push(HashMap::from([(
-                    var.clone(),
-                    BriefVarInfo {
-                        brief_decl_depth: brief_depth,
-                        brief_taint: None,
-                        loan_decl_depth: loan_depth,
-                        loan_taint: None,
-                    },
-                )]));
+                let mut loop_scope = HashMap::new();
+                if !is_wildcard {
+                    loop_scope.insert(
+                        var.clone(),
+                        BriefVarInfo {
+                            brief_decl_depth: brief_depth,
+                            brief_taint: None,
+                            loan_decl_depth: loan_depth,
+                            loan_taint: None,
+                        },
+                    );
+                }
+                scopes.push(loop_scope);
                 env.push_scope();
-                env.insert(var.clone(), Type::Int);
+                if !is_wildcard {
+                    env.insert(var.clone(), Type::Int);
+                }
                 for s in &body.stmts {
                     self.check_brief_stmt(
                         s,
@@ -11775,15 +11820,18 @@ impl<'a> LivenessTracker<'a> {
                 self.analyze_expr(start, state);
                 self.analyze_expr(end, state);
                 let mut loop_entry = state.clone();
+                let is_wildcard = matches!(stmt, Stmt::ForRange { .. }) && var == "_";
                 self.var_scopes.push(HashMap::new());
                 self.type_env.push_scope();
-                let vid = self.alloc_var(var.clone(), false, *var_span);
-                if let Some(top) = self.var_scopes.last_mut() {
-                    top.insert(var.clone(), vid);
-                }
-                self.type_env.insert(var.clone(), Type::Int);
-                if var.starts_with('_') {
-                    self.ever_read_vars.insert(vid);
+                if !is_wildcard {
+                    let vid = self.alloc_var(var.clone(), false, *var_span);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(var.clone(), vid);
+                    }
+                    self.type_env.insert(var.clone(), Type::Int);
+                    if var.starts_with('_') {
+                        self.ever_read_vars.insert(vid);
+                    }
                 }
                 for _ in 0..2 {
                     let mut body_state = loop_entry.clone();
@@ -11933,7 +11981,41 @@ impl<'a> LivenessTracker<'a> {
                     *state = merged;
                 }
             }
-            Stmt::Brief { body, .. } | Stmt::Loan { body, .. } => {
+            Stmt::Brief { body, .. } => {
+                let pre_brief_live = state.live.clone();
+                self.analyze_block(body, state);
+                // Because Aware requires an initializer on every `let mut` declaration and
+                // `brief { ... }` introduces a lexical scope, initializing `let mut x = init;`
+                // and assigning `x` inside `brief { ... }` is not a dead-end write of the
+                // placeholder initializer (the assignment inside `brief` itself remains fully
+                // tracked for liveness and dead-end checks).
+                if !state.diverged {
+                    for (key, pre_wids) in &pre_brief_live {
+                        if !matches!(key, WriteKey::Local(_) | WriteKey::StructField(_, _)) {
+                            continue;
+                        }
+                        let all_placeholder_inits = !pre_wids.is_empty()
+                            && pre_wids.iter().all(|wid| {
+                                matches!(
+                                    self.writes[wid.0].origin,
+                                    WriteOrigin::LocalInit { .. }
+                                        | WriteOrigin::StructFieldInit { .. }
+                                )
+                            });
+                        if all_placeholder_inits {
+                            let overwritten_in_brief =
+                                state.live.get(key).is_some_and(|post_wids| {
+                                    !post_wids.is_empty()
+                                        && pre_wids.iter().all(|w| !post_wids.contains(w))
+                                });
+                            if overwritten_in_brief {
+                                self.used_writes.extend(pre_wids.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Loan { body, .. } => {
                 self.analyze_block(body, state);
             }
             Stmt::Mock { bindings, body, .. } => {
@@ -16897,6 +16979,227 @@ mod tests {
                 .iter()
                 .any(|e| e.message.contains("not allowed inside 'parallel_for'")),
             "expected parallel_for forall rejection, got: {par_errs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn narrow_rule2_std_struct_brief_assign_and_wildcard_for_loops() {
+        let dir = std::env::temp_dir().join(format!("awarec_v034_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        std::fs::create_dir_all(dir.join("std")).unwrap();
+        std::fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+        std::fs::write(dir.join("std/vec.aware"), include_str!("../std/vec.aware")).unwrap();
+
+        // 1a. Using `vec::vec_str_len` without `vec::vec_str_get` does NOT trigger E0302 on StrVec.data
+        let std_len_only = r#"
+            import "std/vec.aware";
+
+            fn main() -> Int r [] w [] {
+                let mut sv = vec::vec_str_new(4);
+                if (!vec::vec_str_push(sv, "alpha")) {
+                    return 1;
+                }
+                return vec::vec_str_len(sv) - 1;
+            }
+        "#;
+        let p1 = dir.join("std_len_only.aware");
+        std::fs::write(&p1, std_len_only).unwrap();
+        audit_project_file(&p1, &parse(std_len_only))
+            .expect("imported std/ struct fields must not trigger spurious unread-field E0302");
+
+        // 1b. Unread field on a user-defined struct STILL triggers E0302
+        let user_unread_field = r#"
+            struct UserBox {
+                used: Int,
+                dead_field: Int,
+            }
+
+            fn make_box(v: Int) -> UserBox r [] w [] {
+                return UserBox { used: v, dead_field: v + 1 };
+            }
+
+            fn main() -> Int r [] w [] {
+                let b = make_box(5);
+                return b.used;
+            }
+        "#;
+        let p2 = dir.join("user_unread_field.aware");
+        std::fs::write(&p2, user_unread_field).unwrap();
+        let errs2 = audit_project_file(&p2, &parse(user_unread_field))
+            .expect_err("unread field on user-defined struct must still trigger E0302");
+        assert!(
+            errs2.iter().any(|e| e.rule == AuditRule::UnreadOrDeadWrite
+                && e.message.contains("UserBox.dead_field")),
+            "expected UserBox.dead_field unread error, got: {errs2:?}"
+        );
+
+        // 2a. `let mut x = 0; brief { x = 42; }` passes E0302
+        let brief_ok = r#"
+            fn main() -> Int r [] w [] {
+                let mut x = 0;
+                brief {
+                    let s = "hello" + "_world";
+                    x = s.len();
+                }
+                return x;
+            }
+        "#;
+        let p3 = dir.join("brief_ok.aware");
+        std::fs::write(&p3, brief_ok).unwrap();
+        audit_project_file(&p3, &parse(brief_ok))
+            .expect("let mut placeholder assigned inside brief must pass Rule 2");
+
+        // 2b. Genuine dead-end overwrite outside brief STILL triggers E0302
+        let dead_outside = r#"
+            fn main() -> Int r [] w [] {
+                let mut x = 0;
+                x = 42;
+                return x;
+            }
+        "#;
+        let p4 = dir.join("dead_outside.aware");
+        std::fs::write(&p4, dead_outside).unwrap();
+        let errs4 = audit_project_file(&p4, &parse(dead_outside))
+            .expect_err("genuine dead-end overwrite outside brief must still trigger E0302");
+        assert!(
+            errs4.iter().any(|e| e.rule == AuditRule::UnreadOrDeadWrite
+                && e.message.contains("dead-end write to variable 'x'")),
+            "expected dead-end write error on x, got: {errs4:?}"
+        );
+
+        // 2c. Double overwrite inside brief STILL triggers E0302 on the discarded write
+        let dead_inside_brief = r#"
+            fn main() -> Int r [] w [] {
+                let mut x = 0;
+                brief {
+                    x = 1;
+                    x = 2;
+                }
+                return x;
+            }
+        "#;
+        let p5 = dir.join("dead_inside_brief.aware");
+        std::fs::write(&p5, dead_inside_brief).unwrap();
+        let errs5 = audit_project_file(&p5, &parse(dead_inside_brief))
+            .expect_err("dead-end write inside brief must still trigger E0302");
+        assert!(
+            errs5.iter().any(|e| e.rule == AuditRule::UnreadOrDeadWrite
+                && e.message.contains("dead-end write to variable 'x'")),
+            "expected dead-end write error inside brief, got: {errs5:?}"
+        );
+
+        // 3a. `for _ in 0..5` (including nested) passes Rule 2 cleanly
+        let for_wild_ok = r#"
+            fn main() -> Int r [] w [] {
+                let mut total = 0;
+                for _ in 0..5 {
+                    for _ in 0..2 {
+                        total += 1;
+                    }
+                }
+                return total;
+            }
+        "#;
+        let p6 = dir.join("for_wild_ok.aware");
+        std::fs::write(&p6, for_wild_ok).unwrap();
+        audit_project_file(&p6, &parse(for_wild_ok))
+            .expect("wildcard `for _ in 0..N` must pass Rule 2");
+
+        // 3b. Unused named loop variable `for i in 0..5` STILL triggers Rule 2
+        let for_named_unused = r#"
+            fn main() -> Int r [] w [] {
+                let mut total = 0;
+                for i in 0..5 {
+                    total += 1;
+                }
+                return total;
+            }
+        "#;
+        let p7 = dir.join("for_named_unused.aware");
+        std::fs::write(&p7, for_named_unused).unwrap();
+        let errs7 = audit_project_file(&p7, &parse(for_named_unused))
+            .expect_err("unused named loop variable `i` must still trigger Rule 2");
+        assert!(
+            errs7.iter().any(|e| e.rule == AuditRule::UnreadOrDeadWrite
+                && e.message.contains("unread variable 'i'")),
+            "expected unread variable 'i' error, got: {errs7:?}"
+        );
+
+        // 4. `KEY_*` constants in both `os_bridge/sdl3.aware` and `os_bridge/gfx3d.aware` audit cleanly
+        let sdl_keys_src = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [] w [] {
+                let sum = KEY_W + KEY_A + KEY_S + KEY_D + KEY_Q + KEY_E + KEY_R
+                    + KEY_UP + KEY_DOWN + KEY_LEFT + KEY_RIGHT + KEY_SPACE + KEY_ESC;
+                return sum;
+            }
+        "#;
+        let p8 = dir.join("sdl_keys.aware");
+        std::fs::write(&p8, sdl_keys_src).unwrap();
+        audit_project_file(&p8, &parse(sdl_keys_src))
+            .expect("KEY_* constants in os_bridge/sdl3.aware must audit cleanly");
+
+        let gfx3d_keys_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [] w [] {
+                return KEY_R + KEY_ESC + KEY_ESCAPE;
+            }
+        "#;
+        let p9 = dir.join("gfx3d_keys.aware");
+        std::fs::write(&p9, gfx3d_keys_src).unwrap();
+        audit_project_file(&p9, &parse(gfx3d_keys_src))
+            .expect("KEY_R and KEY_ESC constants in os_bridge/gfx3d.aware must audit cleanly");
+
+        // 5. SDL3 relative mouse mode enforces `w [Input]` and deltas enforce `r [Input]`
+        let rel_mouse_ok = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [Input] w [Input] {
+                let captured = input_set_relative_mouse(true);
+                let quit = input_poll();
+                let dx = input_mouse_dx();
+                let dy = input_mouse_dy();
+                let released = input_set_relative_mouse(false);
+                if (captured && released && quit == 0 && dx == 0.0 && dy == 0.0) {
+                    return 0;
+                }
+                return 1;
+            }
+        "#;
+        let p10 = dir.join("rel_mouse_ok.aware");
+        std::fs::write(&p10, rel_mouse_ok).unwrap();
+        audit_project_file(&p10, &parse(rel_mouse_ok))
+            .expect("relative mouse APIs must pass Stage 3 with r [Input] w [Input]");
+
+        let rel_mouse_missing_w = r#"
+            import "os_bridge/sdl3.aware";
+
+            fn main() -> Int r [Input] w [] {
+                if (input_set_relative_mouse(true)) {
+                    return 0;
+                }
+                return 1;
+            }
+        "#;
+        let p11 = dir.join("rel_mouse_bad.aware");
+        std::fs::write(&p11, rel_mouse_missing_w).unwrap();
+        let errs11 = audit_project_file(&p11, &parse(rel_mouse_missing_w))
+            .expect_err("input_set_relative_mouse without w [Input] must fail Stage 3");
+        assert!(
+            errs11
+                .iter()
+                .any(|e| e.rule == AuditRule::OsBridge || e.rule == AuditRule::ReadsWritesContract),
+            "expected contract/bridge error for missing w [Input], got: {errs11:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

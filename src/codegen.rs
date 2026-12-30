@@ -4470,11 +4470,17 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                 let for_id = self.for_counter;
                 self.for_counter += 1;
                 let end_var = format!("aware_for_end_{for_id}");
+                let is_wildcard = var == "_";
+                let c_loop_var = if is_wildcard {
+                    format!("aware_for_ign_{for_id}")
+                } else {
+                    format!("aware_v_{var}")
+                };
 
                 self.write_indent();
                 let _ = writeln!(
                     self.out,
-                    "for (int64_t aware_v_{var} = ({start_code}), {end_var} = ({end_code}); aware_v_{var} < {end_var}; ++aware_v_{var}) {{"
+                    "for (int64_t {c_loop_var} = ({start_code}), {end_var} = ({end_code}); {c_loop_var} < {end_var}; ++{c_loop_var}) {{"
                 );
                 self.indent += 1;
                 self.loop_try_depth_stack.push(self.active_try_frames.len());
@@ -4485,8 +4491,10 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                 self.loop_mock_depth_stack
                     .push(self.active_mock_frames.len());
                 self.var_scopes.push(HashMap::new());
-                if let Some(top) = self.var_scopes.last_mut() {
-                    top.insert(var.clone(), Type::Int);
+                if !is_wildcard {
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(var.clone(), Type::Int);
+                    }
                 }
                 for s in &body.stmts {
                     self.emit_stmt(s)?;
@@ -7967,7 +7975,11 @@ fn collect_par_captures_stmt(
                 captured,
                 mutated,
             );
-            inner_scopes.push(HashSet::from([var.clone()]));
+            if var == "_" {
+                inner_scopes.push(HashSet::new());
+            } else {
+                inner_scopes.push(HashSet::from([var.clone()]));
+            }
             for s in &body.stmts {
                 collect_par_captures_stmt(
                     s,
@@ -8156,7 +8168,11 @@ fn collect_par_captures_stmt(
                 captured,
                 mutated,
             );
-            inner_scopes.push(HashSet::from([var.clone()]));
+            if var == "_" {
+                inner_scopes.push(HashSet::new());
+            } else {
+                inner_scopes.push(HashSet::from([var.clone()]));
+            }
             for s in &body.stmts {
                 collect_par_captures_stmt(
                     s,

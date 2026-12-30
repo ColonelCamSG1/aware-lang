@@ -5,6 +5,7 @@
 #ifndef AWARE_SDL3_BRIDGE_H
 #define AWARE_SDL3_BRIDGE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -95,12 +96,15 @@ void aware_sdl_display_draw_text(
 void aware_sdl_display_present(void);
 void aware_sdl_display_close(void);
 
-/* Input (r [Input]) */
+/* Input (r [Input] / w [Input]) */
 int64_t aware_sdl_input_poll(void);
 int64_t aware_sdl_input_key_down(int64_t scancode);
 int64_t aware_sdl_input_mouse_x(void);
 int64_t aware_sdl_input_mouse_y(void);
 int64_t aware_sdl_input_mouse_down(int64_t button);
+bool aware_sdl_input_set_relative_mouse(bool enabled);
+double aware_sdl_input_mouse_dx(void);
+double aware_sdl_input_mouse_dy(void);
 
 /* Audio (w [Audio]) */
 int64_t aware_sdl_audio_beep(int64_t freq, int64_t duration_ms);

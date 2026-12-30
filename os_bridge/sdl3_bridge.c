@@ -51,6 +51,8 @@ static bool g_headless_uncapped = false;
 static SDL_BlendMode g_blend_mode = SDL_BLENDMODE_NONE;
 static float g_mouse_x = 0.0f;
 static float g_mouse_y = 0.0f;
+static double g_mouse_dx = 0.0;
+static double g_mouse_dy = 0.0;
 static SDL_MouseButtonFlags g_mouse_buttons = 0u;
 
 static Uint64 g_last_delta_ns = 0u;
@@ -198,6 +200,8 @@ int64_t aware_sdl_display_open(AwareString title, int64_t width, int64_t height)
     g_line_run_count = 0;
     g_line_batch_mode = SDL_BLENDMODE_NONE;
     g_quit_requested = false;
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
     g_last_delta_ns = SDL_GetTicksNS();
     g_has_delta_stamp = false;
     return 1;
@@ -572,10 +576,13 @@ void aware_sdl_display_close(void) {
         g_renderer = NULL;
     }
     if (g_window != NULL) {
+        SDL_SetWindowRelativeMouseMode(g_window, false);
         SDL_DestroyWindow(g_window);
         g_window = NULL;
     }
     g_quit_requested = false;
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
     g_vsync_enabled = false;
     g_headless_uncapped = false;
     g_blend_mode = SDL_BLENDMODE_NONE;
@@ -589,13 +596,18 @@ void aware_sdl_display_close(void) {
     SDL_Quit();
 }
 
-/* === Input (r [Input]) === */
+/* === Input (r [Input] / w [Input]) === */
 
 int64_t aware_sdl_input_poll(void) {
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             g_quit_requested = true;
+        } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+            g_mouse_dx += (double)ev.motion.xrel;
+            g_mouse_dy += (double)ev.motion.yrel;
         }
     }
     g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
@@ -627,6 +639,32 @@ int64_t aware_sdl_input_mouse_down(int64_t button) {
     }
     g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
     return (g_mouse_buttons & SDL_BUTTON_MASK((int)button)) != 0u ? 1 : 0;
+}
+
+bool aware_sdl_input_set_relative_mouse(bool enabled) {
+    if (g_window == NULL) {
+        return false;
+    }
+    bool ok = SDL_SetWindowRelativeMouseMode(g_window, enabled);
+    if (!ok) {
+        fprintf(
+            stderr,
+            "aware sdl3: SDL_SetWindowRelativeMouseMode failed: %s\n",
+            SDL_GetError()
+        );
+        return false;
+    }
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
+    return true;
+}
+
+double aware_sdl_input_mouse_dx(void) {
+    return g_mouse_dx;
+}
+
+double aware_sdl_input_mouse_dy(void) {
+    return g_mouse_dy;
 }
 
 /* === Audio (w [Audio]) === */

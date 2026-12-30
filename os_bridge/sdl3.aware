@@ -2,6 +2,34 @@
 // Backed by os_bridge/sdl3_bridge.c and linked against -lSDL3.
 // Every function enforces explicit Aware r/w contracts pinned in bridge.lock.
 
+// --- Named SDL3 Scancode Constants (for input_key_down) ---
+const KEY_W: Int = 26;
+const KEY_A: Int = 4;
+const KEY_S: Int = 22;
+const KEY_D: Int = 7;
+const KEY_Q: Int = 20;
+const KEY_E: Int = 8;
+const KEY_R: Int = 21;
+const KEY_SPACE: Int = 44;
+const KEY_ESCAPE: Int = 41;
+const KEY_ESC: Int = 41;
+const KEY_ENTER: Int = 40;
+const KEY_UP: Int = 82;
+const KEY_DOWN: Int = 81;
+const KEY_LEFT: Int = 80;
+const KEY_RIGHT: Int = 79;
+const KEY_LSHIFT: Int = 225;
+const KEY_1: Int = 30;
+const KEY_2: Int = 31;
+const KEY_3: Int = 32;
+const KEY_4: Int = 33;
+const KEY_5: Int = 34;
+const KEY_6: Int = 35;
+const KEY_7: Int = 36;
+const KEY_8: Int = 37;
+const KEY_9: Int = 38;
+const KEY_0: Int = 39;
+
 // --- Raw C-FFI bindings (implemented in os_bridge/sdl3_bridge.c) ---
 extern fn aware_sdl_display_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
 extern fn aware_sdl_display_clear(red: Int, green: Int, blue: Int) -> Void r [] w [Display];
@@ -86,6 +114,9 @@ extern fn aware_sdl_input_key_down(scancode: Int) -> Int r [Input] w [];
 extern fn aware_sdl_input_mouse_x() -> Int r [Input] w [];
 extern fn aware_sdl_input_mouse_y() -> Int r [Input] w [];
 extern fn aware_sdl_input_mouse_down(button: Int) -> Int r [Input] w [];
+extern fn aware_sdl_input_set_relative_mouse(enabled: Bool) -> Bool r [] w [Input];
+extern fn aware_sdl_input_mouse_dx() -> Float r [Input] w [];
+extern fn aware_sdl_input_mouse_dy() -> Float r [Input] w [];
 
 extern fn aware_sdl_audio_beep(freq: Int, duration_ms: Int) -> Int r [] w [Audio];
 extern fn aware_sdl_audio_play_wav(path: String) -> Int r [] w [Audio];
@@ -226,7 +257,7 @@ fn display_close() -> Void r [] w [Display] {
     aware_sdl_display_close();
 }
 
-// --- Keyboard & Mouse Input (r [Input]) ---
+// --- Keyboard & Mouse Input (r [Input] / w [Input]) ---
 
 fn input_poll() -> Int r [Input] w [] {
     let quit: Int = aware_sdl_input_poll();
@@ -251,6 +282,21 @@ fn input_mouse_y() -> Int r [Input] w [] {
 fn input_mouse_down(button: Int) -> Int r [Input] w [] {
     let down: Int = aware_sdl_input_mouse_down(button);
     return down;
+}
+
+fn input_set_relative_mouse(enabled: Bool) -> Bool r [] w [Input] {
+    let ok: Bool = aware_sdl_input_set_relative_mouse(enabled);
+    return ok;
+}
+
+fn input_mouse_dx() -> Float r [Input] w [] {
+    let dx: Float = aware_sdl_input_mouse_dx();
+    return dx;
+}
+
+fn input_mouse_dy() -> Float r [Input] w [] {
+    let dy: Float = aware_sdl_input_mouse_dy();
+    return dy;
 }
 
 // --- Audio (w [Audio]) ---
