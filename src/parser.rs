@@ -204,6 +204,14 @@ pub struct MockBinding {
     pub span: Span,
 }
 
+/// A single generated parameter `name: Type` inside a `forall (...) { ... }` property block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForallParam {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
 /// Built-in fault recovery policies for `try <policy> (CompA, CompB, ...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryPolicy {
@@ -309,6 +317,15 @@ pub enum Stmt {
     /// Scoped test-only bridge override block: `mock (bridge_fn => stub_fn, ...) { ... }`.
     Mock {
         bindings: Vec<MockBinding>,
+        body: Block,
+        span: Span,
+    },
+    /// Scoped test-only property-based test block with deterministic PRNG & shrinking:
+    /// `forall (x: Int, y: Float, b: Bool) [runs = N] [seed = S] { ... }`.
+    Forall {
+        params: Vec<ForallParam>,
+        runs: Option<u64>,
+        seed: Option<u64>,
         body: Block,
         span: Span,
     },
@@ -1040,6 +1057,7 @@ impl Parser {
             TokenKind::Brief => self.parse_brief_stmt(),
             TokenKind::Loan => self.parse_loan_stmt(),
             TokenKind::Mock => self.parse_mock_stmt(),
+            TokenKind::Forall => self.parse_forall_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Fail => self.parse_fail_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
@@ -1394,6 +1412,98 @@ impl Parser {
         let end_span = body.span;
         Ok(Stmt::Mock {
             bindings,
+            body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_forall_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let start_span = self.expect(&TokenKind::Forall, "expected 'forall'")?.span;
+        self.expect(&TokenKind::LParen, "expected '(' after 'forall'")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+            let (name, name_span) =
+                self.expect_ident("expected parameter name inside 'forall (...)'")?;
+            self.expect(
+                &TokenKind::Colon,
+                "expected ':' and type after parameter name in 'forall (...)'",
+            )?;
+            let (ty, ty_span) = self.parse_type()?;
+            params.push(ForallParam {
+                name,
+                ty,
+                span: name_span.merge(ty_span),
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        if params.is_empty() {
+            return Err(self.error_here(
+                "expected at least one 'name: Type' parameter inside 'forall (...)'",
+            ));
+        }
+        self.expect(&TokenKind::RParen, "expected ')' after forall parameters")?;
+
+        let mut runs: Option<u64> = None;
+        let mut seed: Option<u64> = None;
+        while !self.check(&TokenKind::LBrace) && !self.is_at_end() {
+            let (opt_name, _) =
+                self.expect_ident("expected 'runs', 'seed', or '{' after 'forall (...)'")?;
+            self.expect(
+                &TokenKind::Eq,
+                &format!("expected '=' after '{opt_name}' in 'forall' header"),
+            )?;
+            let val = match self.peek_kind() {
+                TokenKind::IntLit(v) => {
+                    let v = *v;
+                    self.advance();
+                    v
+                }
+                _ => {
+                    return Err(self.error_here(&format!(
+                        "expected non-negative integer literal after '{opt_name} =' in 'forall'"
+                    )));
+                }
+            };
+            match opt_name.as_str() {
+                "runs" => {
+                    if runs.is_some() {
+                        return Err(self.error_here("duplicate 'runs' option in 'forall' header"));
+                    }
+                    if val < 1 {
+                        return Err(
+                            self.error_here("forall 'runs' must be a positive integer (>= 1)")
+                        );
+                    }
+                    runs = Some(val as u64);
+                }
+                "seed" => {
+                    if seed.is_some() {
+                        return Err(self.error_here("duplicate 'seed' option in 'forall' header"));
+                    }
+                    if val < 0 {
+                        return Err(
+                            self.error_here("forall 'seed' must be a non-negative integer")
+                        );
+                    }
+                    seed = Some(val as u64);
+                }
+                other => {
+                    return Err(self.error_here(&format!(
+                        "unknown 'forall' option '{other}' (expected 'runs' or 'seed')"
+                    )));
+                }
+            }
+            self.eat(&TokenKind::Comma);
+        }
+
+        let body = self.parse_block()?;
+        let end_span = body.span;
+        Ok(Stmt::Forall {
+            params,
+            runs,
+            seed,
             body,
             span: start_span.merge(end_span),
         })
@@ -2688,6 +2798,72 @@ mod tests {
             err.message.contains("at least one"),
             "unexpected error for empty mock: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn parses_forall_statement_with_options_and_rejects_invalid_headers() {
+        let src = r#"
+            fn main() -> Int r [] w [] {
+                forall (x: Int, y: Float, b: Bool) runs = 250, seed = 42 {
+                    if (b) {
+                        return x == x && y == y;
+                    }
+                    return true;
+                }
+                forall (n: Int) {
+                    return n == n;
+                }
+                return 0;
+            }
+        "#;
+        let prog = parse_src(src).expect("should parse forall statements");
+        match &prog.items[0] {
+            Item::Fn(f) => {
+                match &f.body.stmts[0] {
+                    Stmt::Forall {
+                        params,
+                        runs,
+                        seed,
+                        body,
+                        ..
+                    } => {
+                        assert_eq!(params.len(), 3);
+                        assert_eq!(params[0].name, "x");
+                        assert_eq!(params[0].ty, Type::Int);
+                        assert_eq!(params[1].name, "y");
+                        assert_eq!(params[1].ty, Type::Float);
+                        assert_eq!(params[2].name, "b");
+                        assert_eq!(params[2].ty, Type::Bool);
+                        assert_eq!(*runs, Some(250));
+                        assert_eq!(*seed, Some(42));
+                        assert_eq!(body.stmts.len(), 2);
+                    }
+                    other => panic!("expected Stmt::Forall, got {other:?}"),
+                }
+                match &f.body.stmts[1] {
+                    Stmt::Forall {
+                        params, runs, seed, ..
+                    } => {
+                        assert_eq!(params.len(), 1);
+                        assert_eq!(*runs, None);
+                        assert_eq!(*seed, None);
+                    }
+                    other => panic!("expected second Stmt::Forall, got {other:?}"),
+                }
+            }
+            _ => panic!("expected Fn"),
+        }
+
+        assert!(
+            parse_src("fn main() -> Int r [] w [] { forall () { return true; } return 0; }")
+                .is_err()
+        );
+        assert!(
+            parse_src(
+                "fn main() -> Int r [] w [] { forall (x: Int) runs = 0 { return x == x; } return 0; }"
+            )
+            .is_err()
         );
     }
 }

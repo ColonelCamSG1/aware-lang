@@ -7,7 +7,8 @@ use std::process::{self, Command};
 
 use crate::parser::{
     ArrayLen, AssignOp, BinaryOp, Block, ComponentDecl, ConstDecl, ElseBranch, EnumDecl, Expr,
-    ExternFnDecl, FnDecl, Item, ParamMode, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    ExternFnDecl, FnDecl, ForallParam, Item, ParamMode, Program, Stmt, StructDecl, TryPolicy, Type,
+    UnaryOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +96,7 @@ pub fn generate_c_with_file(
 /// Same as `generate_c_with_file`, additionally embedding each imported function's
 /// original source file path (`fn_source_files`) so runtime diagnostics report the
 /// exact imported module path instead of the entry file.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn generate_c_with_files(
     source_file: &str,
     fn_source_files: &HashMap<String, String>,
@@ -102,7 +104,34 @@ pub fn generate_c_with_files(
     bridge_modules: &[(String, Program)],
     target: TargetPlatform,
 ) -> Result<String, CodegenError> {
-    let mut cg = CGenerator::new(source_file, fn_source_files, program, bridge_modules, target);
+    generate_c_with_options(
+        source_file,
+        fn_source_files,
+        program,
+        bridge_modules,
+        target,
+        None,
+    )
+}
+
+/// Same as `generate_c_with_files`, additionally forwarding an optional CLI `--seed=<u64>`
+/// for deterministic property-based tests (`forall`).
+pub fn generate_c_with_options(
+    source_file: &str,
+    fn_source_files: &HashMap<String, String>,
+    program: &Program,
+    bridge_modules: &[(String, Program)],
+    target: TargetPlatform,
+    prop_seed: Option<u64>,
+) -> Result<String, CodegenError> {
+    let mut cg = CGenerator::new(
+        source_file,
+        fn_source_files,
+        program,
+        bridge_modules,
+        target,
+        prop_seed,
+    );
     cg.emit_translation_unit()?;
     Ok(cg.out)
 }
@@ -357,6 +386,7 @@ fn stmt_calls_any(stmt: &Stmt, symbols: &HashSet<String>) -> bool {
                 .any(|b| symbols.contains(&b.bridge_fn) || symbols.contains(&b.stub_fn))
                 || block_calls_any(body, symbols)
         }
+        Stmt::Forall { body, .. } => block_calls_any(body, symbols),
         Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
         Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Fail { message, .. } => message.as_ref().is_some_and(|e| expr_calls_any(e, symbols)),
@@ -893,8 +923,12 @@ struct CGenerator<'a> {
     match_counter: usize,
     for_counter: usize,
     parallel_counter: usize,
+    prop_counter: usize,
+    prop_seed: Option<u64>,
     uses_parallel_for: bool,
+    uses_forall: bool,
     parallel_helpers: String,
+    prop_helpers: String,
 }
 
 impl<'a> CGenerator<'a> {
@@ -904,6 +938,7 @@ impl<'a> CGenerator<'a> {
         program: &'a Program,
         bridge_modules: &'a [(String, Program)],
         target: TargetPlatform,
+        prop_seed: Option<u64>,
     ) -> Self {
         let mut soa_components = Vec::new();
         let mut lease_components = Vec::new();
@@ -1160,8 +1195,12 @@ impl<'a> CGenerator<'a> {
             match_counter: 0,
             for_counter: 0,
             parallel_counter: 0,
+            prop_counter: 0,
+            prop_seed,
             uses_parallel_for: program_uses_parallel_for(program),
+            uses_forall: program_uses_forall(program),
             parallel_helpers: String::new(),
+            prop_helpers: String::new(),
         };
         cg.collect_all_array_types(program, bridge_modules);
         cg
@@ -1190,12 +1229,15 @@ impl<'a> CGenerator<'a> {
         if self.uses_parallel_for {
             self.emit_parallel_runtime();
         }
+        if self.uses_forall {
+            self.emit_prop_runtime();
+        }
         self.emit_fn_prototypes();
         self.emit_mock_dispatch_slots();
 
         // Emit bridge module functions first (as `static inline` so unused exports
         // never trigger `-Wunused-function`), then core functions (with any outlined
-        // `parallel_for` worker structs/functions placed right before core defs).
+        // `parallel_for` workers and `forall` property evaluators placed right before core defs).
         let bridge_fns = self.bridge_fns.clone();
         for f in bridge_fns {
             self.emit_fn_def(f, true)?;
@@ -1210,6 +1252,11 @@ impl<'a> CGenerator<'a> {
             self.out
                 .push_str("/* === Stage 4.5b: Outlined parallel_for Workers === */\n");
             self.out.push_str(&self.parallel_helpers);
+        }
+        if !self.prop_helpers.is_empty() {
+            self.out
+                .push_str("/* === Stage 4.6b: Outlined forall Property Evaluators === */\n");
+            self.out.push_str(&self.prop_helpers);
         }
         self.out.push_str(&core_defs);
 
@@ -1738,6 +1785,12 @@ static _Noreturn void aware_fail(AwareString msg) {
     }
     fprintf(stderr, "aware fatal fail: %.*s\n", (int)msg.len, msg.ptr);
     exit(1);
+}
+
+static inline void aware_assert(bool cond, AwareString msg) {
+    if (!cond) {
+        aware_fail(msg);
+    }
 }
 
 static inline int64_t aware_clamp_i64(int64_t v) {
@@ -2755,6 +2808,19 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
             }
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.collect_array_types_in_block(body, seen);
+            }
+            Stmt::Forall { params, body, .. } => {
+                self.var_scopes.push(HashMap::new());
+                for p in params {
+                    let resolved = self.resolve_type(&p.ty);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(p.name.clone(), resolved);
+                    }
+                }
+                for s in &body.stmts {
+                    self.collect_array_types_in_stmt(s, seen);
+                }
+                self.var_scopes.pop();
             }
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
@@ -3882,6 +3948,79 @@ static inline void aware_parallel_for(
         );
     }
 
+    fn emit_prop_runtime(&mut self) {
+        let has_cli_seed = if self.prop_seed.is_some() { 1 } else { 0 };
+        let cli_seed = self.prop_seed.unwrap_or(0);
+        let _ = writeln!(
+            self.out,
+            r#"/* === Stage 4.6: Deterministic Property-Based Testing Runtime (splitmix64 + Shrinker) === */
+#define AWARE_PROP_HAS_CLI_SEED {has_cli_seed}
+#define AWARE_PROP_CLI_SEED UINT64_C({cli_seed})
+
+static uint64_t aware_prop_resolve_seed(bool has_src_seed, uint64_t src_seed) {{
+    const char *env_seed = getenv("AWARE_PROP_SEED");
+    if (env_seed != NULL && env_seed[0] != '\0') {{
+        char *endp = NULL;
+        unsigned long long parsed = strtoull(env_seed, &endp, 10);
+        if (endp != NULL && *endp == '\0') {{
+            return (uint64_t)parsed;
+        }}
+    }}
+    if (AWARE_PROP_HAS_CLI_SEED) {{
+        return (uint64_t)AWARE_PROP_CLI_SEED;
+    }}
+    if (has_src_seed) {{
+        return src_seed;
+    }}
+    return UINT64_C(123456789);
+}}
+
+static inline uint64_t aware_prop_splitmix64(uint64_t *state) {{
+    uint64_t z = (*state += UINT64_C(0x9E3779B97F4A7C15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}}
+
+static inline int64_t aware_prop_gen_int(uint64_t *rng, int64_t iter) {{
+    uint64_t r = aware_prop_splitmix64(rng);
+    uint64_t tier = (r & 3u);
+    uint64_t mag_bits = (r >> 2);
+    int64_t bound = 16;
+    if (tier == 1u) {{
+        bound = (iter < 10) ? 32 : 256;
+    }} else if (tier == 2u) {{
+        bound = (iter < 10) ? 128 : 4096;
+    }} else if (tier == 3u) {{
+        bound = (iter < 10) ? 512 : 1000000;
+    }}
+    uint64_t span = (uint64_t)(bound * 2 + 1);
+    return (int64_t)(mag_bits % span) - bound;
+}}
+
+static inline double aware_prop_gen_float(uint64_t *rng, int64_t iter) {{
+    uint64_t r = aware_prop_splitmix64(rng);
+    uint64_t tier = (r & 3u);
+    double scale = 10.0;
+    if (tier == 1u) {{
+        scale = (iter < 10) ? 25.0 : 100.0;
+    }} else if (tier == 2u) {{
+        scale = (iter < 10) ? 100.0 : 1000.0;
+    }} else if (tier == 3u) {{
+        scale = (iter < 10) ? 500.0 : 100000.0;
+    }}
+    double unit = ((double)(r >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
+    double v = unit * scale;
+    return (v == 0.0) ? 0.0 : v;
+}}
+
+static inline bool aware_prop_gen_bool(uint64_t *rng) {{
+    return (aware_prop_splitmix64(rng) & 1u) != 0u;
+}}
+"#
+        );
+    }
+
     fn emit_fn_prototypes(&mut self) {
         self.out
             .push_str("/* === Aware Function Prototypes === */\n");
@@ -4663,6 +4802,15 @@ static inline void aware_parallel_for(
                 self.write_indent();
                 self.out.push_str("}\n");
             }
+            Stmt::Forall {
+                params,
+                runs,
+                seed,
+                body,
+                span,
+            } => {
+                self.emit_forall_stmt(params, *runs, *seed, body, *span)?;
+            }
             Stmt::Return { value, span } => {
                 // Evaluate return value BEFORE unwinding active mock/try/brief/loan frames & freeing rollback snapshots.
                 let outer_setjmp_frame = self
@@ -5200,6 +5348,19 @@ static inline void aware_parallel_for(
                     if name == "str_to_int" {
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
                         return Ok(format!("aware_str_to_int({a0}, {})", span.line));
+                    }
+                    if name == "assert" {
+                        let cond = self.emit_expr(&args[0])?;
+                        let msg = if args.len() == 2 {
+                            self.emit_expr_as_aware_string(&args[1])?
+                        } else {
+                            format!(
+                                "aware_str(\"assertion failed at {}:{}\")",
+                                escape_c_string(&self.current_source_file),
+                                span.line
+                            )
+                        };
+                        return Ok(format!("aware_assert(({cond}), {msg})"));
                     }
                     if name == "file_read" {
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
@@ -6278,6 +6439,760 @@ static inline void aware_parallel_for(
         self.out.push_str("}\n");
         Ok(())
     }
+
+    fn emit_forall_stmt(
+        &mut self,
+        params: &[ForallParam],
+        runs: Option<u64>,
+        seed: Option<u64>,
+        body: &Block,
+        span: crate::lexer::Span,
+    ) -> Result<(), CodegenError> {
+        let prop_id = self.prop_counter;
+        self.prop_counter += 1;
+        let run_count = runs.unwrap_or(100);
+        let has_src_seed = seed.is_some();
+        let src_seed = seed.unwrap_or(0);
+
+        let mut visible_outer: HashSet<String> = HashSet::new();
+        for scope in &self.var_scopes {
+            visible_outer.extend(scope.keys().cloned());
+        }
+        let param_names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        for pname in &param_names {
+            visible_outer.remove(pname);
+        }
+
+        let (captured, mutated) =
+            collect_forall_captures(body, &param_names, &visible_outer, &self.fn_param_modes);
+
+        let mut struct_fields: Vec<String> = Vec::new();
+        let mut init_fields: Vec<String> = Vec::new();
+        let mut worker_binds: Vec<String> = Vec::new();
+        let mut worker_root_scope: HashMap<String, Type> = HashMap::new();
+        let mut worker_ref_params: HashMap<String, ParamMode> = HashMap::new();
+        let mut worker_slice_params: HashMap<String, ParamMode> = HashMap::new();
+
+        for name in &captured {
+            let Some(ty) = self.lookup_local_var_type(name).cloned() else {
+                continue;
+            };
+            let resolved_ty = self.resolve_type(&ty);
+            let orig_ref = self.param_ref_mode(name);
+            let orig_slice = self.slice_param_mode(name);
+            let is_mut = mutated.contains(name);
+
+            worker_root_scope.insert(name.clone(), resolved_ty.clone());
+
+            match &resolved_ty {
+                Type::Slice(inner) => {
+                    let suffix = c_type_suffix(inner, &self.const_int_values);
+                    if is_mut || orig_slice == Some(ParamMode::InOut) {
+                        struct_fields.push(format!("    AwareSlice_{suffix} f_{name};"));
+                        init_fields.push(format!(".f_{name} = aware_v_{name}"));
+                        worker_binds.push(format!(
+                            "    AwareSlice_{suffix} aware_v_{name} = aware_ctx->f_{name};"
+                        ));
+                        worker_slice_params.insert(name.clone(), ParamMode::InOut);
+                    } else {
+                        struct_fields.push(format!("    AwareConstSlice_{suffix} f_{name};"));
+                        init_fields.push(format!(".f_{name} = aware_v_{name}"));
+                        worker_binds.push(format!(
+                            "    AwareConstSlice_{suffix} aware_v_{name} = aware_ctx->f_{name};"
+                        ));
+                        worker_slice_params.insert(name.clone(), ParamMode::In);
+                    }
+                }
+                _ if is_mut || matches!(resolved_ty, Type::Array(_, _) | Type::FixedStr(_))
+                    || matches!(&resolved_ty, Type::Named(sn) if self.struct_names.contains(sn)) =>
+                {
+                    let c_ty = self.c_type(&resolved_ty);
+                    let ptr_init = if orig_ref.is_some() {
+                        format!("aware_v_{name}")
+                    } else {
+                        format!("&(aware_v_{name})")
+                    };
+                    if is_mut || orig_ref == Some(ParamMode::InOut) {
+                        struct_fields.push(format!("    {c_ty} *f_{name};"));
+                        init_fields.push(format!(".f_{name} = {ptr_init}"));
+                        worker_binds.push(format!(
+                            "    {c_ty} *aware_v_{name} = aware_ctx->f_{name};"
+                        ));
+                        worker_ref_params.insert(name.clone(), ParamMode::InOut);
+                    } else {
+                        struct_fields.push(format!("    const {c_ty} *f_{name};"));
+                        init_fields.push(format!(".f_{name} = {ptr_init}"));
+                        worker_binds.push(format!(
+                            "    const {c_ty} *aware_v_{name} = aware_ctx->f_{name};"
+                        ));
+                        worker_ref_params.insert(name.clone(), ParamMode::In);
+                    }
+                }
+                _ => {
+                    let c_ty = self.c_type(&resolved_ty);
+                    let val_init = if orig_ref.is_some() {
+                        format!("(*aware_v_{name})")
+                    } else {
+                        format!("aware_v_{name}")
+                    };
+                    struct_fields.push(format!("    {c_ty} f_{name};"));
+                    init_fields.push(format!(".f_{name} = {val_init}"));
+                    worker_binds.push(format!("    {c_ty} aware_v_{name} = aware_ctx->f_{name};"));
+                }
+            }
+        }
+
+        let resolved_params: Vec<(String, Type, String)> = params
+            .iter()
+            .map(|p| {
+                let rty = self.resolve_type(&p.ty);
+                let c_ty = self.c_type(&rty);
+                (p.name.clone(), rty, c_ty)
+            })
+            .collect();
+
+        let param_sig = resolved_params
+            .iter()
+            .map(|(name, _, c_ty)| format!("{c_ty} aware_v_{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let param_fwd = resolved_params
+            .iter()
+            .map(|(name, _, _)| format!("aware_v_{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut body_mock_bridges: BTreeSet<String> = BTreeSet::new();
+        collect_mocked_bridges_in_block(body, &mut body_mock_bridges);
+
+        // Emit outlined context struct, body evaluator, and brief-safe wrapper into `self.prop_helpers`.
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_indent = self.indent;
+        let saved_var_scopes = std::mem::take(&mut self.var_scopes);
+        let saved_ref_params = std::mem::take(&mut self.ref_params);
+        let saved_slice_params = std::mem::take(&mut self.slice_params);
+        let saved_ret_ty = std::mem::replace(&mut self.current_fn_return_type, Type::Bool);
+        let saved_try = std::mem::take(&mut self.active_try_frames);
+        let saved_loop_try = std::mem::take(&mut self.loop_try_depth_stack);
+        let saved_brief = std::mem::take(&mut self.active_brief_frames);
+        let saved_loop_brief = std::mem::take(&mut self.loop_brief_depth_stack);
+        let saved_loan = std::mem::take(&mut self.active_loan_frames);
+        let saved_loop_loan = std::mem::take(&mut self.loop_loan_depth_stack);
+        let saved_mock = std::mem::take(&mut self.active_mock_frames);
+        let saved_loop_mock = std::mem::take(&mut self.loop_mock_depth_stack);
+
+        let _ = writeln!(self.out, "typedef struct {{");
+        if struct_fields.is_empty() {
+            let _ = writeln!(self.out, "    int aware_dummy;");
+        } else {
+            for f in &struct_fields {
+                let _ = writeln!(self.out, "{f}");
+            }
+        }
+        let _ = writeln!(self.out, "}} AwarePropCtx_{prop_id};\n");
+
+        let _ = writeln!(
+            self.out,
+            "static bool aware_prop_body_{prop_id}({param_sig}, AwarePropCtx_{prop_id} *aware_ctx, char *aware_prop_err_buf, size_t aware_prop_err_cap) {{"
+        );
+        if worker_binds.is_empty() {
+            let _ = writeln!(self.out, "    (void)aware_ctx;");
+        } else {
+            for b in &worker_binds {
+                let _ = writeln!(self.out, "{b}");
+            }
+        }
+        for b in &body_mock_bridges {
+            let _ = writeln!(
+                self.out,
+                "    AwareMockFn_{b} aware_prop_mock_{prop_id}_{b} = aware_mock_{b};"
+            );
+        }
+        let _ = writeln!(self.out, "    AwareTryFrame aware_prop_try;");
+        let _ = writeln!(self.out, "    aware_prop_try.error_msg = aware_str(\"\");");
+        let _ = writeln!(self.out, "    aware_prop_try.brief_offset = aware_brief_offset;");
+        let _ = writeln!(self.out, "    aware_prop_try.brief_depth = aware_brief_depth;");
+        let _ = writeln!(self.out, "    aware_prop_try.loan_top = aware_loan_top;");
+        let _ = writeln!(self.out, "    aware_prop_try.prev = aware_try_top;");
+        let _ = writeln!(self.out, "    aware_try_top = &aware_prop_try;");
+        let _ = writeln!(self.out, "    if (setjmp(aware_prop_try.env) == 0) {{");
+
+        self.var_scopes.push(worker_root_scope);
+        let mut param_scope = HashMap::new();
+        for (name, rty, _) in &resolved_params {
+            param_scope.insert(name.clone(), rty.clone());
+        }
+        self.var_scopes.push(param_scope);
+        self.ref_params = worker_ref_params;
+        self.slice_params = worker_slice_params;
+        self.active_try_frames.push(ActiveTryFrame {
+            frame_var: "aware_prop_try".to_string(),
+            policy: TryPolicy::Skip,
+            components: HashSet::new(),
+            snap_vars: Vec::new(),
+        });
+        self.indent = 2;
+
+        let mut emit_res = Ok(());
+        for s in &body.stmts {
+            if let Err(err) = self.emit_stmt(s) {
+                emit_res = Err(err);
+                break;
+            }
+        }
+
+        let _ = writeln!(self.out, "        aware_try_top = aware_prop_try.prev;");
+        let _ = writeln!(self.out, "        return true;");
+        let _ = writeln!(self.out, "    }} else {{");
+        let _ = writeln!(self.out, "        aware_try_top = aware_prop_try.prev;");
+        let _ = writeln!(self.out, "        aware_brief_offset = aware_prop_try.brief_offset;");
+        let _ = writeln!(self.out, "        aware_brief_depth = aware_prop_try.brief_depth;");
+        let _ = writeln!(self.out, "        aware_loan_unwind_to(aware_prop_try.loan_top);");
+        for b in &body_mock_bridges {
+            let _ = writeln!(
+                self.out,
+                "        aware_mock_{b} = aware_prop_mock_{prop_id}_{b};"
+            );
+        }
+        let _ = writeln!(
+            self.out,
+            "        if (aware_prop_err_buf != NULL && aware_prop_err_cap > 1u) {{"
+        );
+        let _ = writeln!(self.out, "            size_t aware_en = aware_prop_try.error_msg.len;");
+        let _ = writeln!(
+            self.out,
+            "            if (aware_en >= aware_prop_err_cap) {{ aware_en = aware_prop_err_cap - 1u; }}"
+        );
+        let _ = writeln!(
+            self.out,
+            "            if (aware_en > 0u && aware_prop_try.error_msg.ptr != NULL) {{ memcpy(aware_prop_err_buf, aware_prop_try.error_msg.ptr, aware_en); }}"
+        );
+        let _ = writeln!(self.out, "            aware_prop_err_buf[aware_en] = '\\0';");
+        let _ = writeln!(self.out, "        }}");
+        let _ = writeln!(self.out, "        return false;");
+        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "static bool aware_prop_eval_{prop_id}({param_sig}, AwarePropCtx_{prop_id} *aware_ctx, char *aware_err_buf, size_t aware_err_cap) {{"
+        );
+        let _ = writeln!(self.out, "    size_t aware_saved_brief = aware_brief_offset;");
+        let _ = writeln!(self.out, "    char aware_tmp_err[256];");
+        let _ = writeln!(self.out, "    aware_tmp_err[0] = '\\0';");
+        let _ = writeln!(
+            self.out,
+            "    bool aware_ok = aware_prop_body_{prop_id}({param_fwd}, aware_ctx, aware_tmp_err, sizeof(aware_tmp_err));"
+        );
+        let _ = writeln!(self.out, "    aware_brief_offset = aware_saved_brief;");
+        let _ = writeln!(
+            self.out,
+            "    if (!aware_ok && aware_err_buf != NULL && aware_err_cap > 0u) {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "        size_t aware_copy = aware_err_cap < sizeof(aware_tmp_err) ? aware_err_cap : sizeof(aware_tmp_err);"
+        );
+        let _ = writeln!(self.out, "        memcpy(aware_err_buf, aware_tmp_err, aware_copy);");
+        let _ = writeln!(self.out, "        aware_err_buf[aware_err_cap - 1u] = '\\0';");
+        let _ = writeln!(self.out, "    }}");
+        let _ = writeln!(self.out, "    return aware_ok;");
+        let _ = writeln!(self.out, "}}\n");
+
+        let helper_code = std::mem::replace(&mut self.out, saved_out);
+        self.indent = saved_indent;
+        self.var_scopes = saved_var_scopes;
+        self.ref_params = saved_ref_params;
+        self.slice_params = saved_slice_params;
+        self.current_fn_return_type = saved_ret_ty;
+        self.active_try_frames = saved_try;
+        self.loop_try_depth_stack = saved_loop_try;
+        self.active_brief_frames = saved_brief;
+        self.loop_brief_depth_stack = saved_loop_brief;
+        self.active_loan_frames = saved_loan;
+        self.loop_loan_depth_stack = saved_loop_loan;
+        self.active_mock_frames = saved_mock;
+        self.loop_mock_depth_stack = saved_loop_mock;
+
+        emit_res?;
+        self.prop_helpers.push_str(&helper_code);
+
+        // Emit the deterministic PRNG loop + coordinate-descent shrinker at the call site.
+        let src_file_c = self.current_source_file_c();
+        self.write_indent();
+        let _ = writeln!(self.out, "{{ /* forall ({} runs) */", run_count);
+        self.indent += 1;
+
+        self.write_indent();
+        if init_fields.is_empty() {
+            let _ = writeln!(
+                self.out,
+                "AwarePropCtx_{prop_id} aware_pctx_{prop_id} = {{ 0 }};"
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "AwarePropCtx_{prop_id} aware_pctx_{prop_id} = {{ {} }};",
+                init_fields.join(", ")
+            );
+        }
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "uint64_t aware_pseed_{prop_id} = aware_prop_resolve_seed({}, UINT64_C({src_seed}));",
+            if has_src_seed { "true" } else { "false" }
+        );
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "uint64_t aware_prng_{prop_id} = aware_pseed_{prop_id} ^ (UINT64_C({prop_id}) * UINT64_C(0x9E3779B97F4A7C15));"
+        );
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "for (int64_t aware_piter_{prop_id} = 0LL; aware_piter_{prop_id} < {run_count}LL; ++aware_piter_{prop_id}) {{"
+        );
+        self.indent += 1;
+
+        for (idx, (_, rty, c_ty)) in resolved_params.iter().enumerate() {
+            let gen_call = match rty {
+                Type::Int => format!("aware_prop_gen_int(&aware_prng_{prop_id}, aware_piter_{prop_id})"),
+                Type::Float => format!("aware_prop_gen_float(&aware_prng_{prop_id}, aware_piter_{prop_id})"),
+                Type::Bool => format!("aware_prop_gen_bool(&aware_prng_{prop_id})"),
+                _ => "0".to_string(),
+            };
+            self.write_indent();
+            let _ = writeln!(self.out, "{c_ty} aware_pgen_{prop_id}_{idx} = {gen_call};");
+        }
+
+        let gen_args = (0..resolved_params.len())
+            .map(|i| format!("aware_pgen_{prop_id}_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.write_indent();
+        let _ = writeln!(self.out, "char aware_perr_{prop_id}[256];");
+        self.write_indent();
+        let _ = writeln!(self.out, "aware_perr_{prop_id}[0] = '\\0';");
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "if (!aware_prop_eval_{prop_id}({gen_args}, &aware_pctx_{prop_id}, aware_perr_{prop_id}, sizeof(aware_perr_{prop_id}))) {{"
+        );
+        self.indent += 1;
+
+        // Initialize shrunk candidate tuple from original failing tuple.
+        for (idx, (_, _, c_ty)) in resolved_params.iter().enumerate() {
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "{c_ty} aware_pcur_{prop_id}_{idx} = aware_pgen_{prop_id}_{idx};"
+            );
+        }
+        self.write_indent();
+        let _ = writeln!(self.out, "int64_t aware_pshrinks_{prop_id} = 0LL;");
+        self.write_indent();
+        let _ = writeln!(self.out, "int64_t aware_pevals_{prop_id} = 0LL;");
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "for (int aware_pround_{prop_id} = 0; aware_pround_{prop_id} < 64 && aware_pevals_{prop_id} < 10000LL; ++aware_pround_{prop_id}) {{"
+        );
+        self.indent += 1;
+        self.write_indent();
+        let _ = writeln!(self.out, "bool aware_pimp_{prop_id} = false;");
+
+        let cur_args_with = |replace_idx: usize, cand_expr: &str| -> String {
+            (0..resolved_params.len())
+                .map(|j| {
+                    if j == replace_idx {
+                        cand_expr.to_string()
+                    } else {
+                        format!("aware_pcur_{prop_id}_{j}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        for (idx, (_, rty, _)) in resolved_params.iter().enumerate() {
+            let cur_var = format!("aware_pcur_{prop_id}_{idx}");
+            let cand_var = format!("aware_pcand_{prop_id}_{idx}");
+            let eval_cand = |expr: &str| -> String {
+                format!(
+                    "aware_prop_eval_{prop_id}({}, &aware_pctx_{prop_id}, aware_perr_{prop_id}, sizeof(aware_perr_{prop_id}))",
+                    cur_args_with(idx, expr)
+                )
+            };
+            match rty {
+                Type::Bool => {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var}) {{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand("false"));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = false;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
+                Type::Int => {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var} != 0LL) {{");
+                    self.indent += 1;
+                    // Step 1: try 0 directly
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand("0LL"));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = 0LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    // Step 2: if negative, prefer positive with same magnitude
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var} < 0LL) {{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "int64_t {cand_var} = -{cur_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = {cand_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 3: binary search toward 0
+                    self.write_indent();
+                    let _ = writeln!(self.out, "int64_t aware_lo_{prop_id}_{idx} = 0LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "int64_t aware_hi_{prop_id}_{idx} = {cur_var};");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "while ((aware_hi_{prop_id}_{idx} > aware_lo_{prop_id}_{idx} ? aware_hi_{prop_id}_{idx} - aware_lo_{prop_id}_{idx} : aware_lo_{prop_id}_{idx} - aware_hi_{prop_id}_{idx}) > 1LL && aware_pevals_{prop_id} < 10000LL) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "int64_t aware_mid_{prop_id}_{idx} = aware_lo_{prop_id}_{idx} + (aware_hi_{prop_id}_{idx} - aware_lo_{prop_id}_{idx}) / 2LL;"
+                    );
+                    let mid_var = format!("aware_mid_{prop_id}_{idx}");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&mid_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_hi_{prop_id}_{idx} = {mid_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = {mid_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_lo_{prop_id}_{idx} = {mid_var};");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 4: single-step nudge toward 0 for non-monotonic predicates
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var} != 0LL && aware_pevals_{prop_id} < 10000LL) {{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "int64_t {cand_var} = {cur_var} - ({cur_var} > 0LL ? 1LL : -1LL);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = {cand_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
+                Type::Float => {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var} != 0.0) {{");
+                    self.indent += 1;
+                    // Step 1: try 0.0 directly
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand("0.0"));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = 0.0;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    // Step 2: if negative, try positive
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var} < 0.0) {{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "double {cand_var} = -{cur_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var} = {cand_var};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 3: try truncating toward 0.0
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "double {cand_var} = trunc({cur_var});");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if ({cand_var} != {cur_var}) {{ aware_pevals_{prop_id} += 1LL; if (!{}) {{ {cur_var} = ({cand_var} == 0.0) ? 0.0 : {cand_var}; aware_pshrinks_{prop_id} += 1LL; aware_pimp_{prop_id} = true; }} }}",
+                        eval_cand(&cand_var)
+                    );
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 4: binary search toward 0.0
+                    self.write_indent();
+                    let _ = writeln!(self.out, "double aware_flo_{prop_id}_{idx} = 0.0;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "double aware_fhi_{prop_id}_{idx} = {cur_var};");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "for (int aware_fstep_{prop_id}_{idx} = 0; aware_fstep_{prop_id}_{idx} < 48 && fabs(aware_fhi_{prop_id}_{idx} - aware_flo_{prop_id}_{idx}) > 1e-6 && aware_pevals_{prop_id} < 10000LL; ++aware_fstep_{prop_id}_{idx}) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "double aware_fmid_{prop_id}_{idx} = aware_flo_{prop_id}_{idx} + (aware_fhi_{prop_id}_{idx} - aware_flo_{prop_id}_{idx}) * 0.5;"
+                    );
+                    let fmid_var = format!("aware_fmid_{prop_id}_{idx}");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&fmid_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_fhi_{prop_id}_{idx} = {fmid_var};");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cur_var} = ({fmid_var} == 0.0) ? 0.0 : {fmid_var};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_flo_{prop_id}_{idx} = {fmid_var};");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 5: snap to nearest clean integer if within 1e-4
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "double {cand_var} = ({cur_var} >= 0.0) ? floor({cur_var} + 0.5) : ceil({cur_var} - 0.5);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if ({cand_var} != {cur_var} && fabs({cand_var} - {cur_var}) <= 1e-4) {{ aware_pevals_{prop_id} += 1LL; if (!{}) {{ {cur_var} = ({cand_var} == 0.0) ? 0.0 : {cand_var}; aware_pshrinks_{prop_id} += 1LL; }} }}",
+                        eval_cand(&cand_var)
+                    );
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
+                _ => {}
+            }
+        }
+
+        self.write_indent();
+        let _ = writeln!(self.out, "if (!aware_pimp_{prop_id}) {{ break; }}");
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+
+        // Print deterministic failure report to stderr and exit non-zero.
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "fprintf(stderr, \"aware property failed at %s:%d (seed=%\" PRIu64 \", run=%\" PRId64 \"/%\" PRId64 \", shrinks=%\" PRId64 \"):\\n\", {src_file_c}, {}, aware_pseed_{prop_id}, aware_piter_{prop_id} + 1LL, {run_count}LL, aware_pshrinks_{prop_id});",
+            span.line
+        );
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "fprintf(stderr, \"  reason:   %s\\n\", aware_perr_{prop_id}[0] != '\\0' ? aware_perr_{prop_id} : \"returned false\");"
+        );
+        self.write_indent();
+        self.out.push_str("fprintf(stderr, \"  original: \");\n");
+        for (idx, (name, rty, _)) in resolved_params.iter().enumerate() {
+            let sep = if idx == 0 { "" } else { ", " };
+            let v = format!("aware_pgen_{prop_id}_{idx}");
+            self.write_indent();
+            match rty {
+                Type::Int => {
+                    let _ = writeln!(
+                        self.out,
+                        "fprintf(stderr, \"{sep}{name} = %\" PRId64, {v});"
+                    );
+                }
+                Type::Float => {
+                    let _ = writeln!(
+                        self.out,
+                        "fprintf(stderr, \"{sep}{name} = %.15g\", ({v} == 0.0) ? 0.0 : {v});"
+                    );
+                }
+                Type::Bool => {
+                    let _ = writeln!(
+                        self.out,
+                        "fprintf(stderr, \"{sep}{name} = %s\", {v} ? \"true\" : \"false\");"
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.write_indent();
+        self.out.push_str("fprintf(stderr, \"\\n  shrunk:   \");\n");
+        for (idx, (name, rty, _)) in resolved_params.iter().enumerate() {
+            let sep = if idx == 0 { "" } else { ", " };
+            let v = format!("aware_pcur_{prop_id}_{idx}");
+            self.write_indent();
+            match rty {
+                Type::Int => {
+                    let _ = writeln!(
+                        self.out,
+                        "fprintf(stderr, \"{sep}{name} = %\" PRId64, {v});"
+                    );
+                }
+                Type::Float => {
+                    let _ = writeln!(
+                        self.out,
+                        "fprintf(stderr, \"{sep}{name} = %.15g\", ({v} == 0.0) ? 0.0 : {v});"
+                    );
+                }
+                Type::Bool => {
+                    let _ = writeln!(
+                        self.out,
+                        "fprintf(stderr, \"{sep}{name} = %s\", {v} ? \"true\" : \"false\");"
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "fprintf(stderr, \"\\n  replay:   awarec test --seed=%\" PRIu64 \"\\n\", aware_pseed_{prop_id});"
+        );
+        self.write_indent();
+        self.out.push_str("fflush(stderr);\n");
+        self.write_indent();
+        self.out.push_str("exit(1);\n");
+
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+        Ok(())
+    }
 }
 
 fn program_uses_parallel_for(program: &Program) -> bool {
@@ -6314,7 +7229,8 @@ fn stmt_uses_parallel_for(stmt: &Stmt) -> bool {
         | Stmt::ForRange { body, .. }
         | Stmt::Brief { body, .. }
         | Stmt::Loan { body, .. }
-        | Stmt::Mock { body, .. } => block_uses_parallel_for(body),
+        | Stmt::Mock { body, .. }
+        | Stmt::Forall { body, .. } => block_uses_parallel_for(body),
         Stmt::Match { arms, .. } => arms.iter().any(|a| block_uses_parallel_for(&a.body)),
         Stmt::TryCatch {
             try_block,
@@ -6332,6 +7248,87 @@ fn stmt_uses_parallel_for(stmt: &Stmt) -> bool {
         | Stmt::Fail { .. }
         | Stmt::Expr { .. } => false,
     }
+}
+
+fn program_uses_forall(program: &Program) -> bool {
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            if block_uses_forall(&f.body) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn block_uses_forall(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_uses_forall)
+}
+
+fn stmt_uses_forall(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Forall { .. } => true,
+        Stmt::IfAlive {
+            then_branch,
+            else_branch,
+            ..
+        } => block_uses_forall(then_branch) || block_uses_forall(else_branch),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_uses_forall(then_branch)
+                || else_branch.as_ref().is_some_and(|eb| match eb {
+                    ElseBranch::Block(b) => block_uses_forall(b),
+                    ElseBranch::If(nested) => stmt_uses_forall(nested),
+                })
+        }
+        Stmt::While { body, .. }
+        | Stmt::ForRange { body, .. }
+        | Stmt::ParallelFor { body, .. }
+        | Stmt::Brief { body, .. }
+        | Stmt::Loan { body, .. }
+        | Stmt::Mock { body, .. } => block_uses_forall(body),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| block_uses_forall(&a.body)),
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            block_uses_forall(try_block)
+                || catch_block.as_ref().is_some_and(block_uses_forall)
+        }
+        Stmt::Let { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Return { .. }
+        | Stmt::Fail { .. }
+        | Stmt::Expr { .. } => false,
+    }
+}
+
+fn collect_forall_captures(
+    body: &Block,
+    excluded_params: &HashSet<String>,
+    visible_outer: &HashSet<String>,
+    fn_param_modes: &HashMap<String, Vec<ParamMode>>,
+) -> (Vec<String>, HashSet<String>) {
+    let mut inner_scopes: Vec<HashSet<String>> = vec![excluded_params.clone()];
+    let mut captured_set: HashSet<String> = HashSet::new();
+    let mut mutated: HashSet<String> = HashSet::new();
+    collect_par_captures_block(
+        body,
+        visible_outer,
+        fn_param_modes,
+        &mut inner_scopes,
+        &mut captured_set,
+        &mut mutated,
+    );
+    let mut captured: Vec<String> = captured_set.into_iter().collect();
+    captured.sort();
+    (captured, mutated)
 }
 
 fn collect_parallel_captures(
@@ -6579,7 +7576,156 @@ fn collect_par_captures_stmt(
                 mutated,
             );
         }
-        _ => {}
+        Stmt::Return { value, .. } => {
+            if let Some(e) = value {
+                collect_par_captures_expr(
+                    e,
+                    visible_outer,
+                    fn_param_modes,
+                    inner_scopes,
+                    captured,
+                    mutated,
+                );
+            }
+        }
+        Stmt::Fail { message, .. } => {
+            if let Some(e) = message {
+                collect_par_captures_expr(
+                    e,
+                    visible_outer,
+                    fn_param_modes,
+                    inner_scopes,
+                    captured,
+                    mutated,
+                );
+            }
+        }
+        Stmt::IfAlive {
+            target,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_par_captures_expr(
+                target,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+            collect_par_captures_block(
+                then_branch,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+            collect_par_captures_block(
+                else_branch,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_binding,
+            catch_block,
+            ..
+        } => {
+            collect_par_captures_block(
+                try_block,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+            if let Some(cb) = catch_block {
+                let mut sc = HashSet::new();
+                if let Some(b) = catch_binding {
+                    sc.insert(b.clone());
+                }
+                inner_scopes.push(sc);
+                for s in &cb.stmts {
+                    collect_par_captures_stmt(
+                        s,
+                        visible_outer,
+                        fn_param_modes,
+                        inner_scopes,
+                        captured,
+                        mutated,
+                    );
+                }
+                inner_scopes.pop();
+            }
+        }
+        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
+            collect_par_captures_block(
+                body,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+        }
+        Stmt::Forall { params, body, .. } => {
+            let sc: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            inner_scopes.push(sc);
+            for s in &body.stmts {
+                collect_par_captures_stmt(
+                    s,
+                    visible_outer,
+                    fn_param_modes,
+                    inner_scopes,
+                    captured,
+                    mutated,
+                );
+            }
+            inner_scopes.pop();
+        }
+        Stmt::ParallelFor {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            collect_par_captures_expr(
+                start,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+            collect_par_captures_expr(
+                end,
+                visible_outer,
+                fn_param_modes,
+                inner_scopes,
+                captured,
+                mutated,
+            );
+            inner_scopes.push(HashSet::from([var.clone()]));
+            for s in &body.stmts {
+                collect_par_captures_stmt(
+                    s,
+                    visible_outer,
+                    fn_param_modes,
+                    inner_scopes,
+                    captured,
+                    mutated,
+                );
+            }
+            inner_scopes.pop();
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
 
@@ -6768,7 +7914,8 @@ fn collect_mocked_bridges_in_stmt(stmt: &Stmt, out: &mut BTreeSet<String>) {
         | Stmt::ForRange { body, .. }
         | Stmt::ParallelFor { body, .. }
         | Stmt::Brief { body, .. }
-        | Stmt::Loan { body, .. } => collect_mocked_bridges_in_block(body, out),
+        | Stmt::Loan { body, .. }
+        | Stmt::Forall { body, .. } => collect_mocked_bridges_in_block(body, out),
         Stmt::Match { arms, .. } => {
             for arm in arms {
                 collect_mocked_bridges_in_block(&arm.body, out);
@@ -6829,15 +7976,30 @@ fn stmt_has_fail_stmt(stmt: &Stmt) -> bool {
             block_has_fail_stmt(try_block)
                 || catch_block.as_ref().is_some_and(block_has_fail_stmt)
         }
-        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
-            block_has_fail_stmt(body)
-        }
+        Stmt::Brief { body, .. }
+        | Stmt::Loan { body, .. }
+        | Stmt::Mock { body, .. }
+        | Stmt::Forall { body, .. } => block_has_fail_stmt(body),
+        Stmt::Expr { expr, .. } => expr_has_assert_call(expr),
         Stmt::Let { .. }
         | Stmt::Assign { .. }
         | Stmt::Break { .. }
         | Stmt::Continue { .. }
-        | Stmt::Return { .. }
-        | Stmt::Expr { .. } => false,
+        | Stmt::Return { .. } => false,
+    }
+}
+
+fn expr_has_assert_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if name == "assert" {
+                    return true;
+                }
+            }
+            expr_has_assert_call(callee) || args.iter().any(expr_has_assert_call)
+        }
+        _ => false,
     }
 }
 
@@ -7041,7 +8203,10 @@ fn collect_list_types_in_stmt(
                 collect_list_types_in_block(cb, const_int_values, seen, out);
             }
         }
-        Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
+        Stmt::Brief { body, .. }
+        | Stmt::Loan { body, .. }
+        | Stmt::Mock { body, .. }
+        | Stmt::Forall { body, .. } => {
             collect_list_types_in_block(body, const_int_values, seen, out)
         }
         Stmt::Return { value, .. } => {
@@ -12028,5 +13193,214 @@ mod tests {
             stdout.contains("[aware] mock_hits: 21"),
             "expected '[aware] mock_hits: 21', got:\n{stdout}"
         );
+    }
+
+    #[test]
+    fn codegen_forall_property_tests_shrink_deterministically_and_zero_prod_overhead() {
+        let dir = env::temp_dir().join(format!("awarec_codegen_forall_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
+        fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
+        fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // 1. Production build without `forall`: verify zero PRNG / shrinker code in C11.
+        let prod_src = r#"
+            fn add(a: Int, b: Int) -> Int r [] w [] {
+                return a + b;
+            }
+            fn main() -> Int r [] w [] {
+                return add(2, 3) - 5;
+            }
+        "#;
+        let prod_path = dir.join("prod.aware");
+        fs::write(&prod_path, prod_src).unwrap();
+        let prod_prog = Parser::new(Lexer::new(prod_src).tokenize().unwrap())
+            .parse_program()
+            .unwrap();
+        let prod_audited =
+            crate::audit::audit_project_file_with_options(&prod_path, &prod_prog, false).unwrap();
+        let prod_c = generate_c_with_options(
+            "prod.aware",
+            &prod_audited.fn_source_files,
+            &prod_audited.merged_program,
+            &prod_audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !prod_c.contains("aware_prop_") && !prod_c.contains("splitmix64"),
+            "production build must emit zero PRNG or shrinker code"
+        );
+
+        // 2. Passing property test over Int, Float, Bool composed with `mock (...)`
+        let pass_src = r#"
+            import "os_bridge/fs.aware";
+
+            comp CheckCount {
+                calls: Int,
+            }
+
+            fn fake_exists(path: String) -> Bool r [CheckCount] w [CheckCount] {
+                CheckCount[0].calls = CheckCount[0].calls + path.len();
+                return true;
+            }
+
+            fn main() -> Int r [CheckCount, OsFs] w [CheckCount] {
+                CheckCount[0].calls = 0;
+                let mut observed = 0;
+                forall (x: Int, y: Float, flag: Bool) runs = 80, seed = 99 {
+                    observed += 1;
+                    assert(x + 0 == x);
+                    assert(abs(x) >= 0);
+                    mock (fs_exists => fake_exists) {
+                        if (flag && !fs_exists("a")) {
+                            return false;
+                        }
+                    }
+                    return (y + 0.0) == y;
+                }
+                if (observed != 80 || CheckCount[0].calls <= 0) {
+                    return 1;
+                }
+                return 0;
+            }
+        "#;
+        let pass_path = dir.join("pass_prop.aware");
+        fs::write(&pass_path, pass_src).unwrap();
+        let pass_prog = Parser::new(Lexer::new(pass_src).tokenize().unwrap())
+            .parse_program()
+            .unwrap();
+        let pass_audited =
+            crate::audit::audit_project_file_with_options(&pass_path, &pass_prog, true).unwrap();
+        let pass_c = generate_c_with_options(
+            "pass_prop.aware",
+            &pass_audited.fn_source_files,
+            &pass_audited.merged_program,
+            &pass_audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+            None,
+        )
+        .unwrap();
+        let pass_bin = dir.join("pass_prop_bin");
+        compile_c_to_binary_with_options(
+            &pass_c,
+            &pass_bin,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &BuildOptions::default(),
+        )
+        .expect("passing forall C11 must compile cleanly under -Wall -Wextra -Wpedantic -Werror");
+        let pass_out = Command::new(&pass_bin).output().unwrap();
+        assert!(
+            pass_out.status.success(),
+            "passing forall binary failed: stderr={}",
+            String::from_utf8_lossy(&pass_out.stderr)
+        );
+
+        // 3. Failing property test (Int + Int + Bool): shrinks deterministically to x = 50, y = 0, b = false
+        let fail_src = r#"
+            fn main() -> Int r [] w [] {
+                forall (x: Int, y: Int, b: Bool) runs = 200 {
+                    if (b && y == 99999999) {
+                        return true;
+                    }
+                    return x < 50;
+                }
+                return 0;
+            }
+        "#;
+        let fail_path = dir.join("fail_prop.aware");
+        fs::write(&fail_path, fail_src).unwrap();
+        let fail_prog = Parser::new(Lexer::new(fail_src).tokenize().unwrap())
+            .parse_program()
+            .unwrap();
+        let fail_audited =
+            crate::audit::audit_project_file_with_options(&fail_path, &fail_prog, true).unwrap();
+        let fail_c = generate_c_with_options(
+            "fail_prop.aware",
+            &fail_audited.fn_source_files,
+            &fail_audited.merged_program,
+            &fail_audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+            Some(20260420),
+        )
+        .unwrap();
+        let fail_bin = dir.join("fail_prop_bin");
+        compile_c_to_binary_with_options(
+            &fail_c,
+            &fail_bin,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &BuildOptions::default(),
+        )
+        .expect("failing forall C11 must compile cleanly under -Wall -Wextra -Wpedantic -Werror");
+
+        let run1 = Command::new(&fail_bin).output().unwrap();
+        let run2 = Command::new(&fail_bin).output().unwrap();
+        assert!(!run1.status.success(), "failing forall must exit non-zero");
+        assert_eq!(
+            run1.stderr, run2.stderr,
+            "same seed must reproduce byte-for-byte identical shrunk failure output"
+        );
+        let stderr = String::from_utf8_lossy(&run1.stderr);
+        assert!(
+            stderr.contains("seed=20260420")
+                && stderr.contains("reason:   returned false")
+                && stderr.contains("shrunk:   x = 50, y = 0, b = false")
+                && stderr.contains("replay:   awarec test --seed=20260420"),
+            "expected minimal shrunk counterexample (x=50, y=0, b=false), got:\n{stderr}"
+        );
+
+        // 4. Failing Float property via `assert(f < 25.0, "float too big")` shrinks to `f = 25`
+        let float_fail_src = r#"
+            fn main() -> Int r [] w [] {
+                forall (f: Float) runs = 200 {
+                    assert(f < 25.0, "float too big");
+                }
+                return 0;
+            }
+        "#;
+        let float_fail_path = dir.join("float_fail.aware");
+        fs::write(&float_fail_path, float_fail_src).unwrap();
+        let float_prog = Parser::new(Lexer::new(float_fail_src).tokenize().unwrap())
+            .parse_program()
+            .unwrap();
+        let float_audited =
+            crate::audit::audit_project_file_with_options(&float_fail_path, &float_prog, true)
+                .unwrap();
+        let float_c = generate_c_with_options(
+            "float_fail.aware",
+            &float_audited.fn_source_files,
+            &float_audited.merged_program,
+            &float_audited.bridge_modules,
+            TargetPlatform::LinuxX86_64,
+            Some(777),
+        )
+        .unwrap();
+        let float_bin = dir.join("float_fail_bin");
+        compile_c_to_binary_with_options(
+            &float_c,
+            &float_bin,
+            None,
+            TargetPlatform::LinuxX86_64,
+            &BuildOptions::default(),
+        )
+        .unwrap();
+        let float_out = Command::new(&float_bin).output().unwrap();
+        assert!(!float_out.status.success());
+        let float_stderr = String::from_utf8_lossy(&float_out.stderr);
+        assert!(
+            float_stderr.contains("reason:   float too big")
+                && float_stderr.contains("shrunk:   f = 25\n")
+                && float_stderr.contains("seed=777"),
+            "expected Float shrink to f = 25 with assert reason, got:\n{float_stderr}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

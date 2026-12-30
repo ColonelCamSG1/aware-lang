@@ -66,6 +66,7 @@ pub enum TokenKind {
     Brief,
     Loan,
     Mock,
+    Forall,
     True,
     False,
 
@@ -562,6 +563,7 @@ impl<'a> Lexer<'a> {
             "brief" => TokenKind::Brief,
             "loan" => TokenKind::Loan,
             "mock" => TokenKind::Mock,
+            "forall" => TokenKind::Forall,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "Int" => TokenKind::TypeInt,

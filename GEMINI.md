@@ -10,8 +10,8 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 - **Compiler:** `awarec` (implemented in Rust)
 - **CLI Commands:**
   - `awarec run [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles (defaulting to `./main.aware`) to a temporary executable, runs it immediately, forwards any arguments after `--`, and exits with the program's exit code.
-  - `awarec test [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles in test mode (enabling scoped `mock (...)` bridge overrides), runs the test executable immediately, forwards any arguments after `--`, and exits with its exit code.
-  - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan] [--test]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
+  - `awarec test [file.aware] [--seed=<u64>] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles in test mode (enabling scoped `mock (...)` bridge overrides and `forall (...)` property-based tests), runs the test executable immediately, forwards any arguments after `--`, and exits with its exit code.
+  - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan] [--test] [--seed=<u64>]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
   - `awarec <file.aware> [options...]` — direct compilation syntax (equivalent to `awarec build <file.aware> [options...]`).
   - `awarec init [dir] [--force]` — scaffolds a complete project (`os_bridge/`, `bridge.lock`, `GEMINI.md`, starter `main.aware`, `.gitignore`).
   - `awarec lock [dir]` — regenerates `bridge.lock` with SHA-256 checksums and verified `r`/`w` exports for `os_bridge/*.aware`.
@@ -491,6 +491,34 @@ fn main() -> Int r [FakeFs, OsFs] w [FakeFs] {
   - Rule 1, Rule 2, Rule 3, and Rule 4 stay fully enforced: stub functions count as reachable and propagate their `r`/`w` contracts into the enclosing test function while production functions keep their untouched `r`/`w` signatures.
 - **Deterministic Unwinding:** Exiting a `mock` block normally or early via `return`, `break`, `continue`, or `try` `longjmp` deterministically restores the previous bridge handler (supporting nested `mock` blocks cleanly with zero heap allocations).
 
+### 4.5 Deterministic Property-Based Testing (`forall (...) { ... }`) & Shrinking
+In test mode (`awarec test` or `--test`), `forall` runs deterministic property-based tests over generated primitive inputs (`Int`, `Float`, `Bool`) using an embedded zero-heap `splitmix64` PRNG (zero OS entropy) and automatically shrinks failing counterexamples:
+
+```aware
+fn clamp_non_neg(x: Int) -> Int r [] w [] {
+    if (x < 0) {
+        return 0;
+    }
+    return x;
+}
+
+fn main() -> Int r [] w [] {
+    forall (x: Int, y: Float, flag: Bool) runs = 200, seed = 42 {
+        assert(clamp_non_neg(x) >= 0, "must be non-negative");
+        if (flag) {
+            return (y - y) == 0.0;
+        }
+        return true;
+    }
+    return 0;
+}
+```
+
+- **Header Options & Replay (`--seed=<u64>`):** Defaults to `runs = 100` and deterministic seed `123456789` (customizable per block via optional `runs = N` / `seed = S` clauses, overridden at the CLI via `awarec test --seed=<u64>` or `AWARE_PROP_SEED=<u64>` for exact replay).
+- **Pass/Fail & Shrinking:** A property body fails if it executes `return false;`, fails an `assert(cond[, msg])`, or triggers an unhandled `fail`/runtime fault (falling off the end or `return true;` passes). On failure, Aware deterministically shrinks the tuple toward the simplest counterexample (`Int` toward `0`, `Float` toward `0.0` with integer snapping, `Bool` `true -> false`), prints the seed, run number, shrink count, reason, original inputs, shrunk inputs, and replay command to `stderr`, and exits non-zero.
+- **Composes with `mock (...)`:** `forall` blocks may contain or sit inside `mock (...)` blocks so both pure invariants and mocked side-effecting components work together under full Rules 1–6 enforcement.
+- **Zero Production Overhead:** Normal builds (`awarec run` / `awarec build` without `--test`) reject `forall (...)` at compile time and emit zero PRNG or shrinker code in generated C11.
+
 ---
 
 ## 5. Error Handling: Multi-Component Policy `try` Blocks
@@ -605,6 +633,7 @@ stmt           := let_stmt
                 | brief_stmt
                 | loan_stmt
                 | mock_stmt
+                | forall_stmt
                 | try_stmt
                 | return_stmt
                 | fail_stmt
@@ -624,6 +653,9 @@ brief_stmt     := "brief" block ;
 loan_stmt      := "loan" block ;
 mock_binding   := IDENT "=>" qualified_ident ;
 mock_stmt      := "mock" "(" mock_binding ( "," mock_binding )* ","? ")" block ;
+forall_param   := IDENT ":" type ;
+forall_opt     := ( "runs" | "seed" ) "=" INT ;
+forall_stmt    := "forall" "(" forall_param ( "," forall_param )* ","? ")" ( forall_opt ( ","? forall_opt )* )? block ;
 try_policy     := "rollback" | "clamp" | "skip" | "halt" ;
 try_stmt       := "try" try_policy "(" ident_list ")" block ( "catch" ( "(" IDENT ")" )? block )? ;
 return_stmt    := "return" expr? ";" ;

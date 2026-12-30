@@ -5,8 +5,9 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 
 use crate::lexer::{Lexer, Span};
 use crate::parser::{
-    ArrayLen, AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl, Item,
-    MockBinding, ParamMode, Parser, Program, Stmt, StructDecl, TryPolicy, Type, UnaryOp,
+    ArrayLen, AssignOp, BinaryOp, Block, ElseBranch, EnumDecl, Expr, ExternFnDecl, FnDecl,
+    ForallParam, Item, MockBinding, ParamMode, Parser, Program, Stmt, StructDecl, TryPolicy, Type,
+    UnaryOp,
 };
 
 /// The AI-Audit hard compile error rules enforced in Stage 3.
@@ -1499,6 +1500,33 @@ impl<'a> ModuleRewriter<'a> {
                     span: *span,
                 }
             }
+            Stmt::Forall {
+                params,
+                runs,
+                seed,
+                body,
+                span,
+            } => {
+                let new_params: Vec<ForallParam> = params
+                    .iter()
+                    .map(|p| ForallParam {
+                        name: p.name.clone(),
+                        ty: self.rewrite_type(&p.ty, p.span),
+                        span: p.span,
+                    })
+                    .collect();
+                let sc: HashSet<String> = new_params.iter().map(|p| p.name.clone()).collect();
+                scopes.push(sc);
+                let nb = self.rewrite_block(body, scopes);
+                scopes.pop();
+                Stmt::Forall {
+                    params: new_params,
+                    runs: *runs,
+                    seed: *seed,
+                    body: nb,
+                    span: *span,
+                }
+            }
             Stmt::Return { value, span } => Stmt::Return {
                 value: value.as_ref().map(|e| self.rewrite_expr(e, scopes)),
                 span: *span,
@@ -1883,6 +1911,7 @@ fn is_builtin_pure_fn(name: &str) -> bool {
             | "min"
             | "max"
             | "clamp"
+            | "assert"
     )
 }
 
@@ -2154,6 +2183,9 @@ impl<'a> Auditor<'a> {
 
         // Swappable test bridge `mock (...) { ... }` validation
         self.check_mock_blocks();
+
+        // Property-based test `forall (...) { ... }` validation
+        self.check_forall_blocks();
 
         // Scoped temporary memory `brief { ... }` loop & escape analysis
         self.check_brief_rules();
@@ -2484,6 +2516,16 @@ impl<'a> Auditor<'a> {
                     calls.push((b.stub_fn.clone(), b.stub_span));
                 }
                 self.scan_block_accesses(body, env, reads, writes, calls);
+            }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                }
+                for s in &body.stmts {
+                    self.scan_stmt_accesses(s, env, reads, writes, calls);
+                }
+                env.pop_scope();
             }
             Stmt::Return { value, .. } => {
                 if let Some(expr) = value {
@@ -3188,6 +3230,16 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_try_in_block(fn_name, enclosing_reads, enclosing_writes, body, env);
             }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                }
+                for s in &body.stmts {
+                    self.check_try_in_stmt(fn_name, enclosing_reads, enclosing_writes, s, env);
+                }
+                env.pop_scope();
+            }
             Stmt::TryCatch {
                 policy,
                 components,
@@ -3641,6 +3693,27 @@ impl<'a> Auditor<'a> {
                     inner_locals,
                     used_comps,
                 );
+            }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                let mut prop_inner = inner_locals.clone();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                    prop_inner.insert(p.name.clone());
+                }
+                for s in &body.stmts {
+                    self.verify_try_stmt_purity(
+                        policy,
+                        comps_display,
+                        scoped_comps,
+                        s,
+                        env,
+                        outer_locals,
+                        &mut prop_inner,
+                        used_comps,
+                    );
+                }
+                env.pop_scope();
             }
             Stmt::TryCatch {
                 policy: inner_policy,
@@ -4130,6 +4203,15 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.block_has_recovery_or_fail(scoped_comps, body, env)
             }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                }
+                let res = self.block_has_recovery_or_fail(scoped_comps, body, env);
+                env.pop_scope();
+                res
+            }
             Stmt::TryCatch {
                 try_block,
                 catch_block,
@@ -4315,6 +4397,18 @@ impl<'a> Auditor<'a> {
             }
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_alive_block(body, env, guarded);
+            }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                let mut prop_guarded = guarded.clone();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                    prop_guarded.remove(&p.name);
+                }
+                for s in &body.stmts {
+                    self.check_alive_stmt(s, env, &mut prop_guarded);
+                }
+                env.pop_scope();
             }
             Stmt::TryCatch {
                 try_block,
@@ -5270,6 +5364,16 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_list_types_block(body, ret_ty, env);
             }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                }
+                for s in &body.stmts {
+                    self.check_list_types_stmt(s, &Type::Bool, env);
+                }
+                env.pop_scope();
+            }
             Stmt::Return { value, span } => {
                 if let Some(e) = value {
                     self.check_list_types_expr(e, env);
@@ -5840,6 +5944,46 @@ impl<'a> Auditor<'a> {
                                             "type mismatch in 'str_to_int(...)': expected 'String', found '{t}'"
                                         ),
                                     );
+                                }
+                            }
+                        }
+                        "assert" => {
+                            if args.is_empty() || args.len() > 2 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'assert' expects 1 or 2 arguments (cond: Bool[, msg: String]), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                if let Some(t0) = env.infer_expr_type(&args[0]) {
+                                    if t0 != Type::Bool {
+                                        self.push_error(
+                                            AuditRule::TypeSafety,
+                                            self.source_path.clone(),
+                                            Some(args[0].span()),
+                                            format!(
+                                                "type mismatch in 'assert(...)' condition: expected 'Bool', found '{t0}'"
+                                            ),
+                                        );
+                                    }
+                                }
+                                if args.len() == 2 {
+                                    if let Some(t1) = env.infer_expr_type(&args[1]) {
+                                        if !matches!(t1, Type::String | Type::FixedStr(_)) {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(args[1].span()),
+                                                format!(
+                                                    "type mismatch in 'assert(...)' message: expected 'String' or 'Str<N>', found '{t1}'"
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7055,6 +7199,30 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_loop_and_const_in_block(body, loop_depth, locals, env);
             }
+            Stmt::Forall { params, body, .. } => {
+                let mut scope = HashMap::new();
+                env.push_scope();
+                for p in params {
+                    let resolved = env.resolve_type(&p.ty);
+                    env.insert(p.name.clone(), resolved.clone());
+                    scope.insert(
+                        p.name.clone(),
+                        LocalBinding {
+                            mutable: false,
+                            is_param: true,
+                            param_mode: ParamMode::Value,
+                            ty: Some(resolved),
+                        },
+                    );
+                }
+                locals.push(scope);
+                for s in &body.stmts {
+                    // `forall` is outlined into its own evaluator, so `break`/`continue` cannot target outer loops.
+                    self.check_loop_and_const_in_stmt(s, 0, locals, env);
+                }
+                locals.pop();
+                env.pop_scope();
+            }
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
                     self.check_ref_calls_in_expr(e, locals, env);
@@ -7372,6 +7540,9 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.check_perf_warnings_in_block(body, loop_depth);
             }
+            Stmt::Forall { body, .. } => {
+                self.check_perf_warnings_in_block(body, loop_depth + 1);
+            }
             Stmt::Let { .. }
             | Stmt::Assign { .. }
             | Stmt::Break { .. }
@@ -7527,6 +7698,20 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { body, .. } | Stmt::Loan { body, .. } | Stmt::Mock { body, .. } => {
                 self.scan_parallel_for_block(body, outer_scopes, env);
             }
+            Stmt::Forall { params, body, .. } => {
+                let mut sc = HashSet::new();
+                env.push_scope();
+                for p in params {
+                    env.insert(p.name.clone(), env.resolve_type(&p.ty));
+                    sc.insert(p.name.clone());
+                }
+                outer_scopes.push(sc);
+                for s in &body.stmts {
+                    self.scan_parallel_for_stmt(s, outer_scopes, env);
+                }
+                outer_scopes.pop();
+                env.pop_scope();
+            }
             Stmt::ParallelFor { var, body, .. } => {
                 let mut outer_vars: HashSet<String> = HashSet::new();
                 for sc in outer_scopes.iter() {
@@ -7626,6 +7811,7 @@ impl<'a> Auditor<'a> {
             Stmt::Brief { .. } => Some("'brief' arena block"),
             Stmt::Loan { .. } => Some("'loan' heap block"),
             Stmt::Mock { .. } => Some("'mock' bridge override block"),
+            Stmt::Forall { .. } => Some("'forall' property test block"),
             Stmt::TryCatch { .. } => Some("'try' frame"),
             Stmt::Fail { .. } => Some("'fail' statement"),
             Stmt::ParallelFor { .. } => Some("nested 'parallel_for'"),
@@ -7759,6 +7945,9 @@ impl<'a> Auditor<'a> {
                         ) {
                             return Some("temporary string formatting");
                         }
+                        if fn_name == "assert" {
+                            return Some("'assert' failure check");
+                        }
                         if self.fn_decls.contains_key(fn_name) {
                             return self.fn_has_parallel_unsafe_ops(fn_name, visiting);
                         }
@@ -7876,6 +8065,14 @@ impl<'a> Auditor<'a> {
                     self.source_path.clone(),
                     Some(*span),
                     "'mock' bridge override blocks are not allowed inside 'parallel_for'",
+                );
+            }
+            Stmt::Forall { span, .. } => {
+                self.push_error(
+                    AuditRule::TypeSafety,
+                    self.source_path.clone(),
+                    Some(*span),
+                    "'forall' property test blocks are not allowed inside 'parallel_for'",
                 );
             }
             Stmt::TryCatch { span, .. } => {
@@ -8290,6 +8487,15 @@ impl<'a> Auditor<'a> {
                 }
                 match callee.as_ref() {
                     Expr::Ident(fn_name, _) => {
+                        if fn_name == "assert" {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                "'assert(...)' is not allowed inside 'parallel_for'",
+                            );
+                            return;
+                        }
                         if matches!(
                             fn_name.as_str(),
                             "int_to_str" | "float_to_str" | "float_to_str_fixed"
@@ -9177,7 +9383,8 @@ impl<'a> Auditor<'a> {
             | Stmt::ForRange { body, .. }
             | Stmt::ParallelFor { body, .. }
             | Stmt::Brief { body, .. }
-            | Stmt::Loan { body, .. } => {
+            | Stmt::Loan { body, .. }
+            | Stmt::Forall { body, .. } => {
                 self.check_mock_in_block(body, fn_file, env);
             }
             Stmt::Match { arms, .. } => {
@@ -9198,6 +9405,234 @@ impl<'a> Auditor<'a> {
             Stmt::Let { .. }
             | Stmt::Assign { .. }
             | Stmt::Return { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Expr { .. } => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Property-Based Testing `forall (x: Int, ...) [runs = N] [seed = S] { ... }`
+    // ------------------------------------------------------------------------
+
+    fn check_forall_blocks(&mut self) {
+        let fns: Vec<&FnDecl> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+
+        for f in fns {
+            let fn_file = self.fn_source_file(&f.name);
+            let mut env = self.make_type_env(f);
+            self.check_forall_in_block(&f.body, &fn_file, &mut env, false);
+        }
+    }
+
+    fn check_forall_in_block(
+        &mut self,
+        block: &Block,
+        fn_file: &str,
+        env: &mut TypeEnv,
+        inside_forall: bool,
+    ) {
+        env.push_scope();
+        for stmt in &block.stmts {
+            self.check_forall_in_stmt(stmt, fn_file, env, inside_forall);
+        }
+        env.pop_scope();
+    }
+
+    fn check_forall_in_stmt(
+        &mut self,
+        stmt: &Stmt,
+        fn_file: &str,
+        env: &mut TypeEnv,
+        inside_forall: bool,
+    ) {
+        match stmt {
+            Stmt::Forall {
+                params,
+                runs,
+                body,
+                span,
+                ..
+            } => {
+                if !self.test_mode {
+                    self.push_error(
+                        AuditRule::OsBridge,
+                        fn_file.to_string(),
+                        Some(*span),
+                        "'forall (...)' property tests are only allowed in test builds (run with 'awarec test' or pass '--test')",
+                    );
+                }
+                if self.is_approved_bridge_file {
+                    self.push_error(
+                        AuditRule::OsBridge,
+                        fn_file.to_string(),
+                        Some(*span),
+                        "'forall (...)' property tests are forbidden inside /os_bridge/ files",
+                    );
+                }
+                if let Some(0) = runs {
+                    self.push_error(
+                        AuditRule::TypeSafety,
+                        fn_file.to_string(),
+                        Some(*span),
+                        "forall 'runs' must be a positive integer (>= 1)",
+                    );
+                }
+
+                let mut seen_names: HashSet<&str> = HashSet::new();
+                env.push_scope();
+                for p in params {
+                    if !seen_names.insert(p.name.as_str()) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            fn_file.to_string(),
+                            Some(p.span),
+                            format!("duplicate parameter '{}' in 'forall (...)'", p.name),
+                        );
+                        continue;
+                    }
+                    let resolved = env.resolve_type(&p.ty);
+                    if !matches!(resolved, Type::Int | Type::Float | Type::Bool) {
+                        self.push_error(
+                            AuditRule::TypeSafety,
+                            fn_file.to_string(),
+                            Some(p.span),
+                            format!(
+                                "unsupported generated parameter type '{resolved}' for '{}' in 'forall (...)' (supported types: Int, Float, Bool)",
+                                p.name
+                            ),
+                        );
+                    }
+                    env.insert(p.name.clone(), resolved);
+                }
+                for s in &body.stmts {
+                    self.check_forall_in_stmt(s, fn_file, env, true);
+                }
+                env.pop_scope();
+            }
+            Stmt::Return { value, span } => {
+                if inside_forall {
+                    match value {
+                        None => {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                fn_file.to_string(),
+                                Some(*span),
+                                "'return' inside 'forall (...)' must return a 'Bool' value (use 'return true;' or 'return false;')",
+                            );
+                        }
+                        Some(expr) => {
+                            if let Some(t) = env.infer_expr_type(expr) {
+                                if t != Type::Bool {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        fn_file.to_string(),
+                                        Some(*span),
+                                        format!(
+                                            "type mismatch in 'forall' return: expected 'Bool', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let resolved = ty
+                    .as_ref()
+                    .map(|t| env.resolve_type(t))
+                    .or_else(|| env.infer_expr_type(value));
+                if let Some(t) = resolved {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::IfAlive {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_forall_in_block(then_branch, fn_file, env, inside_forall);
+                self.check_forall_in_block(else_branch, fn_file, env, inside_forall);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_forall_in_block(then_branch, fn_file, env, inside_forall);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            self.check_forall_in_block(b, fn_file, env, inside_forall);
+                        }
+                        ElseBranch::If(nested) => {
+                            self.check_forall_in_stmt(nested, fn_file, env, inside_forall);
+                        }
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::Brief { body, .. }
+            | Stmt::Loan { body, .. }
+            | Stmt::Mock { body, .. } => {
+                self.check_forall_in_block(body, fn_file, env, inside_forall);
+            }
+            Stmt::ForRange { var, body, .. } | Stmt::ParallelFor { var, body, .. } => {
+                env.push_scope();
+                env.insert(var.clone(), Type::Int);
+                for s in &body.stmts {
+                    self.check_forall_in_stmt(s, fn_file, env, inside_forall);
+                }
+                env.pop_scope();
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    env.push_scope();
+                    if let Some(binding) = &arm.binding {
+                        if let Some(Some(pty)) = self
+                            .enum_variants
+                            .get(&(arm.enum_name.clone(), arm.variant_name.clone()))
+                        {
+                            env.insert(binding.clone(), pty.clone());
+                        }
+                    }
+                    for s in &arm.body.stmts {
+                        self.check_forall_in_stmt(s, fn_file, env, inside_forall);
+                    }
+                    env.pop_scope();
+                }
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_binding,
+                catch_block,
+                ..
+            } => {
+                self.check_forall_in_block(try_block, fn_file, env, inside_forall);
+                if let Some(cb) = catch_block {
+                    env.push_scope();
+                    if let Some(binding) = catch_binding {
+                        env.insert(binding.clone(), Type::String);
+                    }
+                    for s in &cb.stmts {
+                        self.check_forall_in_stmt(s, fn_file, env, inside_forall);
+                    }
+                    env.pop_scope();
+                }
+            }
+            Stmt::Assign { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::Fail { .. }
@@ -9321,6 +9756,37 @@ impl<'a> Auditor<'a> {
                     scopes,
                     env,
                 );
+            }
+            Stmt::Forall { params, body, .. } => {
+                env.push_scope();
+                let mut sc = HashMap::new();
+                for p in params {
+                    let resolved = env.resolve_type(&p.ty);
+                    env.insert(p.name.clone(), resolved);
+                    sc.insert(
+                        p.name.clone(),
+                        BriefVarInfo {
+                            brief_decl_depth: brief_depth,
+                            brief_taint: None,
+                            loan_decl_depth: loan_depth,
+                            loan_taint: None,
+                        },
+                    );
+                }
+                scopes.push(sc);
+                for s in &body.stmts {
+                    self.check_brief_stmt(
+                        s,
+                        &Type::Bool,
+                        brief_depth,
+                        loan_depth,
+                        loop_spans,
+                        scopes,
+                        env,
+                    );
+                }
+                scopes.pop();
+                env.pop_scope();
             }
             Stmt::Let {
                 name, ty, value, ..
@@ -10486,7 +10952,7 @@ impl TypeEnv {
                     }
                     "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
                     "str_to_int" => Some(Type::Int),
-                    "file_write" | "file_write_bytes" => Some(Type::Void),
+                    "file_write" | "file_write_bytes" | "assert" => Some(Type::Void),
                     "sqrt" | "sin" | "cos" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
@@ -10688,6 +11154,7 @@ struct LivenessTracker<'a> {
     struct_field_reads: HashSet<(String, String)>,
     struct_field_writes: Vec<(String, String, Span)>,
     active_mock_reads: Vec<BTreeSet<String>>,
+    forall_return_states: Vec<Vec<FlowState>>,
 }
 
 impl<'a> LivenessTracker<'a> {
@@ -10738,6 +11205,7 @@ impl<'a> LivenessTracker<'a> {
             struct_field_reads: HashSet::new(),
             struct_field_writes: Vec::new(),
             active_mock_reads: Vec::new(),
+            forall_return_states: Vec::new(),
         };
 
         for param in &func.params {
@@ -11303,11 +11771,47 @@ impl<'a> LivenessTracker<'a> {
                 self.analyze_block(body, state);
                 self.active_mock_reads.pop();
             }
+            Stmt::Forall { params, body, .. } => {
+                let mut loop_entry = state.clone();
+                self.var_scopes.push(HashMap::new());
+                self.type_env.push_scope();
+                for p in params {
+                    let resolved = self.type_env.resolve_type(&p.ty);
+                    let vid = self.alloc_var(p.name.clone(), true, p.span);
+                    if let Some(top) = self.var_scopes.last_mut() {
+                        top.insert(p.name.clone(), vid);
+                    }
+                    self.type_env.insert(p.name.clone(), resolved);
+                    if p.name.starts_with('_') {
+                        self.ever_read_vars.insert(vid);
+                    }
+                }
+                for _ in 0..2 {
+                    self.forall_return_states.push(Vec::new());
+                    let mut body_state = loop_entry.clone();
+                    self.analyze_block(body, &mut body_state);
+                    let ret_states = self.forall_return_states.pop().unwrap_or_default();
+                    loop_entry.merge(&body_state);
+                    for mut rs in ret_states {
+                        rs.diverged = false;
+                        loop_entry.merge(&rs);
+                    }
+                }
+                self.type_env.pop_scope();
+                self.var_scopes.pop();
+                // `return` inside `forall` exits only the property evaluation, never the enclosing function.
+                loop_entry.diverged = state.diverged;
+                *state = loop_entry;
+            }
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
                     self.analyze_expr(e, state);
                 }
-                self.escape_live_fields(state);
+                if let Some(top_returns) = self.forall_return_states.last_mut() {
+                    top_returns.push(state.clone());
+                } else {
+                    self.escape_live_fields(state);
+                }
                 state.diverged = true;
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {
@@ -12023,6 +12527,7 @@ fn collect_raw_calls_in_stmt(stmt: &Stmt, calls: &mut Vec<(String, Span)>) {
             }
             collect_raw_calls_in_block(body, calls);
         }
+        Stmt::Forall { body, .. } => collect_raw_calls_in_block(body, calls),
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
                 collect_raw_calls_in_expr(e, calls);
@@ -16033,6 +16538,147 @@ mod tests {
                 .iter()
                 .any(|e| e.message.contains("not allowed inside 'parallel_for'")),
             "expected parallel_for mock rejection, got: {par_errs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forall_property_test_audit_rules_types_and_test_mode() {
+        let dir = std::env::temp_dir().join(format!("awarec_forall_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        std::fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // 1. Valid forall across Int, Float, Bool composed with mock + assert in test mode
+        let ok_src = r#"
+            import "os_bridge/fs.aware";
+
+            comp PropHits {
+                n: Int,
+            }
+
+            fn fake_exists(path: String) -> Bool r [PropHits] w [PropHits] {
+                PropHits[0].n = PropHits[0].n + path.len();
+                return true;
+            }
+
+            fn main() -> Int r [PropHits, OsFs] w [PropHits] {
+                PropHits[0].n = 0;
+                forall (x: Int, y: Float, flag: Bool) runs = 50, seed = 7 {
+                    assert(x + 0 == x, "identity");
+                    mock (fs_exists => fake_exists) {
+                        if (flag && !fs_exists("ok")) {
+                            return false;
+                        }
+                    }
+                    return (y - y) == 0.0;
+                }
+                return PropHits[0].n;
+            }
+        "#;
+        let ok_path = dir.join("ok_forall.aware");
+        std::fs::write(&ok_path, ok_src).unwrap();
+        audit_project_file_with_options(&ok_path, &parse(ok_src), true)
+            .expect("valid forall + mock must pass Stage 3 in test mode");
+
+        // 2. Non-test mode rejects forall
+        let non_test_errs = audit_project_file_with_options(&ok_path, &parse(ok_src), false)
+            .expect_err("forall must be rejected in non-test mode");
+        assert!(
+            non_test_errs
+                .iter()
+                .any(|e| e.rule == AuditRule::OsBridge && e.message.contains("awarec test")),
+            "expected non-test mode rejection, got: {non_test_errs:?}"
+        );
+
+        // 3. Unsupported generated type (String) rejected
+        let bad_ty_src = r#"
+            fn main() -> Int r [] w [] {
+                forall (s: String) {
+                    return s.len() >= 0;
+                }
+                return 0;
+            }
+        "#;
+        let bad_ty_path = dir.join("bad_ty.aware");
+        std::fs::write(&bad_ty_path, bad_ty_src).unwrap();
+        let ty_errs = audit_project_file_with_options(&bad_ty_path, &parse(bad_ty_src), true)
+            .expect_err("unsupported forall param type String must fail Stage 3");
+        assert!(
+            ty_errs
+                .iter()
+                .any(|e| e.rule == AuditRule::TypeSafety && e.message.contains("unsupported generated parameter type 'String'")),
+            "expected unsupported param type error, got: {ty_errs:?}"
+        );
+
+        // 4. Non-Bool return inside forall rejected
+        let bad_ret_src = r#"
+            fn main() -> Int r [] w [] {
+                forall (x: Int) {
+                    return x;
+                }
+                return 0;
+            }
+        "#;
+        let bad_ret_path = dir.join("bad_ret.aware");
+        std::fs::write(&bad_ret_path, bad_ret_src).unwrap();
+        let ret_errs = audit_project_file_with_options(&bad_ret_path, &parse(bad_ret_src), true)
+            .expect_err("non-Bool return inside forall must fail Stage 3");
+        assert!(
+            ret_errs
+                .iter()
+                .any(|e| e.rule == AuditRule::TypeSafety && e.message.contains("expected 'Bool', found 'Int'")),
+            "expected Bool return mismatch error, got: {ret_errs:?}"
+        );
+
+        // 5. Rule 2 catches unread generated forall parameter
+        let unread_src = r#"
+            fn main() -> Int r [] w [] {
+                forall (x: Int, unused_y: Int) {
+                    return x == x;
+                }
+                return 0;
+            }
+        "#;
+        let unread_path = dir.join("unread_param.aware");
+        std::fs::write(&unread_path, unread_src).unwrap();
+        let unread_errs = audit_project_file_with_options(&unread_path, &parse(unread_src), true)
+            .expect_err("unread forall param must be rejected under Rule 2");
+        assert!(
+            unread_errs
+                .iter()
+                .any(|e| e.rule == AuditRule::UnreadOrDeadWrite && e.message.contains("unused_y")),
+            "expected Rule 2 unread param error, got: {unread_errs:?}"
+        );
+
+        // 6. forall inside parallel_for rejected
+        let par_src = r#"
+            fn main() -> Int r [] w [] {
+                let mut out: [Int; 4] = [0; 4];
+                parallel_for i in 0..4 {
+                    forall (x: Int) {
+                        return x == x;
+                    }
+                    out[i] = i;
+                }
+                return out[0];
+            }
+        "#;
+        let par_path = dir.join("par_forall.aware");
+        std::fs::write(&par_path, par_src).unwrap();
+        let par_errs = audit_project_file_with_options(&par_path, &parse(par_src), true)
+            .expect_err("forall inside parallel_for must fail Stage 3");
+        assert!(
+            par_errs
+                .iter()
+                .any(|e| e.message.contains("not allowed inside 'parallel_for'")),
+            "expected parallel_for forall rejection, got: {par_errs:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

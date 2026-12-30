@@ -11,7 +11,7 @@ use std::process;
 use audit::{audit_project_file_with_options, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c_with_files, program_uses_gfx3d, program_uses_sdl3, BuildOptions, Gfx3dBackend,
+    generate_c_with_options, program_uses_gfx3d, program_uses_sdl3, BuildOptions, Gfx3dBackend,
     TargetPlatform,
 };
 use lexer::Lexer;
@@ -310,6 +310,7 @@ fn compile_command(args: &[String], mode: CompileMode) {
     let mut show_ast = false;
     let mut emit_c = false;
     let mut test_mode = mode == CompileMode::Test;
+    let mut prop_seed: Option<u64> = None;
     let mut target = TargetPlatform::LinuxX86_64;
     let mut gfx3d_backend = Gfx3dBackend::OpenGl;
     let mut gfx3d_explicit = false;
@@ -341,6 +342,36 @@ fn compile_command(args: &[String], mode: CompileMode) {
             "--ast" => show_ast = true,
             "--emit-c" => emit_c = true,
             "--test" => test_mode = true,
+            "--seed" => {
+                idx += 1;
+                if idx >= compiler_args.len() {
+                    eprintln!("awarec: '--seed' requires an unsigned 64-bit integer value");
+                    print_usage();
+                    process::exit(1);
+                }
+                match compiler_args[idx].parse::<u64>() {
+                    Ok(s) => prop_seed = Some(s),
+                    Err(_) => {
+                        eprintln!(
+                            "awarec: invalid '--seed' value '{}' (expected unsigned 64-bit integer)",
+                            compiler_args[idx]
+                        );
+                        process::exit(1);
+                    }
+                }
+            }
+            _ if arg.starts_with("--seed=") => {
+                let val = &arg["--seed=".len()..];
+                match val.parse::<u64>() {
+                    Ok(s) => prop_seed = Some(s),
+                    Err(_) => {
+                        eprintln!(
+                            "awarec: invalid '--seed' value '{val}' (expected unsigned 64-bit integer)"
+                        );
+                        process::exit(1);
+                    }
+                }
+            }
             "--link-arg" | "--link" => {
                 idx += 1;
                 if idx >= compiler_args.len() {
@@ -585,12 +616,13 @@ fn compile_command(args: &[String], mode: CompileMode) {
         }
         if let Some(c_path) = &c_out_path {
             let c_source =
-                match generate_c_with_files(
+                match generate_c_with_options(
                     &path,
                     &audited.fn_source_files,
                     &audited.merged_program,
                     &audited.bridge_modules,
                     target,
+                    prop_seed,
                 ) {
                     Ok(c) => c,
                     Err(err) => {
@@ -615,12 +647,13 @@ fn compile_command(args: &[String], mode: CompileMode) {
         return;
     }
 
-    let c_source = match generate_c_with_files(
+    let c_source = match generate_c_with_options(
         &path,
         &audited.fn_source_files,
         &audited.merged_program,
         &audited.bridge_modules,
         target,
+        prop_seed,
     ) {
         Ok(c) => c,
         Err(err) => {
@@ -871,7 +904,8 @@ fn usage_text() -> &'static str {
         "  awarec --help | -h\n",
         "\n",
         "Options:\n",
-        "  --test                           Enable swappable test bridge `mock (...)` overrides\n",
+        "  --test                           Enable test mode (`mock (...)` overrides and `forall (...)` property tests)\n",
+        "  --seed=<u64>                     Deterministic PRNG seed for `forall (...)` property tests\n",
         "  --target linux|windows           Target platform (default: linux)\n",
         "  --gfx3d opengl|vulkan            3D backend for os_bridge/gfx3d.aware (default: opengl)\n",
         "  -o <output>                      Output binary path (default: ./<stem>)\n",
