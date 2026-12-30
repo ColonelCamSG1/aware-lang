@@ -1,0 +1,144 @@
+// Aware Standard Library — Bounded Stack Vectors (`std/vec.aware`)
+// Pure (`r [] w []`), zero heap allocations, explicit fixed capacity bounds.
+
+const VEC_MAX_CAP: Int = 256;
+
+struct IntVec {
+    data: [Int; VEC_MAX_CAP],
+    len: Int,
+    cap: Int,
+}
+
+struct IntVecResult {
+    ok: Bool,
+    value: Int,
+}
+
+struct FloatVec {
+    data: [Float; VEC_MAX_CAP],
+    len: Int,
+    cap: Int,
+}
+
+struct FloatVecResult {
+    ok: Bool,
+    value: Float,
+}
+
+fn vec_int_new(capacity: Int) -> IntVec r [] w [] {
+    let bounded = clamp(capacity, 0, VEC_MAX_CAP);
+    return IntVec {
+        data: [0; VEC_MAX_CAP],
+        len: 0,
+        cap: bounded,
+    };
+}
+
+fn vec_int_push(inout v: IntVec, val: Int) -> Bool r [] w [] {
+    if (v.len >= v.cap) {
+        return false;
+    }
+    v.data[v.len] = val;
+    v.len += 1;
+    return true;
+}
+
+fn vec_int_get(in v: IntVec, idx: Int) -> IntVecResult r [] w [] {
+    if (idx < 0 || idx >= v.len) {
+        return IntVecResult { ok: false, value: 0 };
+    }
+    return IntVecResult {
+        ok: true,
+        value: v.data[idx],
+    };
+}
+
+fn vec_int_set(inout v: IntVec, idx: Int, val: Int) -> Bool r [] w [] {
+    if (idx < 0 || idx >= v.len) {
+        return false;
+    }
+    v.data[idx] = val;
+    return true;
+}
+
+fn vec_int_pop(inout v: IntVec) -> IntVecResult r [] w [] {
+    if (v.len <= 0) {
+        return IntVecResult { ok: false, value: 0 };
+    }
+    v.len -= 1;
+    return IntVecResult {
+        ok: true,
+        value: v.data[v.len],
+    };
+}
+
+fn vec_int_len(in v: IntVec) -> Int r [] w [] {
+    return v.len;
+}
+
+fn vec_int_cap(in v: IntVec) -> Int r [] w [] {
+    return v.cap;
+}
+
+fn vec_int_clear(inout v: IntVec) -> Void r [] w [] {
+    v.len = 0;
+}
+
+fn vec_float_new(capacity: Int) -> FloatVec r [] w [] {
+    let bounded = clamp(capacity, 0, VEC_MAX_CAP);
+    return FloatVec {
+        data: [0.0; VEC_MAX_CAP],
+        len: 0,
+        cap: bounded,
+    };
+}
+
+fn vec_float_push(inout v: FloatVec, val: Float) -> Bool r [] w [] {
+    if (v.len >= v.cap) {
+        return false;
+    }
+    v.data[v.len] = val;
+    v.len += 1;
+    return true;
+}
+
+fn vec_float_get(in v: FloatVec, idx: Int) -> FloatVecResult r [] w [] {
+    if (idx < 0 || idx >= v.len) {
+        return FloatVecResult { ok: false, value: 0.0 };
+    }
+    return FloatVecResult {
+        ok: true,
+        value: v.data[idx],
+    };
+}
+
+fn vec_float_set(inout v: FloatVec, idx: Int, val: Float) -> Bool r [] w [] {
+    if (idx < 0 || idx >= v.len) {
+        return false;
+    }
+    v.data[idx] = val;
+    return true;
+}
+
+fn vec_float_pop(inout v: FloatVec) -> FloatVecResult r [] w [] {
+    if (v.len <= 0) {
+        return FloatVecResult { ok: false, value: 0.0 };
+    }
+    v.len -= 1;
+    return FloatVecResult {
+        ok: true,
+        value: v.data[v.len],
+    };
+}
+
+fn vec_float_len(in v: FloatVec) -> Int r [] w [] {
+    return v.len;
+}
+
+fn vec_float_cap(in v: FloatVec) -> Int r [] w [] {
+    return v.cap;
+}
+
+fn vec_float_clear(inout v: FloatVec) -> Void r [] w [] {
+    v.len = 0;
+}

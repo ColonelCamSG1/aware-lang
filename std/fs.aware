@@ -1,0 +1,131 @@
+// Aware Standard Library — Capability-Safe File & Line Helpers (`std/fs.aware`)
+// Built strictly on bridge.lock-approved `os_bridge/fs.aware` exports.
+
+import "os_bridge/fs.aware";
+
+struct FsReadResult {
+    ok: Bool,
+    content: String,
+}
+
+struct FsLineSplit {
+    found: Bool,
+    line: String,
+    rest: String,
+}
+
+fn exists(path: String) -> Bool r [OsFs] w [] {
+    return fs_exists(path);
+}
+
+fn read_text(path: String) -> FsReadResult r [OsFs] w [] {
+    if (!fs_exists(path)) {
+        return FsReadResult {
+            ok: false,
+            content: "",
+        };
+    }
+    let data = fs_read(path);
+    return FsReadResult {
+        ok: true,
+        content: data,
+    };
+}
+
+fn write_text(path: String, content: String) -> Bool r [] w [OsFs] {
+    return fs_write(path, content);
+}
+
+fn count_lines(text: String) -> Int r [] w [] {
+    let n = text.len();
+    if (n == 0) {
+        return 0;
+    }
+    let mut lines = 0;
+    for i in 0..n {
+        if (text.byte_at(i) == 10) {
+            lines += 1;
+        }
+    }
+    if (text.byte_at(n - 1) != 10) {
+        lines += 1;
+    }
+    return lines;
+}
+
+fn next_line(text: String) -> FsLineSplit r [] w [] {
+    let n = text.len();
+    if (n == 0) {
+        return FsLineSplit {
+            found: false,
+            line: "",
+            rest: "",
+        };
+    }
+    let nl = text.find("\n");
+    if (nl < 0) {
+        let mut end = n;
+        if (end > 0 && text.byte_at(end - 1) == 13) {
+            end -= 1;
+        }
+        return FsLineSplit {
+            found: true,
+            line: text.slice(0, end),
+            rest: "",
+        };
+    }
+    let mut line_end = nl;
+    if (line_end > 0 && text.byte_at(line_end - 1) == 13) {
+        line_end -= 1;
+    }
+    return FsLineSplit {
+        found: true,
+        line: text.slice(0, line_end),
+        rest: text.slice(nl + 1, n),
+    };
+}
+
+fn line_at(text: String, line_index: Int) -> FsLineSplit r [] w [] {
+    let n = text.len();
+    if (line_index < 0 || n == 0) {
+        return FsLineSplit {
+            found: false,
+            line: "",
+            rest: "",
+        };
+    }
+    let mut cur_line = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n && cur_line < line_index) {
+        if (text.byte_at(i) == 10) {
+            cur_line += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (cur_line != line_index || start >= n) {
+        return FsLineSplit {
+            found: false,
+            line: "",
+            rest: "",
+        };
+    }
+    let mut end = start;
+    while (end < n && text.byte_at(end) != 10) {
+        end += 1;
+    }
+    let mut next_start = end;
+    if (next_start < n && text.byte_at(next_start) == 10) {
+        next_start += 1;
+    }
+    let mut trim_end = end;
+    if (trim_end > start && text.byte_at(trim_end - 1) == 13) {
+        trim_end -= 1;
+    }
+    return FsLineSplit {
+        found: true,
+        line: text.slice(start, trim_end),
+        rest: text.slice(next_start, n),
+    };
+}

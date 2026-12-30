@@ -1,0 +1,230 @@
+// Aware Standard Library — String Utilities (`std/str.aware`)
+// Pure (`r [] w []`), zero hidden heap allocations, explicit failure/bounds results.
+
+struct StrSliceResult {
+    ok: Bool,
+    value: String,
+}
+
+struct StrSplitResult {
+    found: Bool,
+    left: String,
+    right: String,
+}
+
+struct IntParseResult {
+    ok: Bool,
+    value: Int,
+}
+
+struct FloatParseResult {
+    ok: Bool,
+    value: Float,
+}
+
+fn str_len(s: String) -> Int r [] w [] {
+    return s.len();
+}
+
+fn str_eq(a: String, b: String) -> Bool r [] w [] {
+    return a == b;
+}
+
+fn str_contains(s: String, sub: String) -> Bool r [] w [] {
+    return s.contains(sub);
+}
+
+fn str_starts_with(s: String, prefix: String) -> Bool r [] w [] {
+    return s.starts_with(prefix);
+}
+
+fn str_find(s: String, sub: String) -> Int r [] w [] {
+    return s.find(sub);
+}
+
+fn str_is_space(b: Int) -> Bool r [] w [] {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn str_trim(s: String) -> String r [] w [] {
+    let n = s.len();
+    let mut start = 0;
+    while (start < n && str_is_space(s.byte_at(start))) {
+        start += 1;
+    }
+    let mut end = n;
+    while (end > start && str_is_space(s.byte_at(end - 1))) {
+        end -= 1;
+    }
+    if (start == 0 && end == n) {
+        return s;
+    }
+    if (start == end) {
+        return "";
+    }
+    return s.slice(start, end);
+}
+
+fn str_slice(s: String, start: Int, end: Int) -> StrSliceResult r [] w [] {
+    let n = s.len();
+    if (start < 0 || end < start || end > n) {
+        return StrSliceResult {
+            ok: false,
+            value: "",
+        };
+    }
+    if (start == 0 && end == n) {
+        return StrSliceResult {
+            ok: true,
+            value: s,
+        };
+    }
+    if (start == end) {
+        return StrSliceResult {
+            ok: true,
+            value: "",
+        };
+    }
+    return StrSliceResult {
+        ok: true,
+        value: s.slice(start, end),
+    };
+}
+
+fn str_split_first(s: String, delim: String) -> StrSplitResult r [] w [] {
+    let dlen = delim.len();
+    if (dlen == 0) {
+        return StrSplitResult {
+            found: false,
+            left: s,
+            right: "",
+        };
+    }
+    let idx = s.find(delim);
+    if (idx < 0) {
+        return StrSplitResult {
+            found: false,
+            left: s,
+            right: "",
+        };
+    }
+    let left_part = s.slice(0, idx);
+    let right_part = s.slice(idx + dlen, s.len());
+    return StrSplitResult {
+        found: true,
+        left: left_part,
+        right: right_part,
+    };
+}
+
+fn str_split_at(s: String, index: Int) -> StrSplitResult r [] w [] {
+    let n = s.len();
+    if (index < 0 || index > n) {
+        return StrSplitResult {
+            found: false,
+            left: "",
+            right: "",
+        };
+    }
+    let left_part = s.slice(0, index);
+    let right_part = s.slice(index, n);
+    return StrSplitResult {
+        found: true,
+        left: left_part,
+        right: right_part,
+    };
+}
+
+fn str_parse_int(s: String) -> IntParseResult r [] w [] {
+    let n = s.len();
+    if (n == 0) {
+        return IntParseResult { ok: false, value: 0 };
+    }
+    let mut i = 0;
+    let mut neg = false;
+    let first = s.byte_at(0);
+    if (first == 45) {
+        neg = true;
+        i = 1;
+    } else if (first == 43) {
+        i = 1;
+    }
+    if (i >= n) {
+        return IntParseResult { ok: false, value: 0 };
+    }
+    let mut acc = 0;
+    let mut digits = 0;
+    while (i < n) {
+        let b = s.byte_at(i);
+        if (b < 48 || b > 57) {
+            return IntParseResult { ok: false, value: 0 };
+        }
+        let d = b - 48;
+        if (acc > 922337203685477580) {
+            return IntParseResult { ok: false, value: 0 };
+        }
+        if (acc == 922337203685477580 && d > 7) {
+            return IntParseResult { ok: false, value: 0 };
+        }
+        acc = acc * 10 + d;
+        digits += 1;
+        i += 1;
+    }
+    if (digits == 0) {
+        return IntParseResult { ok: false, value: 0 };
+    }
+    if (neg) {
+        return IntParseResult { ok: true, value: -acc };
+    }
+    return IntParseResult { ok: true, value: acc };
+}
+
+fn str_parse_float(s: String) -> FloatParseResult r [] w [] {
+    let n = s.len();
+    if (n == 0) {
+        return FloatParseResult { ok: false, value: 0.0 };
+    }
+    let mut i = 0;
+    let mut neg = false;
+    let first = s.byte_at(0);
+    if (first == 45) {
+        neg = true;
+        i = 1;
+    } else if (first == 43) {
+        i = 1;
+    }
+    if (i >= n) {
+        return FloatParseResult { ok: false, value: 0.0 };
+    }
+    let mut int_part = 0.0;
+    let mut frac_part = 0.0;
+    let mut frac_scale = 0.1;
+    let mut seen_dot = false;
+    let mut digits = 0;
+    while (i < n) {
+        let b = s.byte_at(i);
+        if (b >= 48 && b <= 57) {
+            let d = (b - 48) as Float;
+            if (!seen_dot) {
+                int_part = int_part * 10.0 + d;
+            } else {
+                frac_part += d * frac_scale;
+                frac_scale *= 0.1;
+            }
+            digits += 1;
+        } else if (b == 46 && !seen_dot) {
+            seen_dot = true;
+        } else {
+            return FloatParseResult { ok: false, value: 0.0 };
+        }
+        i += 1;
+    }
+    if (digits == 0) {
+        return FloatParseResult { ok: false, value: 0.0 };
+    }
+    let val = int_part + frac_part;
+    if (neg) {
+        return FloatParseResult { ok: true, value: -val };
+    }
+    return FloatParseResult { ok: true, value: val };
+}

@@ -32,6 +32,9 @@ const EMBED_GFX3D_GLB_LOADER_H: &str = include_str!("../os_bridge/gfx3d_glb_load
 const EMBED_GFX3D_GLB_LOADER_C: &str = include_str!("../os_bridge/gfx3d_glb_loader.c");
 const EMBED_CGLTF_H: &str = include_str!("../os_bridge/cgltf.h");
 const EMBED_STB_IMAGE_H: &str = include_str!("../os_bridge/stb_image.h");
+const EMBED_STD_STR_AWARE: &str = include_str!("../std/str.aware");
+const EMBED_STD_VEC_AWARE: &str = include_str!("../std/vec.aware");
+const EMBED_STD_FS_AWARE: &str = include_str!("../std/fs.aware");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
 const EMBED_GEMINI_MD: &str = include_str!("../GEMINI.md");
 
@@ -247,6 +250,13 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
             bridge_dir.display()
         )
     })?;
+    let std_dir = dir.join("std");
+    fs::create_dir_all(&std_dir).map_err(|err| {
+        format!(
+            "failed to create directory '{}': {err}",
+            std_dir.display()
+        )
+    })?;
 
     let files: &[(&'static str, &'static str)] = &[
         ("os_bridge/io.aware", EMBED_IO_AWARE),
@@ -264,6 +274,9 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("os_bridge/gfx3d_glb_loader.c", EMBED_GFX3D_GLB_LOADER_C),
         ("os_bridge/cgltf.h", EMBED_CGLTF_H),
         ("os_bridge/stb_image.h", EMBED_STB_IMAGE_H),
+        ("std/str.aware", EMBED_STD_STR_AWARE),
+        ("std/vec.aware", EMBED_STD_VEC_AWARE),
+        ("std/fs.aware", EMBED_STD_FS_AWARE),
         ("bridge.lock", EMBED_BRIDGE_LOCK),
         ("GEMINI.md", EMBED_GEMINI_MD),
         ("main.aware", TEMPLATE_MAIN_AWARE),
@@ -938,7 +951,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 19);
+        assert_eq!(report.written.len(), 22);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -959,6 +972,9 @@ mod tests {
             "os_bridge/gfx3d_glb_loader.c",
             "os_bridge/cgltf.h",
             "os_bridge/stb_image.h",
+            "std/str.aware",
+            "std/vec.aware",
+            "std/fs.aware",
             "os_bridge/win32/include/SDL3/SDL.h",
             "os_bridge/win32/lib/libSDL3.dll.a",
             "os_bridge/win32/bin/SDL3.dll",
@@ -976,12 +992,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 19);
+        assert_eq!(second.skipped.len(), 22);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 19);
+        assert_eq!(forced.written.len(), 22);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock

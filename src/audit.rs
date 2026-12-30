@@ -619,10 +619,10 @@ pub fn audit_project_file_with_options(
         return Err(loader.errors);
     }
 
-    let merged_program = Program {
+    let mut merged_program = Program {
         items: merged_items,
     };
-    let warnings = audit_in_memory_with_meta(
+    let (warnings, reachable_fns) = audit_in_memory_with_meta(
         &rel_source,
         &merged_program,
         bridge_lock.as_ref(),
@@ -635,6 +635,24 @@ pub fn audit_project_file_with_options(
         .iter()
         .map(|m| (m.mangled_name.clone(), m.source_file.clone()))
         .collect();
+
+    // Tree-shake unreachable `std/` library functions when building an executable with `main`
+    // so generated C11 stays minimal and free of `-Wunused-function` warnings.
+    let has_main = merged_program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Fn(f) if f.name == "main"));
+    if has_main {
+        merged_program.items.retain(|item| match item {
+            Item::Fn(f) => {
+                let is_std_fn = fn_source_files
+                    .get(&f.name)
+                    .is_some_and(|p| is_under_std(p));
+                !is_std_fn || reachable_fns.contains(&f.name)
+            }
+            _ => true,
+        });
+    }
 
     Ok(AuditedProject {
         merged_program,
@@ -740,17 +758,19 @@ impl<'a> ModuleLoader<'a> {
 
         for item in &prog.items {
             let Item::Import(imp) = item else { continue };
+            let norm_imp = normalize_rel_path(&imp.path);
             let rel_candidate = normalize_abs_path(&current_dir.join(&imp.path));
             let target_abs = if !rel_candidate.is_file()
-                && is_under_os_bridge(&normalize_rel_path(&imp.path))
+                && (is_under_os_bridge(&norm_imp) || is_under_std(&norm_imp))
             {
                 if let Some(root) = self.project_root {
                     let root_candidate = normalize_abs_path(&root.join(&imp.path));
                     let root_rel = display_rel_path(&root_candidate, self.project_root);
                     if root_candidate.is_file()
-                        || self
-                            .bridge_lock
-                            .is_some_and(|lock| lock.is_locked_file(&root_rel))
+                        || (is_under_os_bridge(&norm_imp)
+                            && self
+                                .bridge_lock
+                                .is_some_and(|lock| lock.is_locked_file(&root_rel)))
                     {
                         root_candidate
                     } else {
@@ -1816,6 +1836,7 @@ pub fn audit_in_memory_with_warnings(
     bridge_modules: &[(String, Program)],
 ) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
     audit_in_memory_with_meta(source_path, program, bridge_lock, bridge_modules, &[], false)
+        .map(|(warnings, _)| warnings)
 }
 
 fn audit_in_memory_with_meta(
@@ -1825,7 +1846,7 @@ fn audit_in_memory_with_meta(
     bridge_modules: &[(String, Program)],
     imported_fn_meta: &[ImportedFnMeta],
     test_mode: bool,
-) -> Result<Vec<AuditWarning>, Vec<AuditError>> {
+) -> Result<(Vec<AuditWarning>, HashSet<String>), Vec<AuditError>> {
     let norm_path = normalize_rel_path(source_path);
     let mut auditor = Auditor::new(
         norm_path,
@@ -1837,7 +1858,7 @@ fn audit_in_memory_with_meta(
     );
     auditor.run();
     if auditor.errors.is_empty() {
-        Ok(auditor.warnings)
+        Ok((auditor.warnings, auditor.reachable_fns))
     } else {
         Err(auditor.errors)
     }
@@ -1917,6 +1938,10 @@ fn is_builtin_pure_fn(name: &str) -> bool {
 
 fn is_under_os_bridge(norm_path: &str) -> bool {
     norm_path.starts_with("os_bridge/") && !norm_path.split('/').any(|seg| seg == "..")
+}
+
+fn is_under_std(norm_path: &str) -> bool {
+    norm_path.starts_with("std/") && !norm_path.split('/').any(|seg| seg == "..")
 }
 
 // ============================================================================
@@ -2215,6 +2240,9 @@ impl<'a> Auditor<'a> {
             let Some(&f) = self.fn_decls.get(&meta.mangled_name) else {
                 continue;
             };
+            if is_under_std(&meta.source_file) && !self.reachable_fns.contains(&meta.mangled_name) {
+                continue;
+            }
             let mut used_reads: BTreeSet<String> = f.reads.iter().cloned().collect();
             if let Some(eff_r) = self.effective_reads.get(&meta.mangled_name) {
                 used_reads.extend(eff_r.iter().cloned());
@@ -2971,12 +2999,15 @@ impl<'a> Auditor<'a> {
         for item in &self.program.items {
             if let Item::Fn(f) = item {
                 if !self.reachable_fns.contains(&f.name) {
+                    let fn_file = self.fn_source_file(&f.name);
+                    if is_under_std(&fn_file) {
+                        continue;
+                    }
                     let root_desc = if self.is_approved_bridge_file {
                         "bridge.lock exports"
                     } else {
                         "'main'"
                     };
-                    let fn_file = self.fn_source_file(&f.name);
                     let fn_disp = self.display_fn_name(&f.name);
                     self.push_error(
                         AuditRule::OrphanFunction,
