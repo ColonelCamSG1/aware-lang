@@ -4017,6 +4017,65 @@ static inline double aware_prop_gen_float(uint64_t *rng, int64_t iter) {{
 static inline bool aware_prop_gen_bool(uint64_t *rng) {{
     return (aware_prop_splitmix64(rng) & 1u) != 0u;
 }}
+
+#define AWARE_PROP_MAX_STR_LEN 64u
+
+static inline AwareString aware_prop_gen_str(uint64_t *rng, int64_t iter, char *buf, size_t max_len) {{
+    uint64_t r = aware_prop_splitmix64(rng);
+    uint64_t tier = (r & 3u);
+    size_t bound = 4u;
+    if (tier == 1u) {{
+        bound = (iter < 10) ? 8u : 16u;
+    }} else if (tier == 2u) {{
+        bound = (iter < 10) ? 16u : 32u;
+    }} else if (tier == 3u) {{
+        bound = (iter < 10) ? 24u : max_len;
+    }}
+    if (bound > max_len) {{
+        bound = max_len;
+    }}
+    size_t len = (size_t)((r >> 2) % (uint64_t)(bound + 1u));
+    for (size_t i = 0u; i < len; ++i) {{
+        uint64_t cr = aware_prop_splitmix64(rng);
+        buf[i] = (char)(32u + (cr % 95u));
+    }}
+    buf[len] = '\0';
+    AwareString out = {{ .ptr = buf, .len = len }};
+    return out;
+}}
+
+static inline int aware_prop_char_rank(unsigned char c) {{
+    if (c == (unsigned char)'a') {{ return 0; }}
+    if (c == (unsigned char)'0') {{ return 1; }}
+    if (c == (unsigned char)' ') {{ return 2; }}
+    if (c > (unsigned char)'a' && c <= (unsigned char)'z') {{ return 3 + (int)(c - (unsigned char)'a'); }}
+    if (c > (unsigned char)'0' && c <= (unsigned char)'9') {{ return 30 + (int)(c - (unsigned char)'0'); }}
+    if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {{ return 40 + (int)(c - (unsigned char)'A'); }}
+    return 100 + (int)c;
+}}
+
+static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
+    fputc('"', fp);
+    for (size_t i = 0u; i < s.len; ++i) {{
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (c == (unsigned char)'"') {{
+            fputs("\\\"", fp);
+        }} else if (c == (unsigned char)'\\') {{
+            fputs("\\\\", fp);
+        }} else if (c == (unsigned char)'\n') {{
+            fputs("\\n", fp);
+        }} else if (c == (unsigned char)'\r') {{
+            fputs("\\r", fp);
+        }} else if (c == (unsigned char)'\t') {{
+            fputs("\\t", fp);
+        }} else if (c >= 0x20u && c <= 0x7Eu) {{
+            fputc((int)c, fp);
+        }} else {{
+            fprintf(fp, "\\x%02x", (unsigned)c);
+        }}
+    }}
+    fputc('"', fp);
+}}
 "#
         );
     }
@@ -6593,7 +6652,7 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
 
         let _ = writeln!(
             self.out,
-            "static bool aware_prop_body_{prop_id}({param_sig}, AwarePropCtx_{prop_id} *aware_ctx, char *aware_prop_err_buf, size_t aware_prop_err_cap) {{"
+            "static bool aware_prop_body_{prop_id}({param_sig}, AwarePropCtx_{prop_id} *aware_ctx, char * volatile aware_prop_err_buf, volatile size_t aware_prop_err_cap) {{"
         );
         if worker_binds.is_empty() {
             let _ = writeln!(self.out, "    (void)aware_ctx;");
@@ -6755,14 +6814,27 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
         self.indent += 1;
 
         for (idx, (_, rty, c_ty)) in resolved_params.iter().enumerate() {
-            let gen_call = match rty {
-                Type::Int => format!("aware_prop_gen_int(&aware_prng_{prop_id}, aware_piter_{prop_id})"),
-                Type::Float => format!("aware_prop_gen_float(&aware_prng_{prop_id}, aware_piter_{prop_id})"),
-                Type::Bool => format!("aware_prop_gen_bool(&aware_prng_{prop_id})"),
-                _ => "0".to_string(),
-            };
-            self.write_indent();
-            let _ = writeln!(self.out, "{c_ty} aware_pgen_{prop_id}_{idx} = {gen_call};");
+            if matches!(rty, Type::String) {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "char aware_pgen_buf_{prop_id}_{idx}[AWARE_PROP_MAX_STR_LEN + 1u];"
+                );
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "{c_ty} aware_pgen_{prop_id}_{idx} = aware_prop_gen_str(&aware_prng_{prop_id}, aware_piter_{prop_id}, aware_pgen_buf_{prop_id}_{idx}, AWARE_PROP_MAX_STR_LEN);"
+                );
+            } else {
+                let gen_call = match rty {
+                    Type::Int => format!("aware_prop_gen_int(&aware_prng_{prop_id}, aware_piter_{prop_id})"),
+                    Type::Float => format!("aware_prop_gen_float(&aware_prng_{prop_id}, aware_piter_{prop_id})"),
+                    Type::Bool => format!("aware_prop_gen_bool(&aware_prng_{prop_id})"),
+                    _ => "0".to_string(),
+                };
+                self.write_indent();
+                let _ = writeln!(self.out, "{c_ty} aware_pgen_{prop_id}_{idx} = {gen_call};");
+            }
         }
 
         let gen_args = (0..resolved_params.len())
@@ -6781,12 +6853,35 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
         self.indent += 1;
 
         // Initialize shrunk candidate tuple from original failing tuple.
-        for (idx, (_, _, c_ty)) in resolved_params.iter().enumerate() {
-            self.write_indent();
-            let _ = writeln!(
-                self.out,
-                "{c_ty} aware_pcur_{prop_id}_{idx} = aware_pgen_{prop_id}_{idx};"
-            );
+        for (idx, (_, rty, c_ty)) in resolved_params.iter().enumerate() {
+            if matches!(rty, Type::String) {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "char aware_pcur_buf_{prop_id}_{idx}[AWARE_PROP_MAX_STR_LEN + 1u];"
+                );
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "if (aware_pgen_{prop_id}_{idx}.len > 0u) {{ memcpy(aware_pcur_buf_{prop_id}_{idx}, aware_pgen_buf_{prop_id}_{idx}, aware_pgen_{prop_id}_{idx}.len); }}"
+                );
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "aware_pcur_buf_{prop_id}_{idx}[aware_pgen_{prop_id}_{idx}.len] = '\\0';"
+                );
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "{c_ty} aware_pcur_{prop_id}_{idx} = {{ .ptr = aware_pcur_buf_{prop_id}_{idx}, .len = aware_pgen_{prop_id}_{idx}.len }};"
+                );
+            } else {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "{c_ty} aware_pcur_{prop_id}_{idx} = aware_pgen_{prop_id}_{idx};"
+                );
+            }
         }
         self.write_indent();
         let _ = writeln!(self.out, "int64_t aware_pshrinks_{prop_id} = 0LL;");
@@ -7092,6 +7187,345 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
                     self.write_indent();
                     self.out.push_str("}\n");
                 }
+                Type::String => {
+                    let cur_buf = format!("aware_pcur_buf_{prop_id}_{idx}");
+                    let cand_buf = format!("aware_pcand_buf_{prop_id}_{idx}");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ({cur_var}.len > 0u) {{");
+                    self.indent += 1;
+                    // Step 1: try empty string ""
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand("aware_str(\"\")"));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_buf}[0] = '\\0';");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var}.len = 0u;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "char {cand_buf}[AWARE_PROP_MAX_STR_LEN + 1u];"
+                    );
+                    // Step 2a: halving length reduction
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "while ({cur_var}.len > 1u && aware_pevals_{prop_id} < 10000LL) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "size_t aware_shalf_{prop_id}_{idx} = {cur_var}.len / 2u;"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "memcpy({cand_buf}, {cur_buf}, aware_shalf_{prop_id}_{idx});"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_shalf_{prop_id}_{idx}] = '\\0';"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "AwareString {cand_var} = {{ .ptr = {cand_buf}, .len = aware_shalf_{prop_id}_{idx} }};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "memcpy({cur_buf}, {cand_buf}, aware_shalf_{prop_id}_{idx} + 1u);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cur_var}.len = aware_shalf_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.write_indent();
+                    self.out.push_str("continue;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "size_t aware_srem_{prop_id}_{idx} = {cur_var}.len - aware_shalf_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "memcpy({cand_buf}, {cur_buf} + aware_shalf_{prop_id}_{idx}, aware_srem_{prop_id}_{idx});"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_srem_{prop_id}_{idx}] = '\\0';"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_var}.len = aware_srem_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "memcpy({cur_buf}, {cand_buf}, aware_srem_{prop_id}_{idx} + 1u);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cur_var}.len = aware_srem_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.write_indent();
+                    self.out.push_str("continue;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.write_indent();
+                    self.out.push_str("break;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 2b: single-character deletion
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "for (size_t aware_sk_{prop_id}_{idx} = 0u; aware_sk_{prop_id}_{idx} < {cur_var}.len && aware_pevals_{prop_id} < 10000LL; ) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "size_t aware_sn_{prop_id}_{idx} = {cur_var}.len - 1u;"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if (aware_sk_{prop_id}_{idx} > 0u) {{ memcpy({cand_buf}, {cur_buf}, aware_sk_{prop_id}_{idx}); }}"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if (aware_sn_{prop_id}_{idx} > aware_sk_{prop_id}_{idx}) {{ memcpy({cand_buf} + aware_sk_{prop_id}_{idx}, {cur_buf} + aware_sk_{prop_id}_{idx} + 1u, aware_sn_{prop_id}_{idx} - aware_sk_{prop_id}_{idx}); }}"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_sn_{prop_id}_{idx}] = '\\0';"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "AwareString {cand_var} = {{ .ptr = {cand_buf}, .len = aware_sn_{prop_id}_{idx} }};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "memcpy({cur_buf}, {cand_buf}, aware_sn_{prop_id}_{idx} + 1u);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cur_var}.len = aware_sn_{prop_id}_{idx};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_sk_{prop_id}_{idx} += 1u;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    // Step 3: character simplification (strictly rank-decreasing)
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "for (size_t aware_sk_{prop_id}_{idx} = 0u; aware_sk_{prop_id}_{idx} < {cur_var}.len && aware_pevals_{prop_id} < 10000LL; ++aware_sk_{prop_id}_{idx}) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "static const unsigned char aware_stgt_{prop_id}_{idx}[3] = {{ (unsigned char)'a', (unsigned char)'0', (unsigned char)' ' }};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "memcpy({cand_buf}, {cur_buf}, {cur_var}.len + 1u);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "AwareString {cand_var} = {{ .ptr = {cand_buf}, .len = {cur_var}.len }};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "for (size_t aware_st_{prop_id}_{idx} = 0u; aware_st_{prop_id}_{idx} < 3u && aware_pevals_{prop_id} < 10000LL; ++aware_st_{prop_id}_{idx}) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "unsigned char aware_tc_{prop_id}_{idx} = aware_stgt_{prop_id}_{idx}[aware_st_{prop_id}_{idx}];"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if (aware_prop_char_rank(aware_tc_{prop_id}_{idx}) < aware_prop_char_rank((unsigned char){cur_buf}[aware_sk_{prop_id}_{idx}])) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_sk_{prop_id}_{idx}] = (char)aware_tc_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cur_buf}[aware_sk_{prop_id}_{idx}] = (char)aware_tc_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.write_indent();
+                    self.out.push_str("break;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_sk_{prop_id}_{idx}] = {cur_buf}[aware_sk_{prop_id}_{idx}];"
+                    );
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "while (aware_pevals_{prop_id} < 10000LL) {{");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "unsigned char aware_cc_{prop_id}_{idx} = (unsigned char){cur_buf}[aware_sk_{prop_id}_{idx}];"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "unsigned char aware_nc_{prop_id}_{idx} = 0u;");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if ((aware_cc_{prop_id}_{idx} > (unsigned char)'a' && aware_cc_{prop_id}_{idx} <= (unsigned char)'z') || (aware_cc_{prop_id}_{idx} > (unsigned char)'0' && aware_cc_{prop_id}_{idx} <= (unsigned char)'9') || (aware_cc_{prop_id}_{idx} > (unsigned char)'A' && aware_cc_{prop_id}_{idx} <= (unsigned char)'Z')) {{"
+                    );
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "aware_nc_{prop_id}_{idx} = (unsigned char)(aware_cc_{prop_id}_{idx} - 1u);"
+                    );
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    self.write_indent();
+                    self.out.push_str("break;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_sk_{prop_id}_{idx}] = (char)aware_nc_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pevals_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (!{}) {{", eval_cand(&cand_var));
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cur_buf}[aware_sk_{prop_id}_{idx}] = (char)aware_nc_{prop_id}_{idx};"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pshrinks_{prop_id} += 1LL;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_pimp_{prop_id} = true;");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("} else {\n");
+                    self.indent += 1;
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{cand_buf}[aware_sk_{prop_id}_{idx}] = {cur_buf}[aware_sk_{prop_id}_{idx}];"
+                    );
+                    self.write_indent();
+                    self.out.push_str("break;\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
                 _ => {}
             }
         }
@@ -7106,7 +7540,7 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
         self.write_indent();
         let _ = writeln!(
             self.out,
-            "fprintf(stderr, \"aware property failed at %s:%d (seed=%\" PRIu64 \", run=%\" PRId64 \"/%\" PRId64 \", shrinks=%\" PRId64 \"):\\n\", {src_file_c}, {}, aware_pseed_{prop_id}, aware_piter_{prop_id} + 1LL, {run_count}LL, aware_pshrinks_{prop_id});",
+            "fprintf(stderr, \"aware property failed at %s:%d (seed=%\" PRIu64 \", run=%\" PRId64 \"/%\" PRId64 \", shrinks=%\" PRId64 \"):\\n\", {src_file_c}, {}, aware_pseed_{prop_id}, (int64_t)(aware_piter_{prop_id} + 1LL), (int64_t){run_count}LL, aware_pshrinks_{prop_id});",
             span.line
         );
         self.write_indent();
@@ -7139,6 +7573,11 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
                         "fprintf(stderr, \"{sep}{name} = %s\", {v} ? \"true\" : \"false\");"
                     );
                 }
+                Type::String => {
+                    let _ = writeln!(self.out, "fprintf(stderr, \"{sep}{name} = \");");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_prop_fprint_escaped_str(stderr, {v});");
+                }
                 _ => {}
             }
         }
@@ -7166,6 +7605,11 @@ static inline bool aware_prop_gen_bool(uint64_t *rng) {{
                         self.out,
                         "fprintf(stderr, \"{sep}{name} = %s\", {v} ? \"true\" : \"false\");"
                     );
+                }
+                Type::String => {
+                    let _ = writeln!(self.out, "fprintf(stderr, \"{sep}{name} = \");");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "aware_prop_fprint_escaped_str(stderr, {v});");
                 }
                 _ => {}
             }

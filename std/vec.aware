@@ -2,6 +2,8 @@
 // Pure (`r [] w []`), zero heap allocations, explicit fixed capacity bounds.
 
 const VEC_MAX_CAP: Int = 256;
+const STR_VEC_MAX_CAP: Int = 64;
+const STR_VEC_ITEM_CAP: Int = 64;
 
 struct IntVec {
     data: [Int; VEC_MAX_CAP],
@@ -23,6 +25,17 @@ struct FloatVec {
 struct FloatVecResult {
     ok: Bool,
     value: Float,
+}
+
+struct StrVec {
+    data: [Str<STR_VEC_ITEM_CAP>; STR_VEC_MAX_CAP],
+    len: Int,
+    cap: Int,
+}
+
+struct StrVecResult {
+    ok: Bool,
+    value: Str<STR_VEC_ITEM_CAP>,
 }
 
 fn vec_int_new(capacity: Int) -> IntVec r [] w [] {
@@ -84,6 +97,15 @@ fn vec_int_clear(inout v: IntVec) -> Void r [] w [] {
     v.len = 0;
 }
 
+fn vec_int_contains(in v: IntVec, val: Int) -> Bool r [] w [] {
+    for i in 0..v.len {
+        if (v.data[i] == val) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn vec_float_new(capacity: Int) -> FloatVec r [] w [] {
     let bounded = clamp(capacity, 0, VEC_MAX_CAP);
     return FloatVec {
@@ -141,4 +163,72 @@ fn vec_float_cap(in v: FloatVec) -> Int r [] w [] {
 
 fn vec_float_clear(inout v: FloatVec) -> Void r [] w [] {
     v.len = 0;
+}
+
+fn vec_str_new(capacity: Int) -> StrVec r [] w [] {
+    let bounded = clamp(capacity, 0, STR_VEC_MAX_CAP);
+    return StrVec {
+        data: [""; STR_VEC_MAX_CAP],
+        len: 0,
+        cap: bounded,
+    };
+}
+
+fn vec_str_push(inout v: StrVec, val: String) -> Bool r [] w [] {
+    if (v.len >= v.cap || val.len() > STR_VEC_ITEM_CAP) {
+        return false;
+    }
+    v.data[v.len] = val;
+    v.len += 1;
+    return true;
+}
+
+fn vec_str_get(in v: StrVec, idx: Int) -> StrVecResult r [] w [] {
+    if (idx < 0 || idx >= v.len) {
+        return StrVecResult { ok: false, value: "" };
+    }
+    return StrVecResult {
+        ok: true,
+        value: v.data[idx],
+    };
+}
+
+fn vec_str_set(inout v: StrVec, idx: Int, val: String) -> Bool r [] w [] {
+    if (idx < 0 || idx >= v.len || val.len() > STR_VEC_ITEM_CAP) {
+        return false;
+    }
+    v.data[idx] = val;
+    return true;
+}
+
+fn vec_str_pop(inout v: StrVec) -> StrVecResult r [] w [] {
+    if (v.len <= 0) {
+        return StrVecResult { ok: false, value: "" };
+    }
+    v.len -= 1;
+    return StrVecResult {
+        ok: true,
+        value: v.data[v.len],
+    };
+}
+
+fn vec_str_len(in v: StrVec) -> Int r [] w [] {
+    return v.len;
+}
+
+fn vec_str_cap(in v: StrVec) -> Int r [] w [] {
+    return v.cap;
+}
+
+fn vec_str_clear(inout v: StrVec) -> Void r [] w [] {
+    v.len = 0;
+}
+
+fn vec_str_contains(in v: StrVec, val: String) -> Bool r [] w [] {
+    for i in 0..v.len {
+        if (v.data[i] == val) {
+            return true;
+        }
+    }
+    return false;
 }

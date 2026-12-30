@@ -9662,13 +9662,16 @@ impl<'a> Auditor<'a> {
                         continue;
                     }
                     let resolved = env.resolve_type(&p.ty);
-                    if !matches!(resolved, Type::Int | Type::Float | Type::Bool) {
+                    if !matches!(
+                        resolved,
+                        Type::Int | Type::Float | Type::Bool | Type::String
+                    ) {
                         self.push_error(
                             AuditRule::TypeSafety,
                             fn_file.to_string(),
                             Some(p.span),
                             format!(
-                                "unsupported generated parameter type '{resolved}' for '{}' in 'forall (...)' (supported types: Int, Float, Bool)",
+                                "unsupported generated parameter type '{resolved}' for '{}' in 'forall (...)' (supported types: Int, Float, Bool, String)",
                                 p.name
                             ),
                         );
@@ -16769,7 +16772,7 @@ mod tests {
         std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
-        // 1. Valid forall across Int, Float, Bool composed with mock + assert in test mode
+        // 1. Valid forall across Int, Float, Bool, String composed with mock + assert in test mode
         let ok_src = r#"
             import "os_bridge/fs.aware";
 
@@ -16784,8 +16787,9 @@ mod tests {
 
             fn main() -> Int r [PropHits, OsFs] w [PropHits] {
                 PropHits[0].n = 0;
-                forall (x: Int, y: Float, flag: Bool) runs = 50, seed = 7 {
+                forall (x: Int, y: Float, flag: Bool, s: String) runs = 50, seed = 7 {
                     assert(x + 0 == x, "identity");
+                    assert(s.len() >= 0, "non-negative string len");
                     mock (fs_exists => fake_exists) {
                         if (flag && !fs_exists("ok")) {
                             return false;
@@ -16811,11 +16815,11 @@ mod tests {
             "expected non-test mode rejection, got: {non_test_errs:?}"
         );
 
-        // 3. Unsupported generated type (String) rejected
+        // 3. Unsupported generated type (List<Int>) rejected
         let bad_ty_src = r#"
             fn main() -> Int r [] w [] {
-                forall (s: String) {
-                    return s.len() >= 0;
+                forall (xs: List<Int>) {
+                    return xs.len() >= 0;
                 }
                 return 0;
             }
@@ -16823,11 +16827,11 @@ mod tests {
         let bad_ty_path = dir.join("bad_ty.aware");
         std::fs::write(&bad_ty_path, bad_ty_src).unwrap();
         let ty_errs = audit_project_file_with_options(&bad_ty_path, &parse(bad_ty_src), true)
-            .expect_err("unsupported forall param type String must fail Stage 3");
+            .expect_err("unsupported forall param type List<Int> must fail Stage 3");
         assert!(
             ty_errs
                 .iter()
-                .any(|e| e.rule == AuditRule::TypeSafety && e.message.contains("unsupported generated parameter type 'String'")),
+                .any(|e| e.rule == AuditRule::TypeSafety && e.message.contains("unsupported generated parameter type 'List<Int>'")),
             "expected unsupported param type error, got: {ty_errs:?}"
         );
 

@@ -306,7 +306,7 @@ import "os_bridge/sdl3.aware";                       // locked Zone 1 OS bridge
 - **Caller-Enforced `r`/`w` Ceilings:** Every function inside an imported core file may only declare/use (directly or transitively) `r` and `w` components within the importing ceiling (`r [] w []` by default when omitted). If the same file is imported from multiple sites with different ceilings, Stage 3 enforces the **strictest ceiling** (intersection of all callers' ceilings) so access is never silently widened.
 - **Standard Library (`std/`):** Resolves against the project root (nearest ancestor containing `bridge.lock`) from both the root and nested subdirectories, tree-shakes unused `std/` functions cleanly out of generated C11, and enforces `r`/`w` ceilings on every reachable `std/` function:
   - `std/str.aware` (`str::`, pure `r [] w []`): `str_len`, `str_eq`, `str_contains`, `str_starts_with`, `str_find`, `str_find_from`, `str_is_space`, `str_trim`, `str_slice`, `str_split_first`, `str_split_at`, `str_parse_int`, `str_parse_float` with explicit result structs (`StrSliceResult`, `StrSplitResult`, `IntParseResult`, `FloatParseResult`).
-  - `std/vec.aware` (`vec::`, pure `r [] w []`): zero-heap fixed-capacity stack vectors `IntVec` / `FloatVec` (`VEC_MAX_CAP = 256`) with `vec_int_new`/`vec_float_new`, `push`, `get`, `set`, `pop`, `len`, `cap`, and `clear` (`IntVecResult` / `FloatVecResult`).
+  - `std/vec.aware` (`vec::`, pure `r [] w []`): zero-heap fixed-capacity stack vectors `IntVec` / `FloatVec` (`VEC_MAX_CAP = 256`) and `StrVec` (`STR_VEC_MAX_CAP = 64`, items stored as persistent `Str<STR_VEC_ITEM_CAP>` with `STR_VEC_ITEM_CAP = 64` for `brief`-safe ownership) with `new`, `push`, `get`, `set`, `pop`, `len`, `cap`, `clear`, plus `vec_int_contains` and `vec_str_contains` (`IntVecResult` / `FloatVecResult` / `StrVecResult`).
   - `std/fs.aware` (`fs::`, built on locked `os_bridge/fs.aware`): `exists`, `read_text` (`FsReadResult`), `write_text`, and pure line helpers `count_lines`, `next_line`, `next_line_from` (`FsLineCursor`), `line_at` (`FsLineSplit`).
 
 ### 3.7 Fixed-Size Persistent Strings (`Str<N>`)
@@ -499,9 +499,11 @@ fn main() -> Int r [FakeFs, OsFs] w [FakeFs] {
 - **Deterministic Unwinding:** Exiting a `mock` block normally or early via `return`, `break`, `continue`, or `try` `longjmp` deterministically restores the previous bridge handler (supporting nested `mock` blocks cleanly with zero heap allocations).
 
 ### 4.5 Deterministic Property-Based Testing (`forall (...) { ... }`) & Shrinking
-In test mode (`awarec test` or `--test`), `forall` runs deterministic property-based tests over generated primitive inputs (`Int`, `Float`, `Bool`) using an embedded zero-heap `splitmix64` PRNG (zero OS entropy) and automatically shrinks failing counterexamples:
+In test mode (`awarec test` or `--test`), `forall` runs deterministic property-based tests over generated primitive inputs (`Int`, `Float`, `Bool`, `String`) using an embedded zero-heap `splitmix64` PRNG (zero OS entropy) and automatically shrinks failing counterexamples:
 
 ```aware
+import "std/str.aware";
+
 fn clamp_non_neg(x: Int) -> Int r [] w [] {
     if (x < 0) {
         return 0;
@@ -510,8 +512,10 @@ fn clamp_non_neg(x: Int) -> Int r [] w [] {
 }
 
 fn main() -> Int r [] w [] {
-    forall (x: Int, y: Float, flag: Bool) runs = 200, seed = 42 {
+    forall (x: Int, y: Float, flag: Bool, s: String) runs = 200, seed = 42 {
         assert(clamp_non_neg(x) >= 0, "must be non-negative");
+        let trimmed = str::str_trim(s);
+        assert(str::str_eq(trimmed, str::str_trim(trimmed)), "trim idempotent");
         if (flag) {
             return (y - y) == 0.0;
         }
@@ -521,8 +525,8 @@ fn main() -> Int r [] w [] {
 }
 ```
 
-- **Header Options & Replay (`--seed=<u64>`):** Defaults to `runs = 100` and deterministic seed `123456789` (customizable per block via optional `runs = N` / `seed = S` clauses, overridden at the CLI via `awarec test --seed=<u64>` or `AWARE_PROP_SEED=<u64>` for exact replay).
-- **Pass/Fail & Shrinking:** A property body fails if it executes `return false;`, fails an `assert(cond[, msg])`, or triggers an unhandled `fail`/runtime fault (falling off the end or `return true;` passes). On failure, Aware deterministically shrinks the tuple toward the simplest counterexample (`Int` toward `0`, `Float` toward `0.0` with integer snapping, `Bool` `true -> false`), prints the seed, run number, shrink count, reason, original inputs, shrunk inputs, and replay command to `stderr`, and exits non-zero.
+- **Header Options & Replay (`--seed=<u64>`):** Defaults to `runs = 100` and deterministic seed `123456789` (customizable per block via optional `runs = N` / `seed = S` clauses, overridden at the CLI via `awarec test --seed=<u64>` or `AWARE_PROP_SEED=<u64>` for exact replay). Generated `String` values use a deterministic printable ASCII alphabet (`0x20..=0x7E`) up to 64 bytes stored in a fixed stack buffer (zero heap allocations).
+- **Pass/Fail & Shrinking:** A property body fails if it executes `return false;`, fails an `assert(cond[, msg])`, or triggers an unhandled `fail`/runtime fault (falling off the end or `return true;` passes). On failure, Aware deterministically shrinks the tuple toward the simplest counterexample (`Int` toward `0`, `Float` toward `0.0` with integer snapping, `Bool` `true -> false`, `String` toward `""` via chunk/character deletion and character simplification toward `'a'`/`'0'`/`' '`), prints the seed, run number, shrink count, reason, original inputs (with escaped quoted strings), shrunk inputs, and replay command to `stderr`, and exits non-zero.
 - **Composes with `mock (...)`:** `forall` blocks may contain or sit inside `mock (...)` blocks so both pure invariants and mocked side-effecting components work together under full Rules 1–6 enforcement.
 - **Zero Production Overhead:** Normal builds (`awarec run` / `awarec build` without `--test`) reject `forall (...)` at compile time and emit zero PRNG or shrinker code in generated C11.
 

@@ -173,6 +173,10 @@ fn cli_std_modules_work_with_mock_forall_ceilings_and_nested_subdir_imports() {
                 // Explicit capacity-overflow rejection (no hidden reallocation)
                 assert(!vec::vec_int_push(iv, 40));
                 assert(vec::vec_int_len(iv) == 3);
+                assert(vec::vec_int_contains(iv, 10));
+                assert(vec::vec_int_contains(iv, 20));
+                assert(vec::vec_int_contains(iv, 30));
+                assert(!vec::vec_int_contains(iv, 40));
 
                 let g1 = vec::vec_int_get(iv, 1);
                 assert(g1.ok && g1.value == 20);
@@ -182,13 +186,16 @@ fn cli_std_modules_work_with_mock_forall_ceilings_and_nested_subdir_imports() {
                 assert(vec::vec_int_set(iv, 1, 99));
                 assert(!vec::vec_int_set(iv, -1, 5));
                 assert(!vec::vec_int_set(iv, 3, 5));
+                assert(vec::vec_int_contains(iv, 99) && !vec::vec_int_contains(iv, 20));
                 let g1_after = vec::vec_int_get(iv, 1);
                 assert(g1_after.ok && g1_after.value == 99);
 
                 let p1 = vec::vec_int_pop(iv);
                 assert(p1.ok && p1.value == 30 && vec::vec_int_len(iv) == 2);
+                assert(!vec::vec_int_contains(iv, 30));
                 vec::vec_int_clear(iv);
                 assert(vec::vec_int_len(iv) == 0);
+                assert(!vec::vec_int_contains(iv, 10));
                 let p_empty = vec::vec_int_pop(iv);
                 assert(!p_empty.ok && p_empty.value == 0);
 
@@ -205,6 +212,62 @@ fn cli_std_modules_work_with_mock_forall_ceilings_and_nested_subdir_imports() {
                 assert(fp.ok && abs(fp.value - 2.5) < 0.0001 && vec::vec_float_len(fv) == 1);
                 vec::vec_float_clear(fv);
                 assert(vec::vec_float_len(fv) == 0);
+
+                // StrVec coverage: persistent Str<64> items, brief-safe push, bounds & item-cap checks
+                let mut sv = vec::vec_str_new(3);
+                assert(vec::vec_str_cap(sv) == 3);
+                assert(vec::vec_str_len(sv) == 0);
+                assert(!vec::vec_str_contains(sv, "host"));
+                brief {
+                    let k1 = "ho" + "st";
+                    let k2 = "po" + "rt";
+                    assert(vec::vec_str_push(sv, k1));
+                    assert(vec::vec_str_push(sv, k2));
+                }
+                // Oversized item (> STR_VEC_ITEM_CAP = 64 bytes) cleanly returns false instead of crashing
+                assert(!vec::vec_str_push(sv, "01234567890123456789012345678901234567890123456789012345678901234"));
+                assert(vec::vec_str_len(sv) == 2);
+                assert(vec::vec_str_push(sv, "mode"));
+                assert(!vec::vec_str_push(sv, "extra"));
+                assert(vec::vec_str_len(sv) == 3);
+                assert(vec::vec_str_contains(sv, "host"));
+                assert(vec::vec_str_contains(sv, "port"));
+                assert(vec::vec_str_contains(sv, "mode"));
+                assert(!vec::vec_str_contains(sv, "missing"));
+
+                let sg0 = vec::vec_str_get(sv, 0);
+                assert(sg0.ok && sg0.value == "host");
+                let sg_oob = vec::vec_str_get(sv, 3);
+                assert(!sg_oob.ok && sg_oob.value == "");
+
+                assert(vec::vec_str_set(sv, 1, "timeout"));
+                assert(!vec::vec_str_set(sv, -1, "bad"));
+                assert(!vec::vec_str_set(sv, 0, "01234567890123456789012345678901234567890123456789012345678901234"));
+                assert(vec::vec_str_contains(sv, "timeout") && !vec::vec_str_contains(sv, "port"));
+
+                let sp = vec::vec_str_pop(sv);
+                assert(sp.ok && sp.value == "mode" && vec::vec_str_len(sv) == 2);
+                assert(!vec::vec_str_contains(sv, "mode"));
+                vec::vec_str_clear(sv);
+                assert(vec::vec_str_len(sv) == 0);
+                assert(!vec::vec_str_contains(sv, "host"));
+                let sp_empty = vec::vec_str_pop(sv);
+                assert(!sp_empty.ok && sp_empty.value == "");
+
+                // Property check: StrVec push/contains/pop with generated Strings
+                forall (a: String, b: String) runs = 100, seed = 3300 {
+                    let mut ks = vec::vec_str_new(2);
+                    assert(vec::vec_str_cap(ks) == 2);
+                    assert(vec::vec_str_push(ks, a));
+                    assert(vec::vec_str_contains(ks, a));
+                    assert(vec::vec_str_push(ks, b));
+                    assert(vec::vec_str_contains(ks, b));
+                    let popped = vec::vec_str_pop(ks);
+                    assert(popped.ok && popped.value == b);
+                    let first = vec::vec_str_get(ks, 0);
+                    assert(first.ok && first.value == a);
+                    return true;
+                }
 
                 // Property check: bounded capacity clamp & LIFO push/pop invariant
                 forall (cap_req: Int, x: Int, y: Int) runs = 100, seed = 77 {

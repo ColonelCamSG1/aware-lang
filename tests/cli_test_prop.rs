@@ -198,3 +198,128 @@ fn cli_test_property_based_testing_shrinking_seed_replay_and_zero_prod_overhead(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_test_forall_string_generation_shrinking_and_seed_replay() {
+    let bin = env!("CARGO_BIN_EXE_awarec");
+    let dir = env::temp_dir().join(format!("awarec_cli_test_prop_str_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let init_out = Command::new(bin)
+        .args(["init", dir.to_str().unwrap()])
+        .output()
+        .expect("failed to run awarec init");
+    assert!(init_out.status.success());
+
+    // 1. Passing String property: printable ASCII bounds + std/str trim idempotence
+    let str_pass = dir.join("prop_str_pass.aware");
+    fs::write(
+        &str_pass,
+        r#"
+            import "std/str.aware";
+
+            fn main() -> Int r [] w [] {
+                forall (s: String) runs = 200, seed = 3301 {
+                    assert(s.len() >= 0 && s.len() <= 64, "bounded generated string length");
+                    for i in 0..s.len() {
+                        let b = s.byte_at(i);
+                        assert(b >= 32 && b <= 126, "printable ASCII only");
+                    }
+                    let t1 = str::str_trim(s);
+                    let t2 = str::str_trim(t1);
+                    assert(str::str_eq(t1, t2), "trim must be idempotent");
+                    assert(t1.len() <= s.len(), "trim cannot lengthen string");
+                    return true;
+                }
+                return 0;
+            }
+        "#,
+    )
+    .unwrap();
+    let pass_out = Command::new(bin)
+        .args(["test", "prop_str_pass.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run prop_str_pass.aware");
+    assert!(
+        pass_out.status.success(),
+        "passing String property failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+
+    // 2. Failing String length property shrinks cleanly to `"aaa"` and replays identically with `--seed`
+    let str_len_fail = dir.join("prop_str_len_fail.aware");
+    fs::write(
+        &str_len_fail,
+        r#"
+            fn main() -> Int r [] w [] {
+                forall (s: String, n: Int) runs = 150 {
+                    if (n == 99999999) {
+                        return true;
+                    }
+                    return s.len() < 3;
+                }
+                return 0;
+            }
+        "#,
+    )
+    .unwrap();
+    let len_run_1 = Command::new(bin)
+        .args(["test", "--seed=5150", "prop_str_len_fail.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run prop_str_len_fail.aware");
+    assert!(!len_run_1.status.success());
+    let len_err_1 = String::from_utf8_lossy(&len_run_1.stderr);
+    assert!(
+        len_err_1.contains("seed=5150")
+            && len_err_1.contains("original: s = \"")
+            && len_err_1.contains("shrunk:   s = \"aaa\", n = 0")
+            && len_err_1.contains("replay:   awarec test --seed=5150"),
+        "expected String length counterexample to shrink to \"aaa\", got:\n{len_err_1}"
+    );
+    let len_run_2 = Command::new(bin)
+        .args(["test", "prop_str_len_fail.aware", "--seed=5150"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to replay prop_str_len_fail.aware");
+    assert!(!len_run_2.status.success());
+    assert_eq!(
+        len_run_1.stderr, len_run_2.stderr,
+        "replaying String property with --seed=5150 must produce identical stderr"
+    );
+
+    // 3. Failing String substring property shrinks down to the exact single offending delimiter `"="`
+    let str_delim_fail = dir.join("prop_str_delim_fail.aware");
+    fs::write(
+        &str_delim_fail,
+        r#"
+            import "std/str.aware";
+
+            fn main() -> Int r [] w [] {
+                forall (s: String) runs = 300 {
+                    assert(!str::str_contains(s, "="), "unexpected equals sign");
+                    return true;
+                }
+                return 0;
+            }
+        "#,
+    )
+    .unwrap();
+    let delim_run = Command::new(bin)
+        .args(["test", "--seed=7777", "prop_str_delim_fail.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run prop_str_delim_fail.aware");
+    assert!(!delim_run.status.success());
+    let delim_err = String::from_utf8_lossy(&delim_run.stderr);
+    assert!(
+        delim_err.contains("seed=7777")
+            && delim_err.contains("reason:   unexpected equals sign")
+            && delim_err.contains("shrunk:   s = \"=\""),
+        "expected substring failure to shrink to \"=\", got:\n{delim_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
