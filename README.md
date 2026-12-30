@@ -6,11 +6,11 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.27.0 Alpha ]
+                       [ v0.31.0 Alpha ]
 
 ---
 
-**Status:** Experimental alpha — under active development. Expect rough edges, breaking changes, and incomplete standard library coverage.
+**Status:** Experimental alpha — under active development. Expect rough edges, breaking changes, and evolving standard library coverage.
 
 Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming language designed for deterministic, high-performance native software and real-time simulations on `x86_64` Linux and Windows. Its compiler (`awarec`, written in Rust) lowers Aware code to portable C11 and enforces strict memory layouts, explicit `r`/`w` component contracts, OS-boundary isolation, and compile-time audit rules.
 
@@ -28,8 +28,11 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
   - `brief { ... }` bump-allocated scratch arenas and `loan { ... }` tracked heap scopes with strict escape analysis.
 - **Strict Contracts & AI-Audit Rules (Hard Compile Errors)**
   - Mandatory `r [...] w [...]` read/write contracts on core functions and caller-enforced ceilings on `import`ed modules.
-  - Automatic `filename::` namespacing for imported `.aware` modules.
-  - Compile-time rejection of orphan functions, unread variables, dead-end writes, and unapproved OS calls.
+  - Automatic `filename::` namespacing for imported `.aware` modules, plus a small zero-hidden-allocation standard library (`std/str.aware`, `std/vec.aware`, `std/fs.aware`).
+  - Compile-time rejection of orphan functions, unread variables, dead-end writes, and unapproved OS calls—with plain-text diagnostics, error codes (`E0101`–`E0307`), carets, and actionable `help:` hints.
+- **Built-In Deterministic Testing (`awarec test`)**
+  - Scoped `mock (bridge_fn => stub_fn) { ... }` swappable test bridges with zero overhead in production builds.
+  - Deterministic `forall (...)` property-based tests with automatic shrinking and `--seed=<u64>` replay.
 - **Two-Zone OS Bridge (`os_bridge/` + `bridge.lock`)**
   - Raw `extern fn` bindings are restricted to `os_bridge/` and verified against SHA-256 hashes and permissions in `bridge.lock`.
   - **`os_bridge/sdl3.aware`**: SDL3 2D rendering (with batched lines/triangles), BMP textures, input, audio, and timers.
@@ -41,20 +44,40 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
 
 ---
 
-## Requirements
+## Quick Install
 
-- **Rust** toolchain (`cargo`) to build `awarec`.
-- **C11 compiler:** `gcc` or `clang` on Linux (`--target linux`, default), or `x86_64-w64-mingw32-gcc` for Windows cross-compilation (`--target windows`).
-- **SDL3** development headers and library (`<SDL3/SDL.h>` / `libSDL3`) on Linux for `os_bridge/sdl3.aware` and `os_bridge/gfx3d.aware`. (A MinGW `x86_64` SDL3 SDK is bundled under `os_bridge/win32/` for Windows builds.)
-- **OpenGL 4.6 Core** or **Vulkan 1.4** capable GPU/driver for `os_bridge/gfx3d.aware`.
+Install prebuilt `x86_64` binaries directly from [GitHub Releases](https://github.com/ColonelCamSG1/aware-lang/releases) — no Rust toolchain required:
 
----
+### Windows (PowerShell)
 
-## Installation
+```powershell
+irm https://raw.githubusercontent.com/ColonelCamSG1/aware-lang/main/install.ps1 | iex
+```
 
-### Linux
+Extracts to `%LOCALAPPDATA%\Aware`, adds it to your User `PATH`, and verifies `awarec --version`.
 
-**1. Install dependencies:** Rust (`cargo`/`rustc`), GCC, Git, and SDL3 development files (plus optional Vulkan headers/loader for `--gfx3d=vulkan`):
+### Linux (`x86_64`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ColonelCamSG1/aware-lang/main/install.sh | sh
+```
+
+Extracts to `~/.aware` (and symlinks `~/.local/bin/awarec` when `~/.local/bin` is on your `PATH`), then verifies `awarec --version`.
+
+### Prerequisites
+
+- **C11 compiler (`gcc` or `clang`) — required to build Aware programs:** `awarec` emits portable C11 and invokes `gcc` to link native executables.
+  - **Linux:** `sudo dnf install gcc` (Fedora), `sudo apt install gcc` (Debian/Ubuntu), or `sudo pacman -S gcc` (Arch).
+  - **Windows:** Install a lightweight C compiler such as [w64devkit](https://github.com/skeeto/w64devkit/releases) (unzip and add its `bin` folder to `PATH`) or MSYS2 UCRT64 (`pacman -S mingw-w64-ucrt-x86_64-gcc`).
+- **SDL3 & Vulkan — optional (only for 2D/3D graphics bridges):** Needed only if your program imports `os_bridge/sdl3.aware` or `os_bridge/gfx3d.aware` (`--gfx3d=opengl` / `--gfx3d=vulkan`). On Linux install `SDL3-devel` / `sdl3` (and optional Vulkan headers/loader); Windows builds use the MinGW SDL3 SDK bundled in `os_bridge/win32/`.
+- **Windows Smart App Control:** Unsigned prebuilt or freshly compiled `.exe` binaries may be blocked on systems with Smart App Control strictly enforced.
+
+<details>
+<summary><strong>Build from Source (Rust + GCC / MSYS2)</strong></summary>
+
+#### Linux (from source)
+
+1. Install Rust (`cargo`/`rustc`), GCC, Git, and optional SDL3 / Vulkan development packages:
 
 ```bash
 # Fedora
@@ -66,37 +89,24 @@ sudo pacman -S rust gcc git sdl3 vulkan-headers vulkan-icd-loader
 
 *(On Debian/Ubuntu or other distros, install `gcc`, `git`, Rust via `rustup`, and your distro's SDL3 / Vulkan development packages.)*
 
-**2. Clone, build, and install `awarec`:**
+2. Clone, build, and install `awarec`:
 
 ```bash
 mkdir -p ~/.local/bin
 git clone https://github.com/ColonelCamSG1/aware-lang.git && cd aware-lang && cargo build --release && cp target/release/awarec ~/.local/bin/awarec
-```
-
-*(Make sure `~/.local/bin` is on your `PATH`, or install directly via `cargo install --path .`.)*
-
-**3. Verify the installation:**
-
-```bash
 awarec --version
 ```
 
----
+#### Windows (MSYS2 UCRT64 + Rust GNU Toolchain)
 
-### Windows (MSYS2 UCRT64 + Rust GNU Toolchain)
-
-**1. Install Git and Rust (GNU toolchain):**
-
-Install [Git for Windows](https://git-scm.com/download/win) and [Rustup](https://rustup.rs/), then switch Rust to the GNU target:
+1. Install [Git for Windows](https://git-scm.com/download/win) and [Rustup](https://rustup.rs/), then switch Rust to the GNU target:
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-gnu
 rustup default stable-x86_64-pc-windows-gnu
 ```
 
-**2. Install MSYS2 and native C11 / SDL3 dependencies:**
-
-Install [MSYS2](https://www.msys2.org/), open the **MSYS2 UCRT64** terminal, and install GCC and SDL3 (plus optional Vulkan headers/loader for `--gfx3d=vulkan`):
+2. Install [MSYS2](https://www.msys2.org/), open the **MSYS2 UCRT64** terminal, and install GCC and SDL3 (plus optional Vulkan headers/loader for `--gfx3d=vulkan`):
 
 ```bash
 pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sdl3
@@ -106,7 +116,7 @@ pacman -S mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-load
 
 *(Add `C:\msys64\ucrt64\bin` to your Windows `PATH` if you also want to invoke `awarec` from PowerShell or Command Prompt.)*
 
-**3. Clone, build, and install `awarec.exe` (inside the MSYS2 UCRT64 terminal):**
+3. Clone, build, and install `awarec.exe` inside the MSYS2 UCRT64 terminal:
 
 ```bash
 git clone https://github.com/ColonelCamSG1/aware-lang.git
@@ -116,21 +126,24 @@ cp target/release/awarec.exe "$USERPROFILE/.cargo/bin/awarec.exe"
 awarec --version
 ```
 
-*(You can also copy `target\release\awarec.exe` into `%USERPROFILE%\.cargo\bin\` or any folder on your `PATH`. Run `cargo clean` afterward if you want to reclaim build artifacts — total setup footprint including Rust + MSYS2 is ~3.5–6 GB.)*
+*(Run `cargo clean` afterward if you want to reclaim build artifacts — total setup footprint including Rust + MSYS2 is ~3.5–6 GB.)*
 
-> **Note:** Windows Smart App Control may block freshly compiled unsigned `.exe` binaries on strict systems unless Smart App Control is off or the executable is allowed.
+</details>
 
 ---
 
 ## Quick Start
 
 ```bash
-# Scaffold a starter project (creates main.aware, os_bridge/, bridge.lock, GEMINI.md)
+# Scaffold a starter project (creates main.aware, std/, os_bridge/, bridge.lock, GEMINI.md)
 awarec init my_app
 cd my_app
 
 # Compile and run ./main.aware immediately
 awarec run
+
+# Run tests with swappable `mock (...)` bridges and `forall (...)` property checks
+awarec test tests.aware --seed=42
 
 # Compile and run a specific file (forwarding extra args after --)
 awarec run app.aware -- --demo
