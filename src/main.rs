@@ -971,6 +971,7 @@ mod tests {
         assert!(lock_before.exports.contains_key("gfx3d_shadows_set_enabled"));
         assert!(lock_before.exports.contains_key("gfx3d_shadows_set_bounds"));
         assert!(lock_before.exports.contains_key("gfx3d_shadows_set_bias"));
+        assert!(lock_before.exports.contains_key("gfx3d_shadows_set_cast"));
         assert!(lock_before.exports.contains_key("gfx3d_time_ticks_us"));
 
         let io_path = dir.join("os_bridge").join("io.aware");

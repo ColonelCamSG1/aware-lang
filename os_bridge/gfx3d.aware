@@ -20,6 +20,16 @@ const KEY_DOWN: Int = 81;
 const KEY_LEFT: Int = 80;
 const KEY_RIGHT: Int = 79;
 const KEY_LSHIFT: Int = 225;
+const KEY_1: Int = 30;
+const KEY_2: Int = 31;
+const KEY_3: Int = 32;
+const KEY_4: Int = 33;
+const KEY_5: Int = 34;
+const KEY_6: Int = 35;
+const KEY_7: Int = 36;
+const KEY_8: Int = 37;
+const KEY_9: Int = 38;
+const KEY_0: Int = 39;
 
 // --- Raw C-FFI bindings (implemented in gfx3d_gl_bridge.c / gfx3d_vk_bridge.c) ---
 extern fn aware_gfx3d_open(title: String, width: Int, height: Int) -> Int r [] w [Display];
@@ -66,6 +76,7 @@ extern fn aware_gfx3d_shadows_set_bounds(
     far_plane: Float
 ) -> Void r [] w [Display];
 extern fn aware_gfx3d_shadows_set_bias(bias: Float) -> Void r [] w [Display];
+extern fn aware_gfx3d_shadows_set_cast(enabled: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_mesh_create(in verts: [Float], in indices: [Int]) -> Int r [] w [Display];
 extern fn aware_gfx3d_mesh_destroy(handle: Int) -> Void r [] w [Display];
 extern fn aware_gfx3d_texture_create(in rgba: [Int], width: Int, height: Int) -> Int r [] w [Display];
@@ -202,6 +213,10 @@ fn gfx3d_shadows_set_bounds(
 
 fn gfx3d_shadows_set_bias(bias: Float) -> Void r [] w [Display] {
     aware_gfx3d_shadows_set_bias(bias);
+}
+
+fn gfx3d_shadows_set_cast(enabled: Int) -> Void r [] w [Display] {
+    aware_gfx3d_shadows_set_cast(enabled);
 }
 
 // --- Mesh & Texture Upload / Drawing (w [Display]) ---

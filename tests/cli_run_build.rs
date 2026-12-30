@@ -199,5 +199,44 @@ fn cli_run_and_build_defaults_arg_forwarding_and_missing_main_errors() {
         );
     }
 
+    // 6. Verify project-root-relative `import "os_bridge/gfx3d.aware";` works from a nested subdirectory
+    let sub_dir = proj_dir.join("examples/showcase");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(
+        sub_dir.join("main.aware"),
+        r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [Display, Input] w [Display, OsConsole] {
+                let name = gfx3d_backend_name();
+                let keys = gfx3d_key_down(KEY_1) + gfx3d_key_down(KEY_9) + gfx3d_key_down(KEY_0);
+                gfx3d_shadows_set_cast(0);
+                gfx3d_shadows_set_cast(1);
+                os_println(name);
+                return keys;
+            }
+        "#,
+    )
+    .unwrap();
+
+    let sub_run = Command::new(bin)
+        .args(["run", "--gfx3d=vulkan"])
+        .current_dir(&sub_dir)
+        .output()
+        .expect("failed to execute `awarec run --gfx3d=vulkan` from nested subdir");
+    assert!(
+        sub_run.status.success(),
+        "`awarec run --gfx3d=vulkan` from nested subdir failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sub_run.stdout),
+        String::from_utf8_lossy(&sub_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&sub_run.stdout)
+            .lines()
+            .any(|l| l == "Vulkan 1.4"),
+        "expected Vulkan 1.4 from nested subdir root-relative bridge import, got:\n{}",
+        String::from_utf8_lossy(&sub_run.stdout)
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

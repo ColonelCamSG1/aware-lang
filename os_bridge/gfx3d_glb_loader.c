@@ -374,7 +374,7 @@ static int64_t glb_upload_primitive_mesh(
         return -1;
     }
 
-    if (nrm_acc == NULL || col_acc == NULL || uv_acc == NULL) {
+    if (nrm_acc == NULL || uv_acc == NULL) {
         fprintf(
             stderr,
             "aware gfx3d_glb (%s:%d): warning: '%s' primitive %lld missing optional attribute(s) [%s%s%s]; using defaults\n",
@@ -382,8 +382,8 @@ static int64_t glb_upload_primitive_mesh(
             __LINE__,
             cpath,
             (long long)prim_index,
-            (nrm_acc == NULL) ? "NORMAL " : "",
-            (col_acc == NULL) ? "COLOR_0 " : "",
+            (nrm_acc == NULL) ? "NORMAL" : "",
+            (nrm_acc == NULL && uv_acc == NULL) ? " " : "",
             (uv_acc == NULL) ? "TEXCOORD_0" : ""
         );
         fflush(stderr);

@@ -11030,7 +11030,8 @@ mod tests {
 
                 let dt = gfx3d_time_delta();
                 let t0_us = gfx3d_time_ticks_us();
-                let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT);
+                let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT)
+                    + gfx3d_key_down(KEY_1) + gfx3d_key_down(KEY_5) + gfx3d_key_down(KEY_9) + gfx3d_key_down(KEY_0);
                 let quit = gfx3d_poll_event();
                 if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
@@ -11068,7 +11069,9 @@ mod tests {
                         gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
                         let ct_mid = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_bind_texture(ct_mid);
+                        gfx3d_shadows_set_cast(0);
                         gfx3d_draw_mesh_trs(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8);
+                        gfx3d_shadows_set_cast(1);
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
                         gfx3d_texture_destroy(ct_mid);
@@ -11198,6 +11201,10 @@ mod tests {
                 stderr.contains("gfx3d_texture_destroy invalid texture handle -1")
                     && stderr.contains("gfx3d_texture_destroy invalid texture handle 999"),
                 "expected invalid texture handle -1 and 999 diagnostics on stderr, got:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("COLOR_0"),
+                "missing optional COLOR_0 must not emit a warning on stderr, got:\n{stderr}"
             );
             assert!(
                 stderr.contains("gfx3d_point_light_set invalid light index -1")
@@ -11388,7 +11395,8 @@ mod tests {
 
                 let dt = gfx3d_time_delta();
                 let t0_us = gfx3d_time_ticks_us();
-                let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT);
+                let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT)
+                    + gfx3d_key_down(KEY_1) + gfx3d_key_down(KEY_5) + gfx3d_key_down(KEY_9) + gfx3d_key_down(KEY_0);
                 let quit = gfx3d_poll_event();
                 if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
@@ -11428,7 +11436,9 @@ mod tests {
                         gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
                         let ct_mid = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_bind_texture(ct_mid);
+                        gfx3d_shadows_set_cast(0);
                         gfx3d_draw_mesh_trs(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8);
+                        gfx3d_shadows_set_cast(1);
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
                         gfx3d_texture_destroy(ct_mid);
@@ -11571,6 +11581,10 @@ mod tests {
                 stderr.contains("gfx3d_texture_destroy invalid texture handle -1")
                     && stderr.contains("gfx3d_texture_destroy invalid texture handle 999"),
                 "expected invalid texture handle -1 and 999 diagnostics on stderr, got:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("COLOR_0"),
+                "missing optional COLOR_0 must not emit a warning on stderr, got:\n{stderr}"
             );
             assert!(
                 stderr.contains("gfx3d_point_light_set invalid light index -1")

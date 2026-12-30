@@ -728,7 +728,28 @@ impl<'a> ModuleLoader<'a> {
 
         for item in &prog.items {
             let Item::Import(imp) = item else { continue };
-            let target_abs = normalize_abs_path(&current_dir.join(&imp.path));
+            let rel_candidate = normalize_abs_path(&current_dir.join(&imp.path));
+            let target_abs = if !rel_candidate.is_file()
+                && is_under_os_bridge(&normalize_rel_path(&imp.path))
+            {
+                if let Some(root) = self.project_root {
+                    let root_candidate = normalize_abs_path(&root.join(&imp.path));
+                    let root_rel = display_rel_path(&root_candidate, self.project_root);
+                    if root_candidate.is_file()
+                        || self
+                            .bridge_lock
+                            .is_some_and(|lock| lock.is_locked_file(&root_rel))
+                    {
+                        root_candidate
+                    } else {
+                        rel_candidate
+                    }
+                } else {
+                    rel_candidate
+                }
+            } else {
+                rel_candidate
+            };
             let target_rel = display_rel_path(&target_abs, self.project_root);
             let target_in_bridge = is_under_os_bridge(&target_rel);
 
@@ -15180,6 +15201,8 @@ mod tests {
                 gfx3d_shadows_set_enabled(1);
                 gfx3d_shadows_set_bounds(12.0, 0.5, 40.0);
                 gfx3d_shadows_set_bias(0.002);
+                gfx3d_shadows_set_cast(0);
+                gfx3d_shadows_set_cast(1);
                 let quit = gfx3d_poll_event();
                 if (quit == 0 && prim_count >= 0) {
                     gfx3d_begin_frame(0.1, 0.1, 0.15);
@@ -15327,6 +15350,7 @@ mod tests {
                 gfx3d_shadows_set_enabled(1);
                 gfx3d_shadows_set_bounds(12.0, 0.5, 40.0);
                 gfx3d_shadows_set_bias(0.002);
+                gfx3d_shadows_set_cast(0);
                 gfx3d_texture_destroy(tex);
                 return 0;
             }
@@ -15355,6 +15379,8 @@ mod tests {
                 e.message.contains("Display") && e.message.contains("gfx3d_shadows_set_bounds")
             }) && errs.iter().any(|e| {
                 e.message.contains("Display") && e.message.contains("gfx3d_shadows_set_bias")
+            }) && errs.iter().any(|e| {
+                e.message.contains("Display") && e.message.contains("gfx3d_shadows_set_cast")
             }),
             "expected w [Display] capability rejection for gfx3d texture, ambient, point light, and shadow calls, got: {errs:?}"
         );
@@ -15390,5 +15416,65 @@ mod tests {
             }),
             "expected slice type mismatch error on gfx3d_texture_create, got: {errs:?}"
         );
+    }
+
+    #[test]
+    fn root_relative_os_bridge_import_works_from_nested_subdir_alongside_relative_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "awarec_root_rel_bridge_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("os_bridge")).unwrap();
+        std::fs::create_dir_all(dir.join("examples/showcase")).unwrap();
+        std::fs::write(dir.join("os_bridge/io.aware"), include_str!("../os_bridge/io.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/fs.aware"), include_str!("../os_bridge/fs.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
+        std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
+
+        // 1. Project-root-relative `import "os_bridge/gfx3d.aware";` from `examples/showcase/main.aware`
+        let root_rel_src = r#"
+            import "os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [Display, Input] w [Display] {
+                let d = gfx3d_key_down(KEY_1) + gfx3d_key_down(KEY_0);
+                gfx3d_shadows_set_cast(0);
+                gfx3d_shadows_set_cast(1);
+                let name = gfx3d_backend_name();
+                return d + name.len();
+            }
+        "#;
+        let sub_main = dir.join("examples/showcase/main.aware");
+        std::fs::write(&sub_main, root_rel_src).unwrap();
+        let audited = audit_project_file(&sub_main, &parse(root_rel_src))
+            .expect("root-relative os_bridge import from nested subdir should pass Stage 3");
+        assert!(
+            audited.imported_files.iter().any(|p| p == "os_bridge/gfx3d.aware"),
+            "expected os_bridge/gfx3d.aware in imported_files, got: {:?}",
+            audited.imported_files
+        );
+
+        // 2. Existing parent-relative `import "../../os_bridge/gfx3d.aware";` continues to work unchanged
+        let rel_src = r#"
+            import "../../os_bridge/gfx3d.aware";
+
+            fn main() -> Int r [Display] w [] {
+                let name = gfx3d_backend_name();
+                return name.len();
+            }
+        "#;
+        let sub_rel = dir.join("examples/showcase/rel.aware");
+        std::fs::write(&sub_rel, rel_src).unwrap();
+        let audited_rel = audit_project_file(&sub_rel, &parse(rel_src))
+            .expect("relative ../../os_bridge/gfx3d.aware import should still pass Stage 3");
+        assert!(
+            audited_rel.imported_files.iter().any(|p| p == "os_bridge/gfx3d.aware"),
+            "expected os_bridge/gfx3d.aware in imported_files, got: {:?}",
+            audited_rel.imported_files
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

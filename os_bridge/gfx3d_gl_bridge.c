@@ -153,6 +153,7 @@ typedef struct {
     GLuint vao;
     GLsizei index_count;
     GLuint tex;
+    bool cast_shadow;
     float model[16];
     float mvp[16];
 } AwareGlDrawCmd;
@@ -204,6 +205,7 @@ static GLuint g_shadow_fbo = 0u;
 static GLuint g_shadow_tex = 0u;
 
 static bool g_shadows_enabled = false;
+static bool g_shadow_cast_enabled = true;
 static float g_shadow_half_extent = 15.0f;
 static float g_shadow_near = 0.5f;
 static float g_shadow_far = 60.0f;
@@ -1130,6 +1132,7 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_shadows_enabled = false;
+    g_shadow_cast_enabled = true;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -1189,6 +1192,7 @@ void aware_gfx3d_close(void) {
     g_loc_shadow_map = -1;
     g_loc_shadow_mvp = -1;
     g_shadows_enabled = false;
+    g_shadow_cast_enabled = true;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -1199,6 +1203,7 @@ void aware_gfx3d_close(void) {
     memset(g_pt_pos_radius, 0, sizeof(g_pt_pos_radius));
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_shadows_enabled = false;
+    g_shadow_cast_enabled = true;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -1318,6 +1323,9 @@ void aware_gfx3d_end_frame(void) {
         g_gl.UseProgram(g_shadow_program);
         for (size_t i = 0u; i < g_gl_draw_cmd_count; ++i) {
             const AwareGlDrawCmd *dc = &g_gl_draw_cmds[i];
+            if (!dc->cast_shadow) {
+                continue;
+            }
             float light_mvp[16];
             mat4_mul(g_light_vp_mat, dc->model, light_mvp);
             if (g_loc_shadow_mvp >= 0) {
@@ -1550,6 +1558,10 @@ void aware_gfx3d_shadows_set_bias(double bias) {
     }
     g_shadow_bias = b;
     g_lights_dirty = true;
+}
+
+void aware_gfx3d_shadows_set_cast(int64_t enabled) {
+    g_shadow_cast_enabled = (enabled != 0);
 }
 
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices) {
@@ -1965,6 +1977,7 @@ static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
             ? g_bound_texture
             : 0;
         dc->tex = g_textures[tex_idx].active ? g_textures[tex_idx].tex : 0u;
+        dc->cast_shadow = g_shadow_cast_enabled;
         memcpy(dc->model, model, sizeof(dc->model));
         memcpy(dc->mvp, mvp, sizeof(dc->mvp));
         return;
