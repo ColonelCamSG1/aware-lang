@@ -596,6 +596,10 @@ Aware is engineered so that human and AI-generated code cannot silently accumula
 Stage 3 also runs a non-blocking warning pass (printing `warning: <file>:<line>:<col>: ...` to `stderr` without halting compilation):
 - **Loop Rollback Performance Warning:** Triggered whenever `try rollback (...)` is nested inside a `for` or `while` loop, recommending `skip` or `clamp` for large component tables.
 
+### Diagnostic Error Codes & Formatting
+All Stage 1–3 compile errors are formatted in plain text (zero ANSI escape codes) with a stable error code, `file:line:col` location, offending source line with `^^^` caret underline, and targeted `= help:` hints when a concrete fix applies:
+- `E0101` (lexer), `E0201` (parser), `E0301` (Rule 1: orphan function), `E0302` (Rule 2: unread/dead write), `E0303` (Rule 3: `r`/`w` contract & import ceiling), `E0304` (Rule 4: OS bridge, `bridge.lock`, and test-mode gates), `E0305` (Rule 5: `try` policy purity), `E0306` (Rule 6: mandatory `if alive(...)` guard), `E0307` (type safety, imports, `mock` signatures, `parallel_for`, `forall`).
+
 ---
 
 ## 7. Core Grammar Summary

@@ -1,5 +1,6 @@
 mod audit;
 mod codegen;
+mod diag;
 mod lexer;
 mod parser;
 
@@ -8,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use audit::{audit_project_file_with_options, generate_bridge_lock};
+use audit::{audit_project_file_with_options, find_project_root_for, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
     generate_c_with_options, program_uses_gfx3d, program_uses_sdl3, BuildOptions, Gfx3dBackend,
@@ -545,7 +546,17 @@ fn compile_command(args: &[String], mode: CompileMode) {
     let tokens = match Lexer::new(&source).tokenize() {
         Ok(tokens) => tokens,
         Err(err) => {
-            eprintln!("awarec: {path}: {err}");
+            let formatted = diag::format_diagnostic(
+                &diag::Diagnostic {
+                    code: "E0101",
+                    message: &err.message,
+                    file: &path,
+                    span: Some(err.span),
+                    help: diag::lex_error_help(&err.message),
+                },
+                Some(&source),
+            );
+            eprint!("{formatted}");
             process::exit(1);
         }
     };
@@ -562,7 +573,17 @@ fn compile_command(args: &[String], mode: CompileMode) {
     let program = match Parser::new(tokens).parse_program() {
         Ok(program) => program,
         Err(err) => {
-            eprintln!("awarec: {path}: {err}");
+            let formatted = diag::format_diagnostic(
+                &diag::Diagnostic {
+                    code: "E0201",
+                    message: &err.message,
+                    file: &path,
+                    span: Some(err.span),
+                    help: diag::parse_error_help(&err.message),
+                },
+                Some(&source),
+            );
+            eprint!("{formatted}");
             process::exit(1);
         }
     };
@@ -571,13 +592,30 @@ fn compile_command(args: &[String], mode: CompileMode) {
     let audited = match audit_project_file_with_options(Path::new(&path), &program, test_mode) {
         Ok(audited) => audited,
         Err(errors) => {
+            let proj_root = find_project_root_for(Path::new(&path));
+            for err in &errors {
+                let err_src = diag::load_source_for_file(
+                    &err.file,
+                    &path,
+                    &source,
+                    proj_root.as_deref(),
+                );
+                let formatted = diag::format_diagnostic(
+                    &diag::Diagnostic {
+                        code: err.rule.error_code(),
+                        message: &err.message,
+                        file: &err.file,
+                        span: err.span,
+                        help: err.help.as_deref(),
+                    },
+                    err_src.as_deref(),
+                );
+                eprint!("{formatted}");
+            }
             eprintln!(
-                "awarec: Stage 3 AI-Audit failed for '{path}' with {} error(s):",
+                "awarec: compilation aborted due to {} error(s)",
                 errors.len()
             );
-            for err in &errors {
-                eprintln!("  {err}");
-            }
             process::exit(1);
         }
     };

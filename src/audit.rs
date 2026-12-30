@@ -34,6 +34,18 @@ impl AuditRule {
             AuditRule::TypeSafety => "Type Safety",
         }
     }
+
+    pub fn error_code(self) -> &'static str {
+        match self {
+            AuditRule::OrphanFunction => "E0301",
+            AuditRule::UnreadOrDeadWrite => "E0302",
+            AuditRule::ReadsWritesContract => "E0303",
+            AuditRule::OsBridge => "E0304",
+            AuditRule::TryCatchPurity => "E0305",
+            AuditRule::MandatoryAliveGuard => "E0306",
+            AuditRule::TypeSafety => "E0307",
+        }
+    }
 }
 
 /// A hard compile error produced by Stage 3 semantic & AI-Audit analysis.
@@ -43,6 +55,7 @@ pub struct AuditError {
     pub file: String,
     pub span: Option<Span>,
     pub message: String,
+    pub help: Option<String>,
 }
 
 impl fmt::Display for AuditError {
@@ -455,6 +468,7 @@ pub fn audit_project_file_with_options(
                 file: lock_path.display().to_string(),
                 span: None,
                 message: format!("failed to read bridge.lock: {err}"),
+                help: Some("run 'awarec lock' to regenerate bridge.lock".to_string()),
             }]
         })?;
         let lock = BridgeLock::parse(&lock_text).map_err(|msg| {
@@ -463,6 +477,7 @@ pub fn audit_project_file_with_options(
                 file: "bridge.lock".to_string(),
                 span: None,
                 message: msg,
+                help: Some("fix bridge.lock syntax or regenerate it with 'awarec lock'".to_string()),
             }]
         })?;
 
@@ -481,6 +496,10 @@ pub fn audit_project_file_with_options(
                             "locked bridge file '{}' could not be read: {err}",
                             locked.path
                         ),
+                        help: Some(format!(
+                            "restore '{}' or run 'awarec lock' to update bridge.lock",
+                            locked.path
+                        )),
                     });
                     continue;
                 }
@@ -495,6 +514,10 @@ pub fn audit_project_file_with_options(
                     message: format!(
                         "SHA-256 mismatch against bridge.lock (expected {}, found {})",
                         locked.sha256, actual_hash
+                    ),
+                    help: Some(
+                        "if this /os_bridge/ change is intentional, run 'awarec lock' to update bridge.lock; otherwise revert the modified bridge file"
+                            .to_string(),
                     ),
                 });
                 continue;
@@ -514,6 +537,7 @@ pub fn audit_project_file_with_options(
                         file: locked.path.clone(),
                         span: None,
                         message: format!("bridge file is not valid UTF-8: {err}"),
+                        help: None,
                     });
                     continue;
                 }
@@ -526,6 +550,7 @@ pub fn audit_project_file_with_options(
                         file: locked.path.clone(),
                         span: Some(err.span),
                         message: format!("failed to lex bridge file: {}", err.message),
+                        help: None,
                     });
                     continue;
                 }
@@ -538,6 +563,7 @@ pub fn audit_project_file_with_options(
                         file: locked.path.clone(),
                         span: Some(err.span),
                         message: format!("failed to parse bridge file: {}", err.message),
+                        help: None,
                     });
                 }
             }
@@ -575,6 +601,7 @@ pub fn audit_project_file_with_options(
                                 "/os_bridge/ file '{bpath}' cannot import '{}' outside /os_bridge/ (inward-only rule)",
                                 imp.path
                             ),
+                            help: None,
                         });
                     } else if bridge_lock
                         .as_ref()
@@ -587,6 +614,10 @@ pub fn audit_project_file_with_options(
                             message: format!(
                                 "/os_bridge/ file '{bpath}' cannot import unlocked bridge file '{}'",
                                 imp.path
+                            ),
+                            help: Some(
+                                "run 'awarec lock' to register the bridge file in bridge.lock"
+                                    .to_string(),
                             ),
                         });
                     }
@@ -795,6 +826,7 @@ impl<'a> ModuleLoader<'a> {
                         "/os_bridge/ file '{current_rel}' cannot import '{}' outside /os_bridge/ (inward-only rule)",
                         imp.path
                     ),
+                    help: None,
                 });
                 continue;
             }
@@ -812,6 +844,10 @@ impl<'a> ModuleLoader<'a> {
                             "cannot import unapproved /os_bridge/ file '{}' not listed in bridge.lock",
                             imp.path
                         ),
+                        help: Some(format!(
+                            "check the path or run 'awarec lock' to register '{}' in bridge.lock",
+                            imp.path
+                        )),
                     });
                 } else if !current_in_bridge {
                     // Core importing a locked /os_bridge/ module: its symbols are already
@@ -838,6 +874,7 @@ impl<'a> ModuleLoader<'a> {
                         "invalid import module prefix '{stem}' derived from '{}': filename stem must be a valid identifier",
                         imp.path
                     ),
+                    help: None,
                 });
                 continue;
             }
@@ -856,6 +893,7 @@ impl<'a> ModuleLoader<'a> {
                         message: format!(
                             "colliding import module prefix '{stem}': both '{prev_rel}' and '{target_rel}' map to '{stem}::'"
                         ),
+                        help: None,
                     });
                     continue;
                 }
@@ -882,6 +920,7 @@ impl<'a> ModuleLoader<'a> {
                     file: current_rel.clone(),
                     span: Some(imp.span),
                     message: format!("circular import detected: {}", chain.join(" -> ")),
+                    help: None,
                 });
                 continue;
             }
@@ -903,6 +942,9 @@ impl<'a> ModuleLoader<'a> {
                             "failed to load imported module '{}': {err}",
                             imp.path
                         ),
+                        help: Some(format!(
+                            "verify the path relative to '{current_rel}', or use a project-root-relative path like 'std/str.aware' or 'os_bridge/fs.aware'"
+                        )),
                     });
                     continue;
                 }
@@ -915,6 +957,7 @@ impl<'a> ModuleLoader<'a> {
                         file: target_rel,
                         span: Some(err.span),
                         message: format!("failed to lex imported module: {}", err.message),
+                        help: None,
                     });
                     continue;
                 }
@@ -927,6 +970,7 @@ impl<'a> ModuleLoader<'a> {
                         file: target_rel,
                         span: Some(err.span),
                         message: format!("failed to parse imported module: {}", err.message),
+                        help: None,
                     });
                     continue;
                 }
@@ -1207,6 +1251,7 @@ impl<'a> ModuleRewriter<'a> {
                             "module '{prefix}' ('{}') has no type '{sym}'",
                             target.rel_path
                         ),
+                        help: None,
                     });
                     return name.to_string();
                 }
@@ -1218,6 +1263,7 @@ impl<'a> ModuleRewriter<'a> {
                 message: format!(
                     "unknown imported module prefix '{prefix}' in type '{name}'"
                 ),
+                help: None,
             });
             return name.to_string();
         }
@@ -1233,6 +1279,7 @@ impl<'a> ModuleRewriter<'a> {
                 message: format!(
                     "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
                 ),
+                help: Some(format!("use '{prefix}::{name}'")),
             });
         }
         name.to_string()
@@ -1253,6 +1300,7 @@ impl<'a> ModuleRewriter<'a> {
                             "module '{prefix}' ('{}') has no const '{sym}'",
                             target.rel_path
                         ),
+                        help: None,
                     });
                     return name.to_string();
                 }
@@ -1264,6 +1312,7 @@ impl<'a> ModuleRewriter<'a> {
                 message: format!(
                     "unknown imported module prefix '{prefix}' in array length '{name}'"
                 ),
+                help: None,
             });
             return name.to_string();
         }
@@ -1279,6 +1328,7 @@ impl<'a> ModuleRewriter<'a> {
                 message: format!(
                     "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
                 ),
+                help: Some(format!("use '{prefix}::{name}'")),
             });
         }
         name.to_string()
@@ -1579,6 +1629,7 @@ impl<'a> ModuleRewriter<'a> {
                             "module '{prefix}' ('{}') has no function '{sym}'",
                             target.rel_path
                         ),
+                        help: None,
                     });
                     return name.to_string();
                 }
@@ -1588,6 +1639,7 @@ impl<'a> ModuleRewriter<'a> {
                 file: self.current.rel_path.clone(),
                 span: Some(span),
                 message: format!("unknown imported module prefix '{prefix}' in '{name}'"),
+                help: None,
             });
             return name.to_string();
         }
@@ -1602,6 +1654,7 @@ impl<'a> ModuleRewriter<'a> {
                 message: format!(
                     "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
                 ),
+                help: Some(format!("use '{prefix}::{name}'")),
             });
         }
         name.to_string()
@@ -1629,6 +1682,7 @@ impl<'a> ModuleRewriter<'a> {
                             message: format!(
                                 "imported symbol '{name}' from '{rel}' must be referenced with its module prefix '{prefix}::{name}'"
                             ),
+                            help: Some(format!("use '{prefix}::{name}'")),
                         });
                     }
                 }
@@ -1657,6 +1711,7 @@ impl<'a> ModuleRewriter<'a> {
                                         "module '{first}' ('{}') has no function or constant '{sym}'",
                                         target.rel_path
                                     ),
+                                    help: None,
                                 });
                                 return expr.clone();
                             } else if segments.len() == 3 {
@@ -1679,6 +1734,7 @@ impl<'a> ModuleRewriter<'a> {
                                         "module '{first}' ('{}') has no enum '{ename}'",
                                         target.rel_path
                                     ),
+                                    help: None,
                                 });
                                 return expr.clone();
                             }
@@ -1701,6 +1757,7 @@ impl<'a> ModuleRewriter<'a> {
                                 message: format!(
                                     "imported symbol '{first}' from '{rel}' must be referenced with its module prefix '{prefix}::{first}'"
                                 ),
+                                help: Some(format!("use '{prefix}::{first}'")),
                             });
                         }
                     }
@@ -1883,6 +1940,11 @@ fn resolve_abs_path(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     }
+}
+
+pub fn find_project_root_for(source_path: &Path) -> Option<PathBuf> {
+    let abs = normalize_abs_path(&resolve_abs_path(source_path));
+    find_project_root(&abs)
 }
 
 fn find_project_root(abs_source: &Path) -> Option<PathBuf> {
@@ -2258,7 +2320,11 @@ impl<'a> Auditor<'a> {
 
             for comp in used_reads {
                 if !meta.allowed_reads.contains(&comp) {
-                    self.push_error(
+                    let mut sug_r = meta.allowed_reads.clone();
+                    sug_r.insert(comp.clone());
+                    let sug_r_str: Vec<&str> = sug_r.iter().map(String::as_str).collect();
+                    let sug_w_str: Vec<&str> = meta.allowed_writes.iter().map(String::as_str).collect();
+                    self.push_error_with_help(
                         AuditRule::ReadsWritesContract,
                         meta.source_file.clone(),
                         Some(meta.span),
@@ -2270,13 +2336,23 @@ impl<'a> Auditor<'a> {
                             cap_r_str.join(", "),
                             sources
                         ),
+                        format!(
+                            "widen the import ceiling in '{sources}' to: import \"{}\" r [{}] w [{}];",
+                            meta.source_file,
+                            sug_r_str.join(", "),
+                            sug_w_str.join(", ")
+                        ),
                     );
                 }
             }
 
             for comp in used_writes {
                 if !meta.allowed_writes.contains(&comp) {
-                    self.push_error(
+                    let mut sug_w = meta.allowed_writes.clone();
+                    sug_w.insert(comp.clone());
+                    let sug_r_str: Vec<&str> = meta.allowed_reads.iter().map(String::as_str).collect();
+                    let sug_w_str: Vec<&str> = sug_w.iter().map(String::as_str).collect();
+                    self.push_error_with_help(
                         AuditRule::ReadsWritesContract,
                         meta.source_file.clone(),
                         Some(meta.span),
@@ -2287,6 +2363,12 @@ impl<'a> Auditor<'a> {
                             comp,
                             cap_w_str.join(", "),
                             sources
+                        ),
+                        format!(
+                            "widen the import ceiling in '{sources}' to: import \"{}\" r [{}] w [{}];",
+                            meta.source_file,
+                            sug_r_str.join(", "),
+                            sug_w_str.join(", ")
                         ),
                     );
                 }
@@ -2345,6 +2427,28 @@ impl<'a> Auditor<'a> {
         span: Option<Span>,
         message: impl Into<String>,
     ) {
+        self.push_error_opt_help(rule, file, span, message, None);
+    }
+
+    fn push_error_with_help(
+        &mut self,
+        rule: AuditRule,
+        file: impl Into<String>,
+        span: Option<Span>,
+        message: impl Into<String>,
+        help: impl Into<String>,
+    ) {
+        self.push_error_opt_help(rule, file, span, message, Some(help.into()));
+    }
+
+    fn push_error_opt_help(
+        &mut self,
+        rule: AuditRule,
+        file: impl Into<String>,
+        span: Option<Span>,
+        message: impl Into<String>,
+        help: Option<String>,
+    ) {
         let mut f = file.into();
         if f == self.source_path && self.current_file != self.source_path {
             f = self.current_file.clone();
@@ -2354,6 +2458,7 @@ impl<'a> Auditor<'a> {
             file: f,
             span,
             message: message.into(),
+            help,
         });
     }
 
@@ -2856,13 +2961,14 @@ impl<'a> Auditor<'a> {
                         && !self.bridge_exports.contains_key(callee)
                         && !is_builtin_pure_fn(callee)
                     {
-                        self.push_error(
+                        self.push_error_with_help(
                             AuditRule::OsBridge,
                             fn_file.clone(),
                             Some(*span),
                             format!(
                                 "function '{fn_disp}' calls unapproved OS/external function '{callee_disp}' not listed in bridge.lock"
                             ),
+                            "check the symbol name, import its 'os_bridge/*.aware' module, or run 'awarec lock' after adding a new export in /os_bridge/",
                         );
                     }
                 }
@@ -3036,12 +3142,16 @@ impl<'a> Auditor<'a> {
             let fn_disp = self.display_fn_name(&f.name);
 
             if !f.has_reads_clause || !f.has_writes_clause {
-                self.push_error(
+                self.push_error_with_help(
                     AuditRule::ReadsWritesContract,
                     fn_file.clone(),
                     Some(f.span),
                     format!(
                         "function '{fn_disp}' outside /os_bridge/ must declare explicit 'r [...]' and 'w [...]' contracts"
+                    ),
+                    format!(
+                        "add explicit capability clauses to '{fn_disp}', e.g.: fn {fn_disp}(...) -> {} r [] w []",
+                        f.return_type
                     ),
                 );
             }
@@ -3054,13 +3164,14 @@ impl<'a> Auditor<'a> {
                 let mut reported = HashSet::new();
                 for (comp, span) in dreads {
                     if !declared_reads.contains(comp.as_str()) && reported.insert(comp.clone()) {
-                        self.push_error(
+                        self.push_error_with_help(
                             AuditRule::ReadsWritesContract,
                             fn_file.clone(),
                             Some(span),
                             format!(
                                 "function '{fn_disp}' reads component '{comp}' without declaring it in 'r [...]'"
                             ),
+                            format!("add '{comp}' to '{fn_disp}'s 'r [...]' contract"),
                         );
                     }
                 }
@@ -3071,13 +3182,14 @@ impl<'a> Auditor<'a> {
                 let mut reported = HashSet::new();
                 for (comp, span) in dwrites {
                     if !declared_writes.contains(comp.as_str()) && reported.insert(comp.clone()) {
-                        self.push_error(
+                        self.push_error_with_help(
                             AuditRule::ReadsWritesContract,
                             fn_file.clone(),
                             Some(span),
                             format!(
                                 "function '{fn_disp}' writes component '{comp}' without declaring it in 'w [...]'"
                             ),
+                            format!("add '{comp}' to '{fn_disp}'s 'w [...]' contract"),
                         );
                     }
                 }
@@ -3101,13 +3213,14 @@ impl<'a> Auditor<'a> {
                                 } else {
                                     "function"
                                 };
-                                self.push_error(
+                                self.push_error_with_help(
                                     rule,
                                     fn_file.clone(),
                                     Some(span),
                                     format!(
                                         "function '{fn_disp}' calls {kind} '{callee_disp}' which requires 'r [{comp}]'"
                                     ),
+                                    format!("add '{comp}' to '{fn_disp}'s 'r [...]' contract"),
                                 );
                             }
                         }
@@ -3125,13 +3238,14 @@ impl<'a> Auditor<'a> {
                                 } else {
                                     "function"
                                 };
-                                self.push_error(
+                                self.push_error_with_help(
                                     rule,
                                     fn_file.clone(),
                                     Some(span),
                                     format!(
                                         "function '{fn_disp}' calls {kind} '{callee_disp}' which requires 'w [{comp}]'"
                                     ),
+                                    format!("add '{comp}' to '{fn_disp}'s 'w [...]' contract"),
                                 );
                             }
                         }
@@ -9230,11 +9344,14 @@ impl<'a> Auditor<'a> {
                 span,
             } => {
                 if !self.test_mode {
-                    self.push_error(
+                    self.push_error_with_help(
                         AuditRule::OsBridge,
                         fn_file.to_string(),
                         Some(*span),
                         "'mock (...)' bridge overrides are only allowed in test builds (run with 'awarec test' or pass '--test')",
+                        format!(
+                            "re-run with 'awarec test {fn_file}' or pass '--test' when building test code"
+                        ),
                     );
                 }
                 if self.is_approved_bridge_file {
@@ -9278,7 +9395,7 @@ impl<'a> Auditor<'a> {
                                 ),
                             );
                         } else {
-                            self.push_error(
+                            self.push_error_with_help(
                                 AuditRule::OsBridge,
                                 fn_file.to_string(),
                                 Some(b.bridge_span),
@@ -9286,6 +9403,7 @@ impl<'a> Auditor<'a> {
                                     "cannot mock '{}': function is not an approved /os_bridge/ export listed in bridge.lock",
                                     b.bridge_fn
                                 ),
+                                "check the bridge function name, import its 'os_bridge/*.aware' file, or run 'awarec lock' if you added a new bridge export",
                             );
                         }
                     }
@@ -9322,8 +9440,13 @@ impl<'a> Auditor<'a> {
                     }
 
                     if let (Some(b_decl), Some(s_decl)) = (bridge_decl, stub_decl) {
+                        let sig_help = format!(
+                            "expected: {}\nfound:    {}",
+                            format_fn_sig(&b.bridge_fn, b_decl, env),
+                            format_fn_sig(&stub_disp, s_decl, env)
+                        );
                         if b_decl.params.len() != s_decl.params.len() {
-                            self.push_error(
+                            self.push_error_with_help(
                                 AuditRule::TypeSafety,
                                 fn_file.to_string(),
                                 Some(b.span),
@@ -9333,13 +9456,14 @@ impl<'a> Auditor<'a> {
                                     b_decl.params.len(),
                                     s_decl.params.len()
                                 ),
+                                sig_help.clone(),
                             );
                         } else {
                             for (idx, (bp, sp)) in
                                 b_decl.params.iter().zip(s_decl.params.iter()).enumerate()
                             {
                                 if bp.mode != sp.mode {
-                                    self.push_error(
+                                    self.push_error_with_help(
                                         AuditRule::TypeSafety,
                                         fn_file.to_string(),
                                         Some(b.span),
@@ -9351,10 +9475,11 @@ impl<'a> Auditor<'a> {
                                             bp.mode,
                                             sp.mode
                                         ),
+                                        sig_help.clone(),
                                     );
                                 }
                                 if !env.types_eq(&bp.ty, &sp.ty) {
-                                    self.push_error(
+                                    self.push_error_with_help(
                                         AuditRule::TypeSafety,
                                         fn_file.to_string(),
                                         Some(b.span),
@@ -9366,13 +9491,14 @@ impl<'a> Auditor<'a> {
                                             env.resolve_type(&bp.ty),
                                             env.resolve_type(&sp.ty)
                                         ),
+                                        sig_help.clone(),
                                     );
                                 }
                             }
                         }
 
                         if !env.types_eq(&b_decl.return_type, &s_decl.return_type) {
-                            self.push_error(
+                            self.push_error_with_help(
                                 AuditRule::TypeSafety,
                                 fn_file.to_string(),
                                 Some(b.span),
@@ -9382,6 +9508,7 @@ impl<'a> Auditor<'a> {
                                     env.resolve_type(&b_decl.return_type),
                                     env.resolve_type(&s_decl.return_type)
                                 ),
+                                sig_help,
                             );
                         }
                     }
@@ -9495,11 +9622,14 @@ impl<'a> Auditor<'a> {
                 ..
             } => {
                 if !self.test_mode {
-                    self.push_error(
+                    self.push_error_with_help(
                         AuditRule::OsBridge,
                         fn_file.to_string(),
                         Some(*span),
                         "'forall (...)' property tests are only allowed in test builds (run with 'awarec test' or pass '--test')",
+                        format!(
+                            "re-run with 'awarec test {fn_file}' or pass '--test' when building test code"
+                        ),
                     );
                 }
                 if self.is_approved_bridge_file {
@@ -11131,6 +11261,7 @@ struct WriteRecord {
 struct LocalVarInfo {
     name: String,
     is_param: bool,
+    is_forall_param: bool,
     span: Span,
 }
 
@@ -11253,6 +11384,16 @@ impl<'a> LivenessTracker<'a> {
     }
 
     fn alloc_var(&mut self, name: String, is_param: bool, span: Span) -> VarId {
+        self.alloc_var_kind(name, is_param, false, span)
+    }
+
+    fn alloc_var_kind(
+        &mut self,
+        name: String,
+        is_param: bool,
+        is_forall_param: bool,
+        span: Span,
+    ) -> VarId {
         let key = (span.start, span.end);
         if let Some(&existing) = self.var_id_by_span.get(&key) {
             return existing;
@@ -11261,6 +11402,7 @@ impl<'a> LivenessTracker<'a> {
         self.vars.push(LocalVarInfo {
             name,
             is_param,
+            is_forall_param,
             span,
         });
         self.var_id_by_span.insert(key, id);
@@ -11808,7 +11950,7 @@ impl<'a> LivenessTracker<'a> {
                 self.type_env.push_scope();
                 for p in params {
                     let resolved = self.type_env.resolve_type(&p.ty);
-                    let vid = self.alloc_var(p.name.clone(), true, p.span);
+                    let vid = self.alloc_var_kind(p.name.clone(), true, true, p.span);
                     if let Some(top) = self.var_scopes.last_mut() {
                         top.insert(p.name.clone(), vid);
                     }
@@ -12346,28 +12488,46 @@ impl<'a> LivenessTracker<'a> {
             let vid = VarId(idx);
             if !self.ever_read_vars.contains(&vid) {
                 unread_vars.insert(vid);
+                let fn_disp = demangle_mod_symbol(&self.func.name);
                 if self.mutated_list_vars.contains(&vid) {
                     errors.push(AuditError {
                         rule: AuditRule::UnreadOrDeadWrite,
                         file: file.to_string(),
                         span: Some(var.span),
                         message: format!(
-                            "dead-end write-only list '{}' in function '{}': elements were written but '.get()' or '.len()' is never read",
-                            var.name,
-                            demangle_mod_symbol(&self.func.name)
+                            "dead-end write-only list '{}' in function '{fn_disp}': elements were written but '.get()' or '.len()' is never read",
+                            var.name
                         ),
+                        help: Some(format!(
+                            "read '{}' via '.get(...)' or '.len()', or remove the unused list",
+                            var.name
+                        )),
                     });
                 } else {
-                    let kind = if var.is_param { "parameter" } else { "variable" };
+                    let kind = if var.is_forall_param {
+                        "forall parameter"
+                    } else if var.is_param {
+                        "parameter"
+                    } else {
+                        "variable"
+                    };
+                    let help = if var.is_forall_param {
+                        format!(
+                            "use '{}' inside the 'forall' body, or rename it to '_{}' if intentionally unused",
+                            var.name, var.name
+                        )
+                    } else {
+                        format!(
+                            "read '{}' in '{fn_disp}', remove it, or rename it to '_{}' if intentionally unused",
+                            var.name, var.name
+                        )
+                    };
                     errors.push(AuditError {
                         rule: AuditRule::UnreadOrDeadWrite,
                         file: file.to_string(),
                         span: Some(var.span),
-                        message: format!(
-                            "unread {kind} '{}' in function '{}'",
-                            var.name,
-                            demangle_mod_symbol(&self.func.name)
-                        ),
+                        message: format!("unread {kind} '{}' in function '{fn_disp}'", var.name),
+                        help: Some(help),
                     });
                 }
             }
@@ -12388,6 +12548,7 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to variable '{name}': initial value is overwritten before being read"
                             ),
+                            help: None,
                         });
                     }
                 }
@@ -12400,6 +12561,7 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to variable '{name}': assigned value is never read before being overwritten or exiting scope"
                             ),
+                            help: None,
                         });
                     }
                 }
@@ -12416,6 +12578,7 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to list '{name}': '.{method}()' mutation is never read before being cleared or exiting scope"
                             ),
+                            help: None,
                         });
                     }
                 }
@@ -12435,6 +12598,7 @@ impl<'a> LivenessTracker<'a> {
                                 "dead-end / unread struct field '{}.{field}' on '{var_name}': initial value is never read",
                                 demangle_mod_symbol(struct_name)
                             ),
+                            help: None,
                         });
                     }
                 }
@@ -12454,6 +12618,7 @@ impl<'a> LivenessTracker<'a> {
                                 "dead-end write to struct field '{}.{field}' on '{var_name}': value is never read before being overwritten or exiting scope",
                                 demangle_mod_symbol(struct_name)
                             ),
+                            help: None,
                         });
                     }
                 }
@@ -12467,6 +12632,7 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to component field '{comp}.{field}': overwritten before being read"
                             ),
+                            help: None,
                         });
                     }
                 }
@@ -12475,6 +12641,23 @@ impl<'a> LivenessTracker<'a> {
 
         errors
     }
+}
+
+fn format_fn_sig(name: &str, decl: &FnDecl, env: &TypeEnv) -> String {
+    let params = decl
+        .params
+        .iter()
+        .map(|p| {
+            let ty = env.resolve_type(&p.ty);
+            match p.mode {
+                ParamMode::Value => format!("{}: {ty}", p.name),
+                ParamMode::In => format!("in {}: {ty}", p.name),
+                ParamMode::InOut => format!("inout {}: {ty}", p.name),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("fn {name}({params}) -> {}", env.resolve_type(&decl.return_type))
 }
 
 fn collect_raw_calls_in_block(block: &Block, calls: &mut Vec<(String, Span)>) {
