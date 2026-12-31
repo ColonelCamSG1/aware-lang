@@ -12828,9 +12828,11 @@ mod tests {
             r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, OsConsole] {{
+            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, Input, OsConsole] {{
                 let backend = gfx3d_backend_name();
                 os_log(backend, backend.len());
+                let pre_size = gfx3d_window_width() + gfx3d_window_height();
+                os_log("gl_pre_size", pre_size);
                 let ok = gfx3d_open("Aware GL 4.6 Smoke", 320, 200);
                 if (ok == 0) {{
                     os_log("gl_context_unavailable", 0);
@@ -12838,6 +12840,17 @@ mod tests {
                 }}
                 let ver = gfx3d_version_string();
                 os_log(ver, ver.len());
+                let win_w = gfx3d_window_width();
+                let win_h = gfx3d_window_height();
+                os_log("gl_win_w", win_w);
+                os_log("gl_win_h", win_h);
+                let rel_on = gfx3d_set_relative_mouse(true);
+                let rel_off = gfx3d_set_relative_mouse(false);
+                if (rel_on && rel_off) {{
+                    os_log("gl_rel_toggled", 1);
+                }} else {{
+                    os_log("gl_rel_toggled", 0);
+                }}
 
                 let verts = [
                    -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  0.0, 0.0,
@@ -12899,7 +12912,9 @@ mod tests {
                 let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT)
                     + gfx3d_key_down(KEY_1) + gfx3d_key_down(KEY_5) + gfx3d_key_down(KEY_9) + gfx3d_key_down(KEY_0);
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
+                let mdx = gfx3d_mouse_dx();
+                let mdy = gfx3d_mouse_dy();
+                if (quit == 0 && mdx == 0.0 && mdy == 0.0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
@@ -13033,6 +13048,12 @@ mod tests {
             "expected backend name 'OpenGL 4.6 Core', got:\n{stdout}"
         );
         if stdout.contains("[aware] gl_frame_rendered: 1") {
+            assert!(
+                stdout.contains("[aware] gl_pre_size: 0")
+                    && stdout.contains("[aware] gl_win_w: 320")
+                    && stdout.contains("[aware] gl_win_h: 200"),
+                "expected GL window dimensions 0 before open and 320x200 when open, got:\n{stdout}"
+            );
             assert!(
                 stdout.lines().any(|line| line == "gl_plain_println_ok"),
                 "expected exact os_println line without [aware] prefix, got:\n{stdout}"
@@ -13202,9 +13223,11 @@ mod tests {
             r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, OsConsole] {{
+            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, Input, OsConsole] {{
                 let backend = gfx3d_backend_name();
                 os_log(backend, backend.len());
+                let pre_size = gfx3d_window_width() + gfx3d_window_height();
+                os_log("vk_pre_size", pre_size);
                 let ok = gfx3d_open("Aware Vulkan 1.4 Smoke", 320, 200);
                 if (ok == 0) {{
                     os_log("vk_context_unavailable", 0);
@@ -13212,6 +13235,17 @@ mod tests {
                 }}
                 let ver = gfx3d_version_string();
                 os_log(ver, ver.len());
+                let win_w = gfx3d_window_width();
+                let win_h = gfx3d_window_height();
+                os_log("vk_win_w", win_w);
+                os_log("vk_win_h", win_h);
+                let rel_on = gfx3d_set_relative_mouse(true);
+                let rel_off = gfx3d_set_relative_mouse(false);
+                if (rel_on && rel_off) {{
+                    os_log("vk_rel_toggled", 1);
+                }} else {{
+                    os_log("vk_rel_toggled", 0);
+                }}
 
                 let verts = [
                    -0.5, -0.5, 0.0,  0.0, 0.0, 1.0,  1.0, 1.0, 1.0,  0.0, 0.0,
@@ -13273,7 +13307,9 @@ mod tests {
                 let esc_down = gfx3d_key_down(KEY_ESCAPE) + gfx3d_key_down(KEY_W) + gfx3d_key_down(KEY_LSHIFT)
                     + gfx3d_key_down(KEY_1) + gfx3d_key_down(KEY_5) + gfx3d_key_down(KEY_9) + gfx3d_key_down(KEY_0);
                 let quit = gfx3d_poll_event();
-                if (quit == 0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
+                let mdx = gfx3d_mouse_dx();
+                let mdy = gfx3d_mouse_dy();
+                if (quit == 0 && mdx == 0.0 && mdy == 0.0 && esc_down >= 0 && mesh >= 0 && tex >= 1 && glb_mesh >= 0 && glb_tex >= 1 && m0 >= 0 && t0 >= 1 && m1 >= 0 && t1 == t0 && m2 >= 0 && t2 == 0) {{
                     gfx3d_begin_frame(0.05, 0.08, 0.12);
                     gfx3d_bind_texture(tex);
                     gfx3d_draw_mesh(mesh, model);
@@ -13410,6 +13446,12 @@ mod tests {
             "expected backend name 'Vulkan 1.4', got:\n{stdout}"
         );
         if stdout.contains("[aware] vk_frame_rendered: 1") {
+            assert!(
+                stdout.contains("[aware] vk_pre_size: 0")
+                    && stdout.contains("[aware] vk_win_w: 320")
+                    && stdout.contains("[aware] vk_win_h: 200"),
+                "expected Vulkan window dimensions 0 before open and 320x200 when open, got:\n{stdout}"
+            );
             assert!(
                 stdout.contains("[aware] Vulkan "),
                 "expected Vulkan version string in stdout, got:\n{stdout}"

@@ -6,6 +6,7 @@
 #ifndef AWARE_GFX3D_VK_BRIDGE_H
 #define AWARE_GFX3D_VK_BRIDGE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -140,16 +141,21 @@ void aware_gfx3d_draw_text(
     double a
 );
 
-/* Backend Introspection (r [Display]) */
+/* Backend Introspection & Window Size (r [Display]) */
 AwareString aware_gfx3d_backend_name(void);
 AwareString aware_gfx3d_version_string(void);
+int64_t aware_gfx3d_window_width(void);
+int64_t aware_gfx3d_window_height(void);
 
-/* Input & Frame Timing (r [Input] / r [Time]) */
+/* Input & Frame Timing (r [Input] / w [Input] / r [Time]) */
 int64_t aware_gfx3d_poll_event(void);
 int64_t aware_gfx3d_key_down(int64_t scancode);
 int64_t aware_gfx3d_mouse_x(void);
 int64_t aware_gfx3d_mouse_y(void);
 int64_t aware_gfx3d_mouse_down(int64_t button);
+bool aware_gfx3d_set_relative_mouse(bool enabled);
+double aware_gfx3d_mouse_dx(void);
+double aware_gfx3d_mouse_dy(void);
 int64_t aware_gfx3d_time_ticks_ms(void);
 int64_t aware_gfx3d_time_ticks_us(void);
 double aware_gfx3d_time_delta(void);

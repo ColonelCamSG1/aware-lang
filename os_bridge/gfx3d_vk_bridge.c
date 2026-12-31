@@ -587,6 +587,8 @@ static int g_fb_height = 600;
 static bool g_quit_requested = false;
 static float g_mouse_x = 0.0f;
 static float g_mouse_y = 0.0f;
+static double g_mouse_dx = 0.0;
+static double g_mouse_dy = 0.0;
 static SDL_MouseButtonFlags g_mouse_buttons = 0u;
 static Uint64 g_last_delta_ns = 0u;
 static bool g_has_delta_stamp = false;
@@ -3716,6 +3718,8 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     g_vk_in_frame = false;
     g_vk_need_resize = false;
     g_quit_requested = false;
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
     g_last_delta_ns = SDL_GetTicksNS();
     g_has_delta_stamp = false;
     g_vk_initialized = true;
@@ -3870,6 +3874,7 @@ void aware_gfx3d_close(void) {
     }
 
     if (g_vk_window != NULL) {
+        SDL_SetWindowRelativeMouseMode(g_vk_window, false);
         SDL_DestroyWindow(g_vk_window);
         g_vk_window = NULL;
     }
@@ -3893,6 +3898,8 @@ void aware_gfx3d_close(void) {
     g_vk_in_frame = false;
     g_vk_need_resize = false;
     g_quit_requested = false;
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
     g_last_delta_ns = 0u;
     g_has_delta_stamp = false;
     snprintf(g_version_buf, sizeof(g_version_buf), "uninitialized");
@@ -5046,9 +5053,43 @@ AwareString aware_gfx3d_version_string(void) {
     return s;
 }
 
+int64_t aware_gfx3d_window_width(void) {
+    if (!g_vk_initialized) {
+        return 0;
+    }
+    int lw = 0;
+    int lh = 0;
+    if (!g_vk_headless && g_vk_window != NULL &&
+        SDL_GetWindowSize(g_vk_window, &lw, &lh) && lw > 0) {
+        return (int64_t)lw;
+    }
+    if (g_vk_extent.width > 0u) {
+        return (int64_t)g_vk_extent.width;
+    }
+    return (g_fb_width > 0) ? (int64_t)g_fb_width : 0;
+}
+
+int64_t aware_gfx3d_window_height(void) {
+    if (!g_vk_initialized) {
+        return 0;
+    }
+    int lw = 0;
+    int lh = 0;
+    if (!g_vk_headless && g_vk_window != NULL &&
+        SDL_GetWindowSize(g_vk_window, &lw, &lh) && lh > 0) {
+        return (int64_t)lh;
+    }
+    if (g_vk_extent.height > 0u) {
+        return (int64_t)g_vk_extent.height;
+    }
+    return (g_fb_height > 0) ? (int64_t)g_fb_height : 0;
+}
+
 /* === Input & Timing === */
 
 int64_t aware_gfx3d_poll_event(void) {
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
@@ -5058,6 +5099,9 @@ int64_t aware_gfx3d_poll_event(void) {
             ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
         ) {
             g_vk_need_resize = true;
+        } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+            g_mouse_dx += (double)ev.motion.xrel;
+            g_mouse_dy += (double)ev.motion.yrel;
         }
     }
     g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
@@ -5089,6 +5133,35 @@ int64_t aware_gfx3d_mouse_down(int64_t button) {
     }
     g_mouse_buttons = SDL_GetMouseState(&g_mouse_x, &g_mouse_y);
     return (g_mouse_buttons & SDL_BUTTON_MASK((int)button)) != 0u ? 1 : 0;
+}
+
+bool aware_gfx3d_set_relative_mouse(bool enabled) {
+    g_mouse_dx = 0.0;
+    g_mouse_dy = 0.0;
+    if (g_vk_window == NULL) {
+        return false;
+    }
+    bool ok = SDL_SetWindowRelativeMouseMode(g_vk_window, enabled);
+    if (!ok) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): SDL_SetWindowRelativeMouseMode failed: %s\n",
+            __FILE__,
+            __LINE__,
+            SDL_GetError()
+        );
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+double aware_gfx3d_mouse_dx(void) {
+    return g_mouse_dx;
+}
+
+double aware_gfx3d_mouse_dy(void) {
+    return g_mouse_dy;
 }
 
 int64_t aware_gfx3d_time_ticks_ms(void) {

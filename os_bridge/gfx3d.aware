@@ -139,12 +139,17 @@ extern fn aware_gfx3d_draw_text(
 ) -> Void r [] w [Display];
 extern fn aware_gfx3d_backend_name() -> String r [Display] w [];
 extern fn aware_gfx3d_version_string() -> String r [Display] w [];
+extern fn aware_gfx3d_window_width() -> Int r [Display] w [];
+extern fn aware_gfx3d_window_height() -> Int r [Display] w [];
 
 extern fn aware_gfx3d_poll_event() -> Int r [Input] w [];
 extern fn aware_gfx3d_key_down(scancode: Int) -> Int r [Input] w [];
 extern fn aware_gfx3d_mouse_x() -> Int r [Input] w [];
 extern fn aware_gfx3d_mouse_y() -> Int r [Input] w [];
 extern fn aware_gfx3d_mouse_down(button: Int) -> Int r [Input] w [];
+extern fn aware_gfx3d_set_relative_mouse(enabled: Bool) -> Bool r [] w [Input];
+extern fn aware_gfx3d_mouse_dx() -> Float r [Input] w [];
+extern fn aware_gfx3d_mouse_dy() -> Float r [Input] w [];
 extern fn aware_gfx3d_time_ticks_ms() -> Int r [Time] w [];
 extern fn aware_gfx3d_time_ticks_us() -> Int r [Time] w [];
 extern fn aware_gfx3d_time_delta() -> Float r [Time] w [];
@@ -390,7 +395,7 @@ fn gfx3d_draw_text(
     aware_gfx3d_draw_text(text, x, y, scale, r, g, b, a);
 }
 
-// --- Backend Introspection (r [Display]) ---
+// --- Backend Introspection & Window Size (r [Display]) ---
 
 fn gfx3d_backend_name() -> String r [Display] w [] {
     let name: String = aware_gfx3d_backend_name();
@@ -402,7 +407,17 @@ fn gfx3d_version_string() -> String r [Display] w [] {
     return ver;
 }
 
-// --- Window Events, Input & Timing (r [Input] / r [Time]) ---
+fn gfx3d_window_width() -> Int r [Display] w [] {
+    let width: Int = aware_gfx3d_window_width();
+    return width;
+}
+
+fn gfx3d_window_height() -> Int r [Display] w [] {
+    let height: Int = aware_gfx3d_window_height();
+    return height;
+}
+
+// --- Window Events, Input & Timing (r [Input] / w [Input] / r [Time]) ---
 
 fn gfx3d_poll_event() -> Int r [Input] w [] {
     let quit: Int = aware_gfx3d_poll_event();
@@ -427,6 +442,21 @@ fn gfx3d_mouse_y() -> Int r [Input] w [] {
 fn gfx3d_mouse_down(button: Int) -> Int r [Input] w [] {
     let down: Int = aware_gfx3d_mouse_down(button);
     return down;
+}
+
+fn gfx3d_set_relative_mouse(enabled: Bool) -> Bool r [] w [Input] {
+    let ok: Bool = aware_gfx3d_set_relative_mouse(enabled);
+    return ok;
+}
+
+fn gfx3d_mouse_dx() -> Float r [Input] w [] {
+    let dx: Float = aware_gfx3d_mouse_dx();
+    return dx;
+}
+
+fn gfx3d_mouse_dy() -> Float r [Input] w [] {
+    let dy: Float = aware_gfx3d_mouse_dy();
+    return dy;
 }
 
 fn gfx3d_time_ticks_ms() -> Int r [Time] w [] {
