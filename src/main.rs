@@ -38,6 +38,7 @@ const EMBED_STB_IMAGE_H: &str = include_str!("../os_bridge/stb_image.h");
 const EMBED_STD_STR_AWARE: &str = include_str!("../std/str.aware");
 const EMBED_STD_VEC_AWARE: &str = include_str!("../std/vec.aware");
 const EMBED_STD_FS_AWARE: &str = include_str!("../std/fs.aware");
+const EMBED_STD_RNG_AWARE: &str = include_str!("../std/rng.aware");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
 const EMBED_GEMINI_MD: &str = include_str!("../GEMINI.md");
 
@@ -297,6 +298,7 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("std/str.aware", EMBED_STD_STR_AWARE),
         ("std/vec.aware", EMBED_STD_VEC_AWARE),
         ("std/fs.aware", EMBED_STD_FS_AWARE),
+        ("std/rng.aware", EMBED_STD_RNG_AWARE),
         ("bridge.lock", EMBED_BRIDGE_LOCK),
         ("GEMINI.md", EMBED_GEMINI_MD),
         ("main.aware", TEMPLATE_MAIN_AWARE),
@@ -1246,7 +1248,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 23);
+        assert_eq!(report.written.len(), 24);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -1271,6 +1273,7 @@ mod tests {
             "std/str.aware",
             "std/vec.aware",
             "std/fs.aware",
+            "std/rng.aware",
             "os_bridge/win32/include/SDL3/SDL.h",
             "os_bridge/win32/lib/libSDL3.dll.a",
             "os_bridge/win32/bin/SDL3.dll",
@@ -1288,12 +1291,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 23);
+        assert_eq!(second.skipped.len(), 24);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 23);
+        assert_eq!(forced.written.len(), 24);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock

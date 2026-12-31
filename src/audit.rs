@@ -2008,7 +2008,18 @@ fn is_builtin_pure_fn(name: &str) -> bool {
             | "cos"
             | "tan"
             | "floor"
+            | "ceil"
+            | "round"
+            | "trunc"
+            | "asin"
+            | "acos"
+            | "log"
+            | "exp"
             | "atan2"
+            | "pow"
+            | "fmod"
+            | "to_float"
+            | "to_int"
             | "abs"
             | "min"
             | "max"
@@ -6264,7 +6275,8 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
-                        "sqrt" | "sin" | "cos" | "tan" | "floor" => {
+                        "sqrt" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "trunc"
+                        | "asin" | "acos" | "log" | "exp" => {
                             if args.len() != 1 {
                                 self.push_error(
                                     AuditRule::TypeSafety,
@@ -6288,14 +6300,14 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
-                        "atan2" => {
+                        "atan2" | "pow" | "fmod" => {
                             if args.len() != 2 {
                                 self.push_error(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
                                     Some(*span),
                                     format!(
-                                        "'atan2' expects 2 arguments (Float, Float), found {}",
+                                        "'{fn_name}' expects 2 arguments (Float, Float), found {}",
                                         args.len()
                                     ),
                                 );
@@ -6308,12 +6320,60 @@ impl<'a> Auditor<'a> {
                                                 self.source_path.clone(),
                                                 Some(arg.span()),
                                                 format!(
-                                                    "type mismatch in 'atan2(...)' argument {}: expected 'Float', found '{t}'",
+                                                    "type mismatch in '{fn_name}(...)' argument {}: expected 'Float', found '{t}'",
                                                     idx + 1
                                                 ),
                                             );
                                         }
                                     }
+                                }
+                            }
+                        }
+                        "to_float" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'to_float' expects 1 argument (Int), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if t != Type::Int {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'to_float(...)': expected 'Int', found '{t}'"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        "to_int" => {
+                            if args.len() != 1 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'to_int' expects 1 argument (Float), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else if let Some(t) = env.infer_expr_type(&args[0]) {
+                                if t != Type::Float {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(args[0].span()),
+                                        format!(
+                                            "type mismatch in 'to_int(...)': expected 'Float', found '{t}'"
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -6688,7 +6748,23 @@ impl<'a> Auditor<'a> {
                 }
             }
             Expr::Alive { target, .. } => self.check_list_types_expr(target, env),
-            Expr::Unary { operand, .. } => self.check_list_types_expr(operand, env),
+            Expr::Unary { op, operand, span } => {
+                self.check_list_types_expr(operand, env);
+                if *op == UnaryOp::BitNot {
+                    if let Some(t) = env.infer_expr_type(operand) {
+                        if t != Type::Int {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "bitwise NOT '~' requires an 'Int' operand, found '{t}'"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
             Expr::Cast {
                 expr,
                 target_ty,
@@ -11106,6 +11182,7 @@ impl TypeEnv {
             Expr::Unary { op, operand, .. } => match op {
                 UnaryOp::Not => Some(Type::Bool),
                 UnaryOp::Neg => self.infer_expr_type(operand),
+                UnaryOp::BitNot => Some(Type::Int),
             },
             Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
             Expr::Binary {
@@ -11192,9 +11269,11 @@ impl TypeEnv {
                         Some(Type::String)
                     }
                     "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
-                    "str_to_int" => Some(Type::Int),
+                    "str_to_int" | "to_int" => Some(Type::Int),
                     "file_write" | "file_write_bytes" | "assert" => Some(Type::Void),
-                    "sqrt" | "sin" | "cos" | "tan" | "floor" | "atan2" => Some(Type::Float),
+                    "sqrt" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "trunc"
+                    | "asin" | "acos" | "log" | "exp" | "atan2" | "pow" | "fmod"
+                    | "to_float" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }

@@ -235,3 +235,11 @@ fn str_parse_float(s: String) -> FloatParseResult r [] w [] {
     }
     return FloatParseResult { ok: true, value: val };
 }
+
+fn parse_int(s: String) -> IntParseResult r [] w [] {
+    return str_parse_int(s);
+}
+
+fn parse_float(s: String) -> FloatParseResult r [] w [] {
+    return str_parse_float(s);
+}

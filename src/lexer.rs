@@ -123,6 +123,7 @@ pub enum TokenKind {
     Amp,
     Pipe,
     Caret,
+    Tilde,
     Shl,
     Shr,
 
@@ -331,6 +332,10 @@ impl<'a> Lexer<'a> {
                 '^' => {
                     self.advance_char();
                     TokenKind::Caret
+                }
+                '~' => {
+                    self.advance_char();
+                    TokenKind::Tilde
                 }
                 '"' => self.lex_string(start, line, col)?,
                 c if c.is_ascii_digit() => self.lex_number(start, line, col)?,

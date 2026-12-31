@@ -54,14 +54,14 @@ let pos = Vec2 { x: 1.0, y: 2.0 }; // inferred Vec2
 ```
 Explicit type annotations (`let x: Int = 10;`) remain valid and are type-checked against the initializer. Untyped declarations without an initializer (e.g., `let x;`) and reassigning or mutating an immutable `let` binding without `mut` are **hard compile errors**.
 
-### Explicit Numeric Casts (`as Int`, `as Float`)
-Aware forbids implicit lossy coercions and provides explicit numeric casts between `Int` and `Float`:
-- `expr as Int` lowers directly to `(int64_t)(expr)` (truncating toward zero).
-- `expr as Float` lowers directly to `(double)(expr)`.
-- Casting non-numeric types (such as `String` or `Bool`) with `as` is a **hard compile error** (use `str_to_int(...)` / `int_to_str(...)` for string conversions).
+### Explicit Numeric Casts (`as Int`, `as Float`, `to_int`, `to_float`)
+Aware forbids implicit lossy coercions and provides explicit numeric conversions between `Int` and `Float`:
+- `expr as Int` and `to_int(x: Float) -> Int` lower directly to `(int64_t)(expr)` (truncating toward zero).
+- `expr as Float` and `to_float(x: Int) -> Float` lower directly to `(double)(expr)`.
+- Casting non-numeric types (such as `String` or `Bool`) with `as` is a **hard compile error** (use `str::parse_int(...)` / `str::parse_float(...)` / `str_to_int(...)` / `int_to_str(...)` for string conversions).
 
-### Bitwise Operators (`&`, `|`, `^`, `<<`, `>>`)
-Bitwise AND (`&`), OR (`|`), XOR (`^`), left shift (`<<`), and right shift (`>>`) operate strictly on `Int` operands and follow standard C11 operator precedence (`* / %` > `+ -` > `<< >>` > `< <= > >=` > `== !=` > `&` > `^` > `|` > `&&` > `||`). Applying a bitwise operator to non-`Int` operands is a **hard compile error**.
+### Bitwise Operators (`~`, `&`, `|`, `^`, `<<`, `>>`)
+Unary bitwise NOT (`~`) and binary bitwise AND (`&`), OR (`|`), XOR (`^`), left shift (`<<`), and right shift (`>>`) operate strictly on `Int` operands and follow standard C11 operator precedence (`~` unary > `* / %` > `+ -` > `<< >>` > `< <= > >=` > `== !=` > `&` > `^` > `|` > `&&` > `||`). Shift operators mask the shift count (`& 63`) and perform unsigned 64-bit shifts so negative or `>= 64` shift counts never trigger C11 UB. Applying any bitwise operator to non-`Int` operands is a **hard compile error**.
 
 ### Pure Math Intrinsics (`r [] w []`)
 Built-in pure math expressions have zero side effects and require no `r [...]` or `w [...]` contract permissions:
@@ -71,8 +71,19 @@ Built-in pure math expressions have zero side effects and require no `r [...]` o
 | `sin(x)` | `(Float) -> Float` | Sine (radians) via `<math.h>` `sin` (linked with `-lm`) |
 | `cos(x)` | `(Float) -> Float` | Cosine (radians) via `<math.h>` `cos` (linked with `-lm`) |
 | `tan(x)` | `(Float) -> Float` | Tangent (radians) via `<math.h>` `tan` (linked with `-lm`) |
-| `floor(x)` | `(Float) -> Float` | Largest integral float `<= x` via `<math.h>` `floor` (linked with `-lm`) |
+| `asin(x)` | `(Float) -> Float` | Arcsine (radians) via `<math.h>` `asin` (linked with `-lm`) |
+| `acos(x)` | `(Float) -> Float` | Arccosine (radians) via `<math.h>` `acos` (linked with `-lm`) |
 | `atan2(y, x)` | `(Float, Float) -> Float` | Two-argument arctangent (radians) via `<math.h>` `atan2` (linked with `-lm`) |
+| `floor(x)` | `(Float) -> Float` | Largest integral float `<= x` via `<math.h>` `floor` (linked with `-lm`) |
+| `ceil(x)` | `(Float) -> Float` | Smallest integral float `>= x` via `<math.h>` `ceil` (linked with `-lm`) |
+| `round(x)` | `(Float) -> Float` | Nearest integral float (halfway away from zero) via `<math.h>` `round` |
+| `trunc(x)` | `(Float) -> Float` | Integral float truncated toward zero via `<math.h>` `trunc` |
+| `pow(base, exp)` | `(Float, Float) -> Float` | Exponentiation `base^exp` via `<math.h>` `pow` |
+| `fmod(x, y)` | `(Float, Float) -> Float` | Floating-point remainder via `<math.h>` `fmod` |
+| `log(x)` | `(Float) -> Float` | Natural logarithm via `<math.h>` `log` |
+| `exp(x)` | `(Float) -> Float` | Natural exponential `e^x` via `<math.h>` `exp` |
+| `to_float(x)` | `(Int) -> Float` | Explicit `Int` to `Float` conversion (`(double)(x)`) |
+| `to_int(x)` | `(Float) -> Int` | Explicit `Float` to `Int` truncation (`(int64_t)(x)`) |
 | `abs(x)` | `(Int) -> Int` / `(Float) -> Float` | Absolute value preserving numeric type |
 | `min(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Minimum of two matching numeric values |
 | `max(a, b)` | `(T, T) -> T` (`Int` or `Float`) | Maximum of two matching numeric values |
@@ -310,8 +321,9 @@ import "os_bridge/sdl3.aware";                       // locked Zone 1 OS bridge
 - **Prefix Collision & Cycle Rejection:** Importing two different files with the same filename stem in the same file (e.g., `a/utils.aware` and `b/utils.aware`) or forming a circular import chain is a **hard compile error**. Repeated or diamond imports of the same file are deduplicated automatically.
 - **Caller-Enforced `r`/`w` Ceilings:** Every function inside an imported core file may only declare/use (directly or transitively) `r` and `w` components within the importing ceiling (`r [] w []` by default when omitted). If the same file is imported from multiple sites with different ceilings, Stage 3 enforces the **strictest ceiling** (intersection of all callers' ceilings) so access is never silently widened.
 - **Standard Library (`std/`):** Resolves against the project root (nearest ancestor containing `bridge.lock`) from both the root and nested subdirectories, tree-shakes unused `std/` functions cleanly out of generated C11, and enforces `r`/`w` ceilings on every reachable `std/` function:
-  - `std/str.aware` (`str::`, pure `r [] w []`): `str_len`, `str_eq`, `str_contains`, `str_starts_with`, `str_find`, `str_find_from`, `str_is_space`, `str_trim`, `str_slice`, `str_split_first`, `str_split_at`, `str_parse_int`, `str_parse_float` with explicit result structs (`StrSliceResult`, `StrSplitResult`, `IntParseResult`, `FloatParseResult`).
+  - `std/str.aware` (`str::`, pure `r [] w []`): `str_len`, `str_eq`, `str_contains`, `str_starts_with`, `str_find`, `str_find_from`, `str_is_space`, `str_trim`, `str_slice`, `str_split_first`, `str_split_at`, `parse_int` / `str_parse_int`, `parse_float` / `str_parse_float` with explicit result structs (`StrSliceResult`, `StrSplitResult`, `IntParseResult`, `FloatParseResult`).
   - `std/vec.aware` (`vec::`, pure `r [] w []`): zero-heap fixed-capacity stack vectors `IntVec` / `FloatVec` (`VEC_MAX_CAP = 256`) and `StrVec` (`STR_VEC_MAX_CAP = 64`, items stored as persistent `Str<STR_VEC_ITEM_CAP>` with `STR_VEC_ITEM_CAP = 64` for `brief`-safe ownership) with `new`, `push`, `get`, `set`, `pop`, `len`, `cap`, `clear`, plus `vec_int_contains` and `vec_str_contains` (`IntVecResult` / `FloatVecResult` / `StrVecResult`).
+  - `std/rng.aware` (`rng::`, pure `r [] w []`): deterministic, zero-global-state Xorshift64 PRNG (`Rng`, `RngInt`, `RngFloat`) with `rng_new(seed)` (safe on `seed == 0`), `rng_next_int(rng)` / `rng_next_u64(rng)`, `rng_range(rng, min_val, max_val)` (`[min_val, max_val)`), and `rng_float(rng)` (`[0.0, 1.0)`).
   - `std/fs.aware` (`fs::`, built on locked `os_bridge/fs.aware`): `exists`, `read_text` (`FsReadResult`), `write_text`, and pure line helpers `count_lines`, `next_line`, `next_line_from` (`FsLineCursor`), `line_at` (`FsLineSplit`). Note: `fs::read_text(path)` calls both `fs_exists(path)` and `fs_read(path)`, so disk-free `mock (...)` tests must mock both symbols.
 
 ### 3.7 Fixed-Size Persistent Strings (`Str<N>`)

@@ -356,6 +356,7 @@ pub enum AssignOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1673,6 +1674,16 @@ impl Parser {
                 let span = start.merge(operand.span());
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
+                    operand: Box::new(operand),
+                    span,
+                })
+            }
+            TokenKind::Tilde => {
+                let start = self.advance().span;
+                let operand = self.parse_unary()?;
+                let span = start.merge(operand.span());
+                Ok(Expr::Unary {
+                    op: UnaryOp::BitNot,
                     operand: Box::new(operand),
                     span,
                 })

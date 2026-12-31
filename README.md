@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.35.2 Alpha ]
+                       [ v0.36.0 Alpha ]
 
 ---
 
@@ -28,7 +28,7 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
   - `brief { ... }` bump-allocated scratch arenas and `loan { ... }` tracked heap scopes with strict escape analysis.
 - **Strict Contracts & AI-Audit Rules (Hard Compile Errors)**
   - Mandatory `r [...] w [...]` read/write contracts on core functions and caller-enforced ceilings on `import`ed modules.
-  - Automatic `filename::` namespacing for imported `.aware` modules, plus a small zero-hidden-allocation standard library (`std/str.aware`, `std/vec.aware`, `std/fs.aware`).
+  - Automatic `filename::` namespacing for imported `.aware` modules, plus a small zero-hidden-allocation standard library (`std/str.aware`, `std/vec.aware`, `std/fs.aware`, `std/rng.aware`).
   - Compile-time rejection of orphan functions, unread variables, dead-end writes, and unapproved OS calls—with plain-text diagnostics, error codes (`E0101`–`E0307`), carets, and actionable `help:` hints.
 - **Built-In Deterministic Testing (`awarec test`)**
   - Scoped `mock (bridge_fn => stub_fn) { ... }` swappable test bridges with zero overhead in production builds.

@@ -1373,6 +1373,20 @@ static inline double aware_math_clamp_f64(double v, double lo, double hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
+static inline int64_t aware_bit_not_i64(int64_t v) {
+    return (int64_t)(~(uint64_t)v);
+}
+
+static inline int64_t aware_bit_shl_i64(int64_t lhs, int64_t rhs) {
+    uint64_t shift = ((uint64_t)rhs) & 63u;
+    return (int64_t)(((uint64_t)lhs) << shift);
+}
+
+static inline int64_t aware_bit_shr_i64(int64_t lhs, int64_t rhs) {
+    uint64_t shift = ((uint64_t)rhs) & 63u;
+    return (int64_t)(((uint64_t)lhs) >> shift);
+}
+
 static int aware_g_argc = 0;
 static char **aware_g_argv = NULL;
 
@@ -5134,11 +5148,11 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
             }
             Expr::Unary { op, operand, .. } => {
                 let inner = self.emit_expr(operand)?;
-                let sym = match op {
-                    UnaryOp::Neg => "-",
-                    UnaryOp::Not => "!",
-                };
-                Ok(format!("({sym}{inner})"))
+                match op {
+                    UnaryOp::Neg => Ok(format!("(-{inner})")),
+                    UnaryOp::Not => Ok(format!("(!{inner})")),
+                    UnaryOp::BitNot => Ok(format!("aware_bit_not_i64({inner})")),
+                }
             }
             Expr::Cast {
                 expr, target_ty, ..
@@ -5195,25 +5209,41 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                     }
                 }
 
+                if *op == BinaryOp::Shl {
+                    return Ok(format!("aware_bit_shl_i64({l}, {r})"));
+                }
+                if *op == BinaryOp::Shr {
+                    return Ok(format!("aware_bit_shr_i64({l}, {r})"));
+                }
+                if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+                    let bsym = match op {
+                        BinaryOp::BitAnd => "&",
+                        BinaryOp::BitOr => "|",
+                        BinaryOp::BitXor => "^",
+                        _ => unreachable!(),
+                    };
+                    return Ok(format!("((int64_t)(((uint64_t)({l})) {bsym} ((uint64_t)({r}))))"));
+                }
+
                 let sym = match op {
                     BinaryOp::Or => "||",
                     BinaryOp::And => "&&",
-                    BinaryOp::BitOr => "|",
-                    BinaryOp::BitXor => "^",
-                    BinaryOp::BitAnd => "&",
                     BinaryOp::Eq => "==",
                     BinaryOp::Neq => "!=",
                     BinaryOp::Lt => "<",
                     BinaryOp::LtEq => "<=",
                     BinaryOp::Gt => ">",
                     BinaryOp::GtEq => ">=",
-                    BinaryOp::Shl => "<<",
-                    BinaryOp::Shr => ">>",
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Mul => "*",
                     BinaryOp::Div => "/",
                     BinaryOp::Mod => "%",
+                    BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitAnd
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => unreachable!(),
                 };
                 Ok(format!("({l} {sym} {r})"))
             }
@@ -5613,23 +5643,31 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                         }
                     }
                     let joined = arg_strs.join(", ");
-                    if name == "sqrt" {
-                        return Ok(format!("sqrt({joined})"));
+                    if matches!(
+                        name.as_str(),
+                        "sqrt"
+                            | "sin"
+                            | "cos"
+                            | "tan"
+                            | "floor"
+                            | "ceil"
+                            | "round"
+                            | "trunc"
+                            | "asin"
+                            | "acos"
+                            | "log"
+                            | "exp"
+                            | "atan2"
+                            | "pow"
+                            | "fmod"
+                    ) {
+                        return Ok(format!("{name}({joined})"));
                     }
-                    if name == "sin" {
-                        return Ok(format!("sin({joined})"));
+                    if name == "to_float" {
+                        return Ok(format!("((double)({joined}))"));
                     }
-                    if name == "cos" {
-                        return Ok(format!("cos({joined})"));
-                    }
-                    if name == "tan" {
-                        return Ok(format!("tan({joined})"));
-                    }
-                    if name == "floor" {
-                        return Ok(format!("floor({joined})"));
-                    }
-                    if name == "atan2" {
-                        return Ok(format!("atan2({joined})"));
+                    if name == "to_int" {
+                        return Ok(format!("((int64_t)({joined}))"));
                     }
                     if name == "abs" {
                         let is_f = args
@@ -6138,6 +6176,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
             Expr::Unary { op, operand, .. } => match op {
                 UnaryOp::Not => Some(Type::Bool),
                 UnaryOp::Neg => self.infer_expr_type(operand),
+                UnaryOp::BitNot => Some(Type::Int),
             },
             Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
             Expr::Binary {
@@ -6181,9 +6220,11 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                         Some(Type::String)
                     }
                     "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
-                    "str_to_int" => Some(Type::Int),
+                    "str_to_int" | "to_int" => Some(Type::Int),
                     "file_write" | "file_write_bytes" => Some(Type::Void),
-                    "sqrt" | "sin" | "cos" | "tan" | "floor" | "atan2" => Some(Type::Float),
+                    "sqrt" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "trunc"
+                    | "asin" | "acos" | "log" | "exp" | "atan2" | "pow" | "fmod"
+                    | "to_float" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
