@@ -3316,12 +3316,16 @@ impl<'a> Auditor<'a> {
             // Core code (or an unlisted file under os_bridge/) may NOT declare extern fn.
             for item in &self.program.items {
                 if let Item::ExternFn(ext) = item {
-                    self.push_error(
+                    self.push_error_with_help(
                         AuditRule::OsBridge,
                         self.source_path.clone(),
                         Some(ext.span),
                         format!(
                             "'extern fn {}' is forbidden outside bridge.lock-approved /os_bridge/ files",
+                            ext.name
+                        ),
+                        format!(
+                            "move 'extern fn {}' into 'os_bridge/' or 'ext/<name>/<name>.aware' and run 'awarec lock'",
                             ext.name
                         ),
                     );
@@ -3335,12 +3339,15 @@ impl<'a> Auditor<'a> {
                 for (callee, span) in calls {
                     let callee_disp = self.display_fn_name(callee);
                     if self.extern_decls.contains(callee) {
-                        self.push_error(
+                        self.push_error_with_help(
                             AuditRule::OsBridge,
                             fn_file.clone(),
                             Some(*span),
                             format!(
                                 "function '{fn_disp}' cannot call raw extern '{callee_disp}' directly outside /os_bridge/"
+                            ),
+                            format!(
+                                "call the approved wrapper exported in 'bridge.lock' instead of raw extern '{callee_disp}'"
                             ),
                         );
                     } else if !self.fn_decls.contains_key(callee)
@@ -3504,11 +3511,14 @@ impl<'a> Auditor<'a> {
                         "'main'"
                     };
                     let fn_disp = self.display_fn_name(&f.name);
-                    self.push_error(
+                    self.push_error_with_help(
                         AuditRule::OrphanFunction,
                         fn_file,
                         Some(f.span),
                         format!("orphan function '{fn_disp}' is unreachable from {root_desc}"),
+                        format!(
+                            "call '{fn_disp}(...)' from a reachable path or remove the unused function"
+                        ),
                     );
                 }
             }
@@ -3553,6 +3563,8 @@ impl<'a> Auditor<'a> {
                 let mut reported = HashSet::new();
                 for (comp, span) in dreads {
                     if !declared_reads.contains(comp.as_str()) && reported.insert(comp.clone()) {
+                        let mut updated_r = f.reads.clone();
+                        updated_r.push(comp.clone());
                         self.push_error_with_help(
                             AuditRule::ReadsWritesContract,
                             fn_file.clone(),
@@ -3560,7 +3572,11 @@ impl<'a> Auditor<'a> {
                             format!(
                                 "function '{fn_disp}' reads component '{comp}' without declaring it in 'r [...]'"
                             ),
-                            format!("add '{comp}' to '{fn_disp}'s 'r [...]' contract"),
+                            format!(
+                                "add 'r [{comp}]' to '{fn_disp}': r [{}] w [{}]",
+                                updated_r.join(", "),
+                                f.writes.join(", ")
+                            ),
                         );
                     }
                 }
@@ -3571,6 +3587,8 @@ impl<'a> Auditor<'a> {
                 let mut reported = HashSet::new();
                 for (comp, span) in dwrites {
                     if !declared_writes.contains(comp.as_str()) && reported.insert(comp.clone()) {
+                        let mut updated_w = f.writes.clone();
+                        updated_w.push(comp.clone());
                         self.push_error_with_help(
                             AuditRule::ReadsWritesContract,
                             fn_file.clone(),
@@ -3578,7 +3596,11 @@ impl<'a> Auditor<'a> {
                             format!(
                                 "function '{fn_disp}' writes component '{comp}' without declaring it in 'w [...]'"
                             ),
-                            format!("add '{comp}' to '{fn_disp}'s 'w [...]' contract"),
+                            format!(
+                                "add 'w [{comp}]' to '{fn_disp}': r [{}] w [{}]",
+                                f.reads.join(", "),
+                                updated_w.join(", ")
+                            ),
                         );
                     }
                 }
@@ -3602,6 +3624,8 @@ impl<'a> Auditor<'a> {
                                 } else {
                                     "function"
                                 };
+                                let mut updated_r = f.reads.clone();
+                                updated_r.push(comp.clone());
                                 self.push_error_with_help(
                                     rule,
                                     fn_file.clone(),
@@ -3609,7 +3633,11 @@ impl<'a> Auditor<'a> {
                                     format!(
                                         "function '{fn_disp}' calls {kind} '{callee_disp}' which requires 'r [{comp}]'"
                                     ),
-                                    format!("add '{comp}' to '{fn_disp}'s 'r [...]' contract"),
+                                    format!(
+                                        "add 'r [{comp}]' to '{fn_disp}': r [{}] w [{}]",
+                                        updated_r.join(", "),
+                                        f.writes.join(", ")
+                                    ),
                                 );
                             }
                         }
@@ -3627,6 +3655,8 @@ impl<'a> Auditor<'a> {
                                 } else {
                                     "function"
                                 };
+                                let mut updated_w = f.writes.clone();
+                                updated_w.push(comp.clone());
                                 self.push_error_with_help(
                                     rule,
                                     fn_file.clone(),
@@ -3634,7 +3664,11 @@ impl<'a> Auditor<'a> {
                                     format!(
                                         "function '{fn_disp}' calls {kind} '{callee_disp}' which requires 'w [{comp}]'"
                                     ),
-                                    format!("add '{comp}' to '{fn_disp}'s 'w [...]' contract"),
+                                    format!(
+                                        "add 'w [{comp}]' to '{fn_disp}': r [{}] w [{}]",
+                                        f.reads.join(", "),
+                                        updated_w.join(", ")
+                                    ),
                                 );
                             }
                         }
@@ -4996,24 +5030,28 @@ impl<'a> Auditor<'a> {
                 match object.as_ref() {
                     Expr::Ident(name, _) => {
                         if self.lease_components.contains(name) {
-                            self.push_error(
+                            self.push_error_with_help(
                                 AuditRule::MandatoryAliveGuard,
                                 self.source_path.clone(),
                                 Some(*span),
                                 format!(
                                     "lease component '{name}.{field}' accessed directly without an 'if alive(...) {{ ... }} else {{ ... }}' guard"
                                 ),
+                                "wrap handle access in an alive guard: if alive(h) { ... } else { ... }",
                             );
                             return;
                         }
                         if let Some(Type::Named(ty_name)) = env.lookup(name) {
                             if self.lease_components.contains(ty_name) && !guarded.contains(name) {
-                                self.push_error(
+                                self.push_error_with_help(
                                     AuditRule::MandatoryAliveGuard,
                                     self.source_path.clone(),
                                     Some(*span),
                                     format!(
                                         "lease component variable '{name}' (type '{ty_name}') accessed via '.{field}' outside an 'if alive({name}) {{ ... }} else {{ ... }}' live branch"
+                                    ),
+                                    format!(
+                                        "guard '{name}' before accessing '.{field}': if alive({name}) {{ ... }} else {{ ... }}"
                                     ),
                                 );
                                 return;
@@ -5023,12 +5061,15 @@ impl<'a> Auditor<'a> {
                     other => {
                         if let Some(Type::Named(ty_name)) = env.infer_expr_type(other) {
                             if self.lease_components.contains(&ty_name) {
-                                self.push_error(
+                                self.push_error_with_help(
                                     AuditRule::MandatoryAliveGuard,
                                     self.source_path.clone(),
                                     Some(*span),
                                     format!(
                                         "lease component handle of type '{ty_name}' retrieved from expression cannot be accessed via '.{field}' without an 'if alive(var) {{ ... }} else {{ ... }}' guard"
+                                    ),
+                                    format!(
+                                        "bind the handle first, then guard it: let h = ...; if alive(h) {{ h.{field} ... }} else {{ ... }}"
                                     ),
                                 );
                             }
@@ -5044,13 +5085,14 @@ impl<'a> Auditor<'a> {
             } => {
                 if let Expr::Ident(name, _) = object.as_ref() {
                     if self.lease_components.contains(name) {
-                        self.push_error(
+                        self.push_error_with_help(
                             AuditRule::MandatoryAliveGuard,
                             self.source_path.clone(),
                             Some(*span),
                             format!(
                                 "lease component '{name}[...]' cannot be indexed directly without an 'if alive(...) {{ ... }} else {{ ... }}' guard"
                             ),
+                            "obtain a lease handle and guard it: if alive(h) { ... } else { ... }",
                         );
                     }
                 } else {
@@ -5116,17 +5158,18 @@ impl<'a> Auditor<'a> {
     fn check_not_raw_lease_condition(&mut self, expr: &Expr, env: &TypeEnv, context: &str) {
         if let Some(Type::Named(ty_name)) = env.infer_expr_type(expr) {
             if self.lease_components.contains(&ty_name) {
-                let handle_desc = match expr {
-                    Expr::Ident(name, _) => format!("'{name}'"),
-                    _ => "expression".to_string(),
+                let (handle_desc, hint_var) = match expr {
+                    Expr::Ident(name, _) => (format!("'{name}'"), name.as_str()),
+                    _ => ("expression".to_string(), "x"),
                 };
-                self.push_error(
+                self.push_error_with_help(
                     AuditRule::MandatoryAliveGuard,
                     self.source_path.clone(),
                     Some(expr.span()),
                     format!(
                         "lease component handle {handle_desc} (type '{ty_name}') cannot be used directly in {context} without 'alive(...)'; use 'if alive(...) {{ ... }} else {{ ... }}'"
                     ),
+                    format!("check liveness explicitly: if alive({hint_var}) {{ ... }} else {{ ... }}"),
                 );
             }
         }
@@ -7302,12 +7345,15 @@ impl<'a> Auditor<'a> {
                 && !intra_dead_field_spans.contains(span)
                 && reported_fields.insert((comp.clone(), field.clone()))
             {
-                self.push_error(
+                self.push_error_with_help(
                     AuditRule::UnreadOrDeadWrite,
                     file.clone(),
                     Some(*span),
                     format!(
                         "dead-end write to component field '{comp}.{field}': field is never read anywhere in the reachable program"
+                    ),
+                    format!(
+                        "read '{comp}.{field}' in a reachable function or remove the unused write/field"
                     ),
                 );
             }
@@ -7327,12 +7373,15 @@ impl<'a> Auditor<'a> {
                 && reported_struct_fields.insert((sname.clone(), field.clone()))
             {
                 let disp_struct = demangle_mod_symbol(sname);
-                self.push_error(
+                self.push_error_with_help(
                     AuditRule::UnreadOrDeadWrite,
                     file.clone(),
                     Some(*span),
                     format!(
                         "unread struct field '{disp_struct}.{field}': field is written but never read anywhere in the reachable program"
+                    ),
+                    format!(
+                        "read '{disp_struct}.{field}' in a reachable function or remove the unused field"
                     ),
                 );
             }
@@ -10503,25 +10552,29 @@ impl<'a> Auditor<'a> {
                 if let Some(val_depth) = brief_taint {
                     if val_depth > 0 {
                         if let Some((comp, _)) = self.resolve_expr_component(target, env) {
-                            self.push_error(
+                            self.push_error_with_help(
                                 AuditRule::TypeSafety,
                                 self.source_path.clone(),
                                 Some(*span),
                                 format!(
                                     "brief-scoped value cannot be assigned directly to component '{comp}'; copy into a fixed-size 'Str<N>' field instead"
                                 ),
+                                "declare the component field as 'Str<N>' (e.g., Str<64>) and copy inside the 'brief' block",
                             );
                         } else if let Some(root) = root_ident_name(target) {
                             if let Some(info) =
                                 scopes.iter_mut().rev().find_map(|s| s.get_mut(root))
                             {
                                 if val_depth > info.brief_decl_depth {
-                                    self.push_error(
+                                    self.push_error_with_help(
                                         AuditRule::TypeSafety,
                                         self.source_path.clone(),
                                         Some(*span),
                                         format!(
                                             "brief-scoped value cannot escape into outer variable '{root}' declared outside 'brief'; copy into a fixed-size 'Str<N>' instead"
+                                        ),
+                                        format!(
+                                            "declare '{root}' as 'Str<N>' (e.g., let mut {root}: Str<64> = \"\";) to persist text outside 'brief'"
                                         ),
                                     );
                                 } else {
@@ -10537,25 +10590,29 @@ impl<'a> Auditor<'a> {
                 if let Some(val_depth) = loan_taint {
                     if val_depth > 0 {
                         if let Some((comp, _)) = self.resolve_expr_component(target, env) {
-                            self.push_error(
+                            self.push_error_with_help(
                                 AuditRule::TypeSafety,
                                 self.source_path.clone(),
                                 Some(*span),
                                 format!(
                                     "loan-scoped value cannot be assigned directly to component '{comp}'; copy into a fixed-size 'Str<N>' field instead"
                                 ),
+                                "declare the component field as 'Str<N>' (e.g., Str<64>) or parse the value before exiting 'loan'",
                             );
                         } else if let Some(root) = root_ident_name(target) {
                             if let Some(info) =
                                 scopes.iter_mut().rev().find_map(|s| s.get_mut(root))
                             {
                                 if val_depth > info.loan_decl_depth {
-                                    self.push_error(
+                                    self.push_error_with_help(
                                         AuditRule::TypeSafety,
                                         self.source_path.clone(),
                                         Some(*span),
                                         format!(
                                             "loan-scoped value cannot escape into outer variable '{root}' declared outside 'loan'; copy into a fixed-size 'Str<N>' instead"
+                                        ),
+                                        format!(
+                                            "declare '{root}' as 'Str<N>' (e.g., let mut {root}: Str<64> = \"\";) or parse before exiting 'loan'"
                                         ),
                                     );
                                 } else {
@@ -10810,21 +10867,23 @@ impl<'a> Auditor<'a> {
                             self.expr_scoped_taint(e, brief_depth, loan_depth, scopes, env);
                         if let Some(td) = brief_taint {
                             if td > 0 {
-                                self.push_error(
+                                self.push_error_with_help(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
                                     Some(*span),
                                     "brief-scoped value cannot escape function via 'return'; copy into a fixed-size 'Str<N>' first",
+                                    "return a fixed-size 'Str<N>' (e.g., Str<64>) copied before exiting 'brief'",
                                 );
                             }
                         }
                         if let Some(td) = loan_taint {
                             if td > 0 {
-                                self.push_error(
+                                self.push_error_with_help(
                                     AuditRule::TypeSafety,
                                     self.source_path.clone(),
                                     Some(*span),
                                     "loan-scoped value cannot escape function via 'return'; copy into a fixed-size 'Str<N>' first",
+                                    "return a fixed-size 'Str<N>' (e.g., Str<64>) or parsed value before exiting 'loan'",
                                 );
                             }
                         }
@@ -11018,11 +11077,12 @@ impl<'a> Auditor<'a> {
             if matches!(callee.as_ref(), Expr::Ident(name, _) if name == "file_read")
                 && loan_depth == 0
             {
-                self.push_error(
+                self.push_error_with_help(
                     AuditRule::TypeSafety,
                     self.source_path.clone(),
                     Some(*span),
                     "file_read(...) requires an enclosing 'loan { ... }' block because the file size is unknown at compile time",
+                    "wrap in a 'loan' block: loan { let data = file_read(path); ... }",
                 );
             }
         }
@@ -11033,13 +11093,14 @@ impl<'a> Auditor<'a> {
             && loan_depth == 0
         {
             let loop_line = loop_spans.last().map(|s| s.line).unwrap_or(0);
-            self.push_error(
+            self.push_error_with_help(
                 AuditRule::TypeSafety,
                 self.source_path.clone(),
                 Some(expr.span()),
                 format!(
                     "temporary string construction inside a loop (line {loop_line}) must be wrapped in a 'brief {{ ... }}' block"
                 ),
+                "wrap temporary string construction in a scratch scope: brief { ... }",
             );
         }
 
@@ -11074,12 +11135,15 @@ impl<'a> Auditor<'a> {
                                             .find_map(|s| s.get_mut(list_name))
                                         {
                                             if val_depth > info.brief_decl_depth {
-                                                self.push_error(
+                                                self.push_error_with_help(
                                                     AuditRule::TypeSafety,
                                                     self.source_path.clone(),
                                                     Some(*span),
                                                     format!(
                                                         "brief-scoped value cannot escape into outer list '{list_name}' declared outside 'brief'; copy into a fixed-size 'Str<N>' instead"
+                                                    ),
+                                                    format!(
+                                                        "change '{list_name}' to 'List<Str<N>>' (e.g., List<Str<64>>) before pushing values created inside 'brief'"
                                                     ),
                                                 );
                                             } else {
@@ -11099,12 +11163,15 @@ impl<'a> Auditor<'a> {
                                             .find_map(|s| s.get_mut(list_name))
                                         {
                                             if val_depth > info.loan_decl_depth {
-                                                self.push_error(
+                                                self.push_error_with_help(
                                                     AuditRule::TypeSafety,
                                                     self.source_path.clone(),
                                                     Some(*span),
                                                     format!(
                                                         "loan-scoped value cannot escape into outer list '{list_name}' declared outside 'loan'; copy into a fixed-size 'Str<N>' instead"
+                                                    ),
+                                                    format!(
+                                                        "change '{list_name}' to 'List<Str<N>>' (e.g., List<Str<64>>) before pushing values created inside 'loan'"
                                                     ),
                                                 );
                                             } else {
@@ -13100,7 +13167,9 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to variable '{name}': initial value is overwritten before being read"
                             ),
-                            help: None,
+                            help: Some(format!(
+                                "read '{name}' before overwriting it or initialize it directly with the later value"
+                            )),
                         });
                     }
                 }
@@ -13113,7 +13182,9 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to variable '{name}': assigned value is never read before being overwritten or exiting scope"
                             ),
-                            help: None,
+                            help: Some(format!(
+                                "read '{name}' after assigning to it or remove the redundant assignment"
+                            )),
                         });
                     }
                 }
@@ -13130,7 +13201,9 @@ impl<'a> LivenessTracker<'a> {
                             message: format!(
                                 "dead-end write to list '{name}': '.{method}()' mutation is never read before being cleared or exiting scope"
                             ),
-                            help: None,
+                            help: Some(format!(
+                                "read '{name}' via '.get(...)' or '.len()' before clearing or exiting scope"
+                            )),
                         });
                     }
                 }

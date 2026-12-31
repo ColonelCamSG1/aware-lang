@@ -397,7 +397,7 @@ pub fn format_diagnostics_json(diagnostics: &[StructuredDiagnostic]) -> String {
     for (idx, d) in diagnostics.iter().enumerate() {
         let _ = write!(
             out,
-            "  {{\"file\":\"{}\",\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":\"{}\"}}",
+            "  {{\"file\":\"{}\",\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":\"{}\"",
             escape_json_string(&d.file),
             d.line,
             d.column,
@@ -407,6 +407,10 @@ pub fn format_diagnostics_json(diagnostics: &[StructuredDiagnostic]) -> String {
             escape_json_string(&d.code),
             escape_json_string(&d.message),
         );
+        if let Some(hint) = &d.help {
+            let _ = write!(out, ",\"hint\":\"{}\"", escape_json_string(hint));
+        }
+        out.push('}');
         if idx + 1 < diagnostics.len() {
             out.push(',');
         }

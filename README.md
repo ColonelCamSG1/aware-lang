@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.40.0 Alpha ]
+                       [ v0.41.0 Alpha ]
 
 ---
 
@@ -138,8 +138,14 @@ awarec --version
 ## Quick Start
 
 ```bash
-# Scaffold a starter project (creates main.aware, std/, os_bridge/, bridge.lock, GEMINI.md)
+# Verify C compiler, pkg-config, SDL3, OpenGL/Vulkan dev, and project bridge status
+awarec doctor
+
+# Scaffold a starter project (creates main.aware, std/, os_bridge/, bridge.lock, compact GEMINI.md)
 awarec init my_app
+awarec init my_cli --template cli        # Pure Aware CLI + std/rng.aware unit test
+awarec init my_2d --template app2d       # 2D window + HUD + input + audio starter
+awarec init my_3d --template game3d      # 3D gfx3d + audio + fixed-timestep loop starter
 cd my_app
 
 # Compile and run ./main.aware immediately
@@ -156,7 +162,7 @@ awarec run app.aware -- --demo
 awarec run --gfx3d=vulkan
 awarec run --gfx3d=opengl
 
-# Check Stages 1-3 without invoking gcc (human-readable or structured JSON)
+# Check Stages 1-3 without invoking gcc (human-readable or structured JSON with fix hints)
 awarec check
 awarec check --json app.aware
 

@@ -1,6 +1,7 @@
 mod audit;
 mod codegen;
 mod diag;
+mod doctor;
 mod lexer;
 mod lsp;
 mod parser;
@@ -47,9 +48,70 @@ const EMBED_STD_VEC_AWARE: &str = include_str!("../std/vec.aware");
 const EMBED_STD_FS_AWARE: &str = include_str!("../std/fs.aware");
 const EMBED_STD_RNG_AWARE: &str = include_str!("../std/rng.aware");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
-const EMBED_GEMINI_MD: &str = include_str!("../GEMINI.md");
 
 include!(concat!(env!("OUT_DIR"), "/win32_assets.rs"));
+
+const TEMPLATE_GEMINI_CHEATSHEET: &str = r#"# Aware AI Cheat Sheet
+
+> Compact project quick-reference for the **Aware Programming Language Specification** (`awarec`).
+
+## Essential Commands
+
+```bash
+awarec doctor                      # Verify C compiler, pkg-config, SDL3, OpenGL/Vulkan, os_bridge/, bridge.lock
+awarec api [path...] [--json]      # Dump compact one-line signatures (r/w effects, comps, structs, enums, consts)
+awarec check --json [file.aware]   # Fast Stages 1-3 audit (no gcc) with JSON diagnostics + actionable fix hints
+awarec run [file.aware]            # Compile & run (default: ./main.aware; use --gfx3d=vulkan for Vulkan 1.4)
+awarec test [file.aware]           # Run *_test.aware (enables mock (...) and forall (...) property tests)
+awarec lock                        # Recompute bridge.lock SHA-256 hashes & exports after editing os_bridge/ or ext/
+```
+
+## Syntax Basics
+
+- **Types:** `Int` (`i64`), `Float` (`f64`), `Bool`, `String` (view), `Str<N>` (fixed zero-heap string), `[T; N]`, `List<T>`, `Void`.
+- **Bindings & Casts:** `let x = 10;` / `let mut y = 2.0;` (inferred); explicit numeric casts only (`x as Float`, `y as Int`, `to_float(x)`, `to_int(y)`).
+- **Data Layout:**
+  - `comp Name { field: Type, }` — packed SoA table (`Name[i].field`).
+  - `lease comp Name { field: Type, }` — timing-wheel pool with expiring handles.
+  - `struct Name { field: Type, }` — stack value type (`r [] w []`).
+  - `enum Name { A, B(Int), }` + exhaustive `match val { Name::A => { ... }, Name::B(n) => { ... }, }`.
+  - `const LIMIT: Int = 64;` — top-level compile-time constant (readable with `r []`).
+- **Functions & Contracts:** Every core `fn` MUST declare `r [...] w [...]`:
+  ```aware
+  fn step(dt: Float, in cfg: Config, inout buf: [Float]) -> Void r [Pos, Vel] w [Pos] { ... }
+  ```
+- **Loops & Fault Policies:** `while (cond) { ... }`, `for i in 0..n { ... }` (`for _ in 0..n` when unused), `parallel_for i in 0..n { ... }` (pure `r [] w []`, writes at `[i]` only), `try <rollback|clamp|skip|halt> (CompA, ...) { ... }` (omit `catch` by default; avoid `try rollback` in loops).
+- **Imports:** `import "mod.aware" r [...] w [...];` namespaces symbols as `mod::fn_name(...)`. Built-ins: `std/str.aware` (`str::`), `std/vec.aware` (`vec::`), `std/rng.aware` (`rng::`), `std/fs.aware` (`fs::`), and locked bridges in `os_bridge/` (`io`, `fs`, `proc`, `sdl3`, `gfx3d`, `audio`, `net`).
+
+## The 6 AI-Audit Rules (Hard Compile Errors)
+
+| Code | Rule | Requirement |
+| :--- | :--- | :--- |
+| `E0301` | 1. Orphan Functions | Every `fn` must be statically reachable from `main()`. |
+| `E0302` | 2. Unread / Dead-End Writes | Every param, local, struct/comp field, and write must be read (prefix intentionally unused locals/params with `_`). |
+| `E0303` | 3. Explicit `r`/`w` Contracts | Core functions must declare exact `r [...] w [...]` capabilities; imported modules obey caller ceilings. |
+| `E0304` | 4. Two-Zone OS Bridge | `extern fn` only in `os_bridge/` or `ext/<name>/<name>.aware`; symbols & SHA-256 hashes pinned in `bridge.lock`; inward-only calls; callers must declare required bridge `r`/`w` effects. |
+| `E0305` | 5. Component-Scoped `try` | `try <policy> (CompA, ...)` may only touch listed components (no outer mutations); every listed component must be used and permitted. |
+| `E0306` | 6. Mandatory `alive()` Guard | Every `lease comp` handle read/write must live inside `if alive(x) { ... } else { ... }`. |
+
+## Scoped Memory & Liveness (`brief` / `loan` / `alive`)
+
+- **`brief { ... }`** — O(1) bump scratch arena for temporary strings (`+`, `int_to_str`, `float_to_str_fixed`, `.slice`). **Mandatory inside loops**; cannot escape (copy to `Str<N>` to persist).
+- **`loan { ... }`** — Deterministic auto-freed heap scope for runtime-sized buffers (`file_read(path)` requires `r [OsFs]` and an enclosing `loan { ... }`). Cannot escape (copy to `Str<N>` or parse).
+- **`if alive(h) { ... } else { ... }`** — Mandatory liveness guard with `else` branch for `lease comp` handles.
+
+## Drop-in Native Extensions (`ext/<name>/`)
+
+```text
+ext/<name>/
+  <name>.aware    # Aware-visible fn wrappers with explicit r [...] w [...] + internal extern fn
+  *.c / *.h       # Auto-compiled with -I ext/<name>
+  lib*.a / *.lib  # Optional prebuilt static library (auto-linked)
+  flags.txt       # Optional extra compiler/linker flags (one per line, # comments ignored)
+```
+
+Import `"ext/<name>/<name>.aware"` in Aware code and run `awarec lock` to pin its SHA-256 hash and `r`/`w` exports in `bridge.lock`.
+"#;
 
 const TEMPLATE_MAIN_AWARE: &str = r#"// Starter Aware project generated by `awarec init`.
 
@@ -68,6 +130,305 @@ fn main() -> Int r [Health] w [Health, OsConsole] {
     return 0;
 }
 "#;
+
+const TEMPLATE_CLI_MAIN_AWARE: &str = r#"// Minimal pure Aware CLI starter generated by `awarec init --template cli`.
+import "std/rng.aware";
+
+fn roll_sum(seed: Int, count: Int, sides: Int) -> Int r [] w [] {
+    let mut state = rng::rng_new(seed);
+    let mut total = 0;
+    for _ in 0..count {
+        let draw = rng::rng_range(state, 1, sides + 1);
+        state = draw.rng;
+        total += draw.value;
+    }
+    return total;
+}
+
+fn main() -> Int r [] w [OsConsole] {
+    let sum = roll_sum(42, 3, 20);
+    os_log("3d20_total", sum);
+    return 0;
+}
+"#;
+
+const TEMPLATE_CLI_TEST_AWARE: &str = r#"// Deterministic unit test for `std/rng.aware` generated by `awarec init --template cli`.
+// Run with: awarec test
+import "std/rng.aware";
+
+fn check_determinism(seed: Int) -> Bool r [] w [] {
+    let a = rng::rng_next_int(rng::rng_new(seed));
+    let b = rng::rng_next_int(rng::rng_new(seed));
+    return a.value == b.value && a.rng.state == b.rng.state;
+}
+
+fn check_range_bounds(seed: Int) -> Bool r [] w [] {
+    let mut state = rng::rng_new(seed);
+    for _ in 0..32 {
+        let draw = rng::rng_range(state, 1, 7);
+        state = draw.rng;
+        if (draw.value < 1 || draw.value >= 7) {
+            return false;
+        }
+    }
+    let f = rng::rng_float(state);
+    return f.value >= 0.0 && f.value < 1.0 && f.rng.state != 0;
+}
+
+fn main() -> Int r [] w [OsConsole] {
+    if (!check_determinism(0) || !check_determinism(1337)) {
+        os_println("FAIL: rng determinism");
+        return 1;
+    }
+    if (!check_range_bounds(42)) {
+        os_println("FAIL: rng range/float bounds");
+        return 1;
+    }
+    os_println("PASS: std/rng unit tests");
+    return 0;
+}
+"#;
+
+const TEMPLATE_APP2D_MAIN_AWARE: &str = r#"// Minimal 2D window + HUD + input + audio starter generated by `awarec init --template app2d`.
+import "os_bridge/sdl3.aware";
+import "os_bridge/audio.aware";
+
+const WIN_W: Int = 800;
+const WIN_H: Int = 600;
+const PLAYER_SIZE: Int = 36;
+const MOVE_SPEED: Float = 260.0;
+
+comp AppState {
+    x: Float,
+    y: Float,
+    score: Int,
+    beep_cooldown: Float,
+}
+
+fn update_app(dt: Float) -> Void r [AppState, Input] w [AppState, Audio] {
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    if (input_key_down(KEY_A) != 0 || input_key_down(KEY_LEFT) != 0) {
+        dx -= 1.0;
+    }
+    if (input_key_down(KEY_D) != 0 || input_key_down(KEY_RIGHT) != 0) {
+        dx += 1.0;
+    }
+    if (input_key_down(KEY_W) != 0 || input_key_down(KEY_UP) != 0) {
+        dy -= 1.0;
+    }
+    if (input_key_down(KEY_S) != 0 || input_key_down(KEY_DOWN) != 0) {
+        dy += 1.0;
+    }
+
+    let max_x = (WIN_W - PLAYER_SIZE) as Float;
+    let max_y = (WIN_H - PLAYER_SIZE) as Float;
+    AppState[0].x = clamp(AppState[0].x + dx * MOVE_SPEED * dt, 0.0, max_x);
+    AppState[0].y = clamp(AppState[0].y + dy * MOVE_SPEED * dt, 0.0, max_y);
+
+    if (AppState[0].beep_cooldown > 0.0) {
+        AppState[0].beep_cooldown = max(0.0, AppState[0].beep_cooldown - dt);
+    }
+    if (input_key_down(KEY_SPACE) != 0 && AppState[0].beep_cooldown <= 0.0) {
+        if (audio_beep(520, 75) >= 0) {
+            AppState[0].score += 1;
+        }
+        AppState[0].beep_cooldown = 0.2;
+    }
+}
+
+fn render_app() -> Void r [AppState] w [Display] {
+    display_clear(18, 22, 32);
+
+    // 2D player square
+    let px = AppState[0].x as Int;
+    let py = AppState[0].y as Int;
+    display_draw_rect(px, py, PLAYER_SIZE, PLAYER_SIZE, 90, 210, 255);
+
+    // 2D HUD bar and text
+    display_draw_rect(0, 0, WIN_W, 34, 12, 15, 22);
+    brief {
+        let hud = "WASD/Arrows: Move | SPACE: Beep | ESC: Quit | Score: "
+            + int_to_str(AppState[0].score);
+        display_draw_text(hud, 12, 12, 235, 240, 248);
+    }
+    display_present();
+}
+
+fn main() -> Int r [AppState, Input, Time] w [AppState, Display, Audio] {
+    if (display_open("Aware 2D App", WIN_W, WIN_H) == 0) {
+        return 1;
+    }
+    if (audio_init()) {
+        audio_set_master_volume(0.8);
+    }
+
+    AppState[0].x = 380.0;
+    AppState[0].y = 280.0;
+    AppState[0].score = 0;
+    AppState[0].beep_cooldown = 0.0;
+
+    let mut running = true;
+    while (running) {
+        if (input_poll() == 1 || input_key_down(KEY_ESC) != 0) {
+            running = false;
+            continue;
+        }
+        let dt = clamp(time_delta(), 0.0, 0.1);
+        update_app(dt);
+        render_app();
+    }
+
+    audio_shutdown();
+    display_close();
+    return 0;
+}
+"#;
+
+const TEMPLATE_GAME3D_MAIN_AWARE: &str = r#"// Minimal 3D gfx3d + audio + fixed-timestep loop starter generated by `awarec init --template game3d`.
+// Run with OpenGL (default): awarec run
+// Run with Vulkan 1.4:       awarec run --gfx3d=vulkan
+import "os_bridge/gfx3d.aware";
+import "os_bridge/audio.aware";
+
+const WIN_W: Int = 1280;
+const WIN_H: Int = 720;
+const FIXED_DT: Float = 0.016666667;
+
+comp SimState {
+    angle: Float,
+    cam_yaw: Float,
+    ticks: Int,
+    beep_cooldown: Float,
+}
+
+fn build_pyramid_mesh() -> Int r [] w [Display] {
+    // 11 floats per vertex: px, py, pz, nx, ny, nz, r, g, b, u, v
+    let verts: [Float; 44] = [
+        // Apex
+         0.0,  0.9,  0.0,   0.0,  1.0,  0.0,   1.0, 0.85, 0.30,  0.5, 0.0,
+        // Base front-left
+        -0.8, -0.5,  0.8,  -0.6,  0.3,  0.6,   0.25, 0.75, 1.0,  0.0, 1.0,
+        // Base front-right
+         0.8, -0.5,  0.8,   0.6,  0.3,  0.6,   0.35, 0.95, 0.55, 1.0, 1.0,
+        // Base back
+         0.0, -0.5, -0.9,   0.0,  0.3, -0.9,   0.95, 0.40, 0.55, 0.5, 1.0
+    ];
+    let indices: [Int; 12] = [
+        0, 1, 2,
+        0, 2, 3,
+        0, 3, 1,
+        1, 3, 2
+    ];
+    return gfx3d_mesh_create(verts, indices);
+}
+
+fn step_fixed(dt: Float) -> Void r [SimState, Input] w [SimState, Audio] {
+    SimState[0].angle += 1.2 * dt;
+    SimState[0].ticks += 1;
+
+    if (gfx3d_key_down(KEY_A) != 0 || gfx3d_key_down(KEY_LEFT) != 0) {
+        SimState[0].cam_yaw -= 1.8 * dt;
+    }
+    if (gfx3d_key_down(KEY_D) != 0 || gfx3d_key_down(KEY_RIGHT) != 0) {
+        SimState[0].cam_yaw += 1.8 * dt;
+    }
+
+    if (SimState[0].beep_cooldown > 0.0) {
+        SimState[0].beep_cooldown = max(0.0, SimState[0].beep_cooldown - dt);
+    }
+    if (gfx3d_key_down(KEY_SPACE) != 0 && SimState[0].beep_cooldown <= 0.0) {
+        gfx3d_audio_beep(440.0, 65);
+        SimState[0].beep_cooldown = 0.25;
+    }
+}
+
+fn render_frame(mesh: Int) -> Void r [SimState, Display] w [Display] {
+    let eye_x = sin(SimState[0].cam_yaw) * 3.6;
+    let eye_z = cos(SimState[0].cam_yaw) * 3.6;
+
+    gfx3d_begin_frame(0.07, 0.09, 0.14);
+    gfx3d_set_camera(eye_x, 1.4, eye_z, 0.0, 0.0, 0.0, 60.0, 0.1, 100.0);
+    gfx3d_set_ambient(0.24, 0.26, 0.32);
+    gfx3d_set_light(0.5, 0.85, 0.6, 1.0, 0.98, 0.92);
+
+    gfx3d_bind_texture(0);
+    gfx3d_draw_mesh_trs(mesh, 0.0, 0.0, 0.0, 0.0, SimState[0].angle, 0.0, 1.0, 1.0, 1.0);
+
+    gfx3d_draw_rect(12.0, 12.0, 460.0, 32.0, 0.04, 0.05, 0.09, 0.75);
+    brief {
+        let hud = gfx3d_backend_name()
+            + " | Ticks: "
+            + int_to_str(SimState[0].ticks)
+            + " | A/D: Orbit | SPACE: Beep";
+        gfx3d_draw_text(hud, 20.0, 22.0, 2.0, 0.92, 0.95, 1.0, 1.0);
+    }
+    gfx3d_end_frame();
+}
+
+fn main() -> Int r [SimState, Display, Input, Time] w [SimState, Display, Audio] {
+    if (gfx3d_open("Aware 3D Game", WIN_W, WIN_H) == 0) {
+        return 1;
+    }
+    if (audio_init()) {
+        audio_set_master_volume(0.8);
+    }
+
+    let mesh = build_pyramid_mesh();
+    if (mesh < 0) {
+        audio_shutdown();
+        gfx3d_close();
+        return 1;
+    }
+
+    SimState[0].angle = 0.0;
+    SimState[0].cam_yaw = 0.0;
+    SimState[0].ticks = 0;
+    SimState[0].beep_cooldown = 0.0;
+
+    let mut accum = 0.0;
+    let mut running = true;
+    while (running) {
+        if (gfx3d_poll_event() == 1 || gfx3d_key_down(KEY_ESC) != 0) {
+            running = false;
+            continue;
+        }
+        let dt = clamp(gfx3d_time_delta(), 0.0, 0.1);
+        accum += dt;
+        while (accum >= FIXED_DT) {
+            step_fixed(FIXED_DT);
+            accum -= FIXED_DT;
+        }
+        render_frame(mesh);
+    }
+
+    gfx3d_mesh_destroy(mesh);
+    audio_shutdown();
+    gfx3d_close();
+    return 0;
+}
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitTemplate {
+    Default,
+    Cli,
+    App2d,
+    Game3d,
+}
+
+impl InitTemplate {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "cli" => Ok(InitTemplate::Cli),
+            "app2d" => Ok(InitTemplate::App2d),
+            "game3d" => Ok(InitTemplate::Game3d),
+            other => Err(format!(
+                "unknown template '{other}' (expected 'cli', 'app2d', or 'game3d')"
+            )),
+        }
+    }
+}
 
 const TEMPLATE_GITIGNORE: &str = r#"# Compiled binaries & object files
 main
@@ -170,12 +531,51 @@ fn main() {
             }
             return;
         }
+        "doctor" => {
+            if !args[1..].is_empty() {
+                eprintln!("awarec doctor: unexpected argument '{}'", args[1]);
+                print_usage();
+                process::exit(1);
+            }
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let report = doctor::run_doctor(&cwd);
+            print!("{}", report.format());
+            if report.has_required_failures() {
+                process::exit(1);
+            }
+            return;
+        }
         "init" => {
             let mut target_dir: Option<PathBuf> = None;
             let mut force = false;
-            for arg in &args[1..] {
+            let mut template = InitTemplate::Default;
+            let mut idx = 1;
+            while idx < args.len() {
+                let arg = &args[idx];
                 if arg == "--force" || arg == "-f" {
                     force = true;
+                } else if arg == "--template" || arg == "-t" {
+                    idx += 1;
+                    if idx >= args.len() {
+                        eprintln!("awarec init: '--template' requires a value ('cli', 'app2d', or 'game3d')");
+                        print_usage();
+                        process::exit(1);
+                    }
+                    template = match InitTemplate::parse(&args[idx]) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            eprintln!("awarec init: {err}");
+                            process::exit(1);
+                        }
+                    };
+                } else if let Some(val) = arg.strip_prefix("--template=") {
+                    template = match InitTemplate::parse(val) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            eprintln!("awarec init: {err}");
+                            process::exit(1);
+                        }
+                    };
                 } else if arg.starts_with('-') {
                     eprintln!("awarec init: unknown option '{arg}'");
                     print_usage();
@@ -187,9 +587,10 @@ fn main() {
                     print_usage();
                     process::exit(1);
                 }
+                idx += 1;
             }
             let dir = target_dir.unwrap_or_else(|| PathBuf::from("."));
-            match scaffold_project(&dir, force) {
+            match scaffold_project_with_template(&dir, force, template) {
                 Ok(report) => {
                     println!("awarec: initialized project in '{}'", dir.display());
                     for rel in &report.written {
@@ -277,7 +678,16 @@ struct ScaffoldReport {
     win32_skipped: usize,
 }
 
+#[cfg(test)]
 fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
+    scaffold_project_with_template(dir, force, InitTemplate::Default)
+}
+
+fn scaffold_project_with_template(
+    dir: &Path,
+    force: bool,
+    template: InitTemplate,
+) -> Result<ScaffoldReport, String> {
     let bridge_dir = dir.join("os_bridge");
     fs::create_dir_all(&bridge_dir).map_err(|err| {
         format!(
@@ -293,7 +703,14 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         )
     })?;
 
-    let files: &[(&'static str, &'static str)] = &[
+    let main_template = match template {
+        InitTemplate::Default => TEMPLATE_MAIN_AWARE,
+        InitTemplate::Cli => TEMPLATE_CLI_MAIN_AWARE,
+        InitTemplate::App2d => TEMPLATE_APP2D_MAIN_AWARE,
+        InitTemplate::Game3d => TEMPLATE_GAME3D_MAIN_AWARE,
+    };
+
+    let mut files: Vec<(&'static str, &'static str)> = vec![
         ("os_bridge/io.aware", EMBED_IO_AWARE),
         ("os_bridge/fs.aware", EMBED_FS_AWARE),
         ("os_bridge/proc.aware", EMBED_PROC_AWARE),
@@ -321,10 +738,13 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("std/fs.aware", EMBED_STD_FS_AWARE),
         ("std/rng.aware", EMBED_STD_RNG_AWARE),
         ("bridge.lock", EMBED_BRIDGE_LOCK),
-        ("GEMINI.md", EMBED_GEMINI_MD),
-        ("main.aware", TEMPLATE_MAIN_AWARE),
+        ("GEMINI.md", TEMPLATE_GEMINI_CHEATSHEET),
+        ("main.aware", main_template),
         (".gitignore", TEMPLATE_GITIGNORE),
     ];
+    if template == InitTemplate::Cli {
+        files.push(("main_test.aware", TEMPLATE_CLI_TEST_AWARE));
+    }
 
     let mut report = ScaffoldReport {
         written: Vec::new(),
@@ -333,7 +753,7 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         win32_skipped: 0,
     };
 
-    for &(rel, content) in files {
+    for (rel, content) in files {
         let dest = dir.join(rel);
         if !force && dest.exists() {
             report.skipped.push(rel);
@@ -1602,7 +2022,8 @@ fn usage_text() -> &'static str {
         "  awarec rename <old> <new> [path...] [--dry-run] [--json]\n",
         "  awarec lsp\n",
         "  awarec <file.aware> [options...]\n",
-        "  awarec init [dir] [--force]\n",
+        "  awarec init [dir] [--template cli|app2d|game3d] [--force]\n",
+        "  awarec doctor\n",
         "  awarec lock [dir]\n",
         "  awarec --version | -V\n",
         "  awarec --help | -h\n",
