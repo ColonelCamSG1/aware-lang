@@ -1001,6 +1001,7 @@ impl<'a> ModuleLoader<'a> {
             let target_abs = if !rel_candidate.is_file()
                 && (is_under_os_bridge(&norm_imp)
                     || is_under_std(&norm_imp)
+                    || is_under_lib(&norm_imp)
                     || is_under_ext(&norm_imp))
             {
                 if let Some(root) = self.project_root {
@@ -1267,7 +1268,7 @@ impl<'a> ModuleLoader<'a> {
                             imp.path
                         ),
                         help: Some(format!(
-                            "verify the path relative to '{current_rel}', or use a project-root-relative path like 'std/str.aware' or 'os_bridge/fs.aware'"
+                            "verify the path relative to '{current_rel}', or use a project-root-relative path like 'std/str.aware', 'lib/<name>/<name>.aware', or 'os_bridge/fs.aware'"
                         )),
                     });
                     continue;
@@ -2362,6 +2363,10 @@ fn is_under_os_bridge(norm_path: &str) -> bool {
 
 fn is_under_std(norm_path: &str) -> bool {
     norm_path.starts_with("std/") && !norm_path.split('/').any(|seg| seg == "..")
+}
+
+fn is_under_lib(norm_path: &str) -> bool {
+    norm_path.starts_with("lib/") && !norm_path.split('/').any(|seg| seg == "..")
 }
 
 fn is_under_ext(norm_path: &str) -> bool {

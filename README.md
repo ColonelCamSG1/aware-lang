@@ -39,7 +39,17 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
   - **`os_bridge/gfx3d.aware`**: Backend-agnostic Z-buffered 3D graphics bridge backed by OpenGL 4.6 Core (GLSL 4.60) and Vulkan 1.4 (SPIR-V) with textures, multi-lighting, directional shadow mapping, and `.glb` loading.
   - **`os_bridge/audio.aware`**: Standalone SDL3 32-voice WAV audio mixer (`audio_load_wav`, overlapping SFX, looping music, per-voice/master volume) with zero collisions with `gfx3d.aware` or `sdl3.aware`.
   - **`os_bridge/net.aware`**: Standalone dependency-free C11 reliable/unreliable multi-channel UDP networking bridge (`net_host_create`, `net_client_create`, `net_connect`, `net_send`, `net_broadcast`, `net_poll`) with ABA-safe handles and zero collisions with graphics/audio bridges.
+  - **Pure Aware Drop-in Modules (`lib/<name>/`)**: Drop-in pure Aware packages at `lib/<name>/<name>.aware` (plus helper `.aware` files), fully audited under all 6 AI-Audit rules (no `extern fn`, never in `bridge.lock`, no unaudited build note, included in `awarec api`, `awarec lsp`, and `awarec rename`).
   - **Drop-in Native Extensions (`ext/<name>/`)**: Mod-folder FFI convention auto-compiling `*.c`, linking `lib*.a`/`*.lib`, reading optional `flags.txt`, and pinning SHA-256 + `r`/`w` exports via `awarec lock`.
+
+### Project Module Layout
+
+| Folder | Role | `extern fn` Allowed? | Pin in `bridge.lock`? | AI-Audit & CLI Tooling |
+| :--- | :--- | :---: | :---: | :--- |
+| `std/` | Built-in pure/capability standard library (`str`, `vec`, `rng`, `fs`) | No | No | Audited (unused helpers tree-shaken); `api`, `lsp` |
+| `os_bridge/` | Built-in Zone 1 OS/hardware bridges (`sdl3`, `gfx3d`, `audio`, `net`, `io`, `fs`, `proc`) | Yes | Yes | Inward-only Zone 1; `api`, `lsp` |
+| `lib/<name>/` | User/community pure Aware drop-in modules (`lib/<name>/<name>.aware` + helpers) | **No** (Rule 4 `E0304`) | **No** | Fully audited (all 6 rules), no unaudited build note; `api`, `lsp`, `rename` |
+| `ext/<name>/` | User native C/C++/Zig/Rust FFI mods (`<name>.aware`, `*.c`/`*.h`, `lib*.a`, `flags.txt`) | Yes (`<name>.aware` only) | Yes (`awarec lock`) | Emits unaudited native code note; `api`, `lsp` (skipped by `rename`) |
 - **Policy-Driven Fault Handling**
   - Component-scoped `try <policy> (CompA, ...)` blocks with built-in `rollback`, `clamp`, `skip`, and `halt` policies.
 - **Multi-Core Compute**

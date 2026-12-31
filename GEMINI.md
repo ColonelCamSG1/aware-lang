@@ -496,7 +496,27 @@ Backed by `os_bridge/net_bridge.h` and `os_bridge/net_bridge.c` (self-contained 
 | **`w [Net]`** | `net_host_create(bind_ip, port, max_clients, channels) -> Int`, `net_client_create(channels) -> Int`, `net_connect(client_handle, address, port, channels) -> Int`, `net_disconnect(host_handle, peer_handle)`, `net_host_destroy(host_handle)` | Server/client UDP host creation, non-blocking connection initiation (returns peer handle `>= 0` or `-1`), graceful disconnect (`FIN`), and host teardown. |
 | **`w [Net]`** | `net_send(host_handle, peer_handle, channel, reliable, payload) -> Bool`, `net_broadcast(host_handle, channel, reliable, payload)`, `net_poll(host_handle, timeout_ms) -> NetEvent` | Reliable (ACK + retry + dedup) or unreliable per-channel messaging, server/host broadcast to all connected peers, and bounded-timeout event polling. |
 
-### 4.2e Drop-in Native Extensions (`ext/<name>/`)
+### 4.2e Drop-in Native Extensions (`ext/<name>/`) & Pure Aware Modules (`lib/<name>/`)
+Aware cleanly separates pure Aware drop-in libraries from native FFI extensions:
+
+| Folder | Purpose | `extern fn` Allowed? | `bridge.lock`? | AI-Audit & Tooling |
+| :--- | :--- | :---: | :---: | :--- |
+| `std/` | Built-in standard library (`str`, `vec`, `rng`, `fs`) | No | No | Audited (unused helpers tree-shaken); `awarec api`, `awarec lsp` |
+| `os_bridge/` | Built-in Zone 1 OS & hardware bridges (`io`, `fs`, `proc`, `sdl3`, `gfx3d`, `audio`, `net`) | Yes | Yes | Inward-only Zone 1; `awarec api`, `awarec lsp` |
+| `lib/<name>/` | Pure Aware drop-in modules (`lib/<name>/<name>.aware` + helper `.aware` files) | **No** (Rule 4 `E0304`) | **No** | Fully audited under all 6 AI-Audit rules, no unaudited build note; `awarec api`, `awarec lsp`, `awarec rename` |
+| `ext/<name>/` | Native C/Zig/Rust/C++ FFI mod folders (`<name>.aware`, `*.c`/`*.h`, `lib*.a`, `flags.txt`) | Yes (`<name>.aware` only) | Yes (`awarec lock`) | Prints unaudited native code note; `awarec api`, `awarec lsp` (never touched by `awarec rename`) |
+
+#### Pure Aware Drop-in Modules (`lib/<name>/`)
+```text
+lib/
+  physics/
+    physics.aware   # Pure Aware module entry (imported as "lib/physics/physics.aware" -> physics::)
+    aabb.aware      # Optional helper .aware files inside the same folder
+```
+- **Project-Root-Relative & Strictly Audited:** `import "lib/<name>/<name>.aware"` resolves relative to the project root (from both root and nested subdirectories), namespaces symbols as `<name>::`, and enforces all 6 AI-Audit rules including Rule 4 (`extern fn` is strictly rejected with `E0304`).
+- **Zero Lock Overhead & Full Refactoring Support:** `lib/` files are never recorded in `bridge.lock`, emit no unaudited-code build note, and participate fully in `awarec api`, `awarec lsp`, and `awarec rename`.
+
+#### Native FFI Extensions (`ext/<name>/`)
 User-supplied native C/Zig/Rust/C++ extensions live in self-contained mod folders under `ext/<name>/`, kept strictly separate from built-in Zone 1 `os_bridge/` modules:
 
 ```text

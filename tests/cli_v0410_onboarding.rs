@@ -15,6 +15,7 @@ fn assert_compact_gemini_cheatsheet(dir: &std::path::Path) {
         "brief",
         "loan",
         "alive",
+        "lib/<name>/",
         "ext/<name>/",
         "awarec api",
         "awarec check --json",
