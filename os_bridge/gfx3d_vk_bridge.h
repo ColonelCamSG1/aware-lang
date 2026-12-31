@@ -39,6 +39,8 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height);
 void aware_gfx3d_close(void);
 void aware_gfx3d_begin_frame(double r, double g, double b);
 void aware_gfx3d_end_frame(void);
+void aware_gfx3d_clear_depth(void);
+void aware_gfx3d_set_unlit(bool enabled);
 
 /* Camera & Lighting (w [Display]) */
 void aware_gfx3d_set_camera(

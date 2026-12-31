@@ -12968,7 +12968,10 @@ mod tests {
                         let ct_mid = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_bind_texture(ct_mid);
                         gfx3d_shadows_set_cast(0);
-                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8);
+                        gfx3d_set_unlit(true);
+                        gfx3d_clear_depth();
+                        gfx3d_draw_mesh_trs_tinted(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8, 1.0, 1.0, 0.6, 1.0);
+                        gfx3d_set_unlit(false);
                         gfx3d_shadows_set_cast(1);
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
@@ -13378,7 +13381,10 @@ mod tests {
                         let ct_mid = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_bind_texture(ct_mid);
                         gfx3d_shadows_set_cast(0);
-                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8);
+                        gfx3d_set_unlit(true);
+                        gfx3d_clear_depth();
+                        gfx3d_draw_mesh_trs_tinted(cm, 0.0, 0.0, -0.5, 0.0, (churn_i as Float) * 0.2, 0.0, 0.8, 0.8, 0.8, 1.0, 1.0, 0.6, 1.0);
+                        gfx3d_set_unlit(false);
                         gfx3d_shadows_set_cast(1);
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);

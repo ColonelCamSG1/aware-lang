@@ -38,6 +38,8 @@ extern fn aware_gfx3d_open(title: String, width: Int, height: Int) -> Int r [] w
 extern fn aware_gfx3d_close() -> Void r [] w [Display];
 extern fn aware_gfx3d_begin_frame(r: Float, g: Float, b: Float) -> Void r [] w [Display];
 extern fn aware_gfx3d_end_frame() -> Void r [] w [Display];
+extern fn aware_gfx3d_clear_depth() -> Void r [] w [Display];
+extern fn aware_gfx3d_set_unlit(enabled: Bool) -> Void r [] w [Display];
 extern fn aware_gfx3d_set_camera(
     eye_x: Float,
     eye_y: Float,
@@ -189,6 +191,14 @@ fn gfx3d_begin_frame(r: Float, g: Float, b: Float) -> Void r [] w [Display] {
 
 fn gfx3d_end_frame() -> Void r [] w [Display] {
     aware_gfx3d_end_frame();
+}
+
+fn gfx3d_clear_depth() -> Void r [] w [Display] {
+    aware_gfx3d_clear_depth();
+}
+
+fn gfx3d_set_unlit(enabled: Bool) -> Void r [] w [Display] {
+    aware_gfx3d_set_unlit(enabled);
 }
 
 // --- Camera & Lighting (w [Display]) ---

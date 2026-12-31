@@ -1766,6 +1766,24 @@ impl Parser {
                 self.advance();
                 Ok(Expr::StringLit(s, tok.span))
             }
+            TokenKind::Ident(ref name)
+                if name == "alive" && matches!(self.peek_kind_at(1), TokenKind::LParen) =>
+            {
+                let start = self.advance().span;
+                self.expect(&TokenKind::LParen, "expected '(' after 'alive'")?;
+                let prev = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                let target_res = self.parse_expr();
+                self.allow_struct_lit = prev;
+                let target = target_res?;
+                let end = self
+                    .expect(&TokenKind::RParen, "expected ')' after alive target")?
+                    .span;
+                Ok(Expr::Alive {
+                    target: Box::new(target),
+                    span: start.merge(end),
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 let mut segments = vec![name];
@@ -1916,18 +1934,6 @@ impl Parser {
             TokenKind::Clamp if matches!(self.peek_kind_at(1), TokenKind::LParen) => {
                 self.advance();
                 Ok(Expr::Ident("clamp".to_string(), tok.span))
-            }
-            TokenKind::Alive => {
-                let start = self.advance().span;
-                self.expect(&TokenKind::LParen, "expected '(' after 'alive'")?;
-                let target = self.parse_expr()?;
-                let end = self
-                    .expect(&TokenKind::RParen, "expected ')' after alive target")?
-                    .span;
-                Ok(Expr::Alive {
-                    target: Box::new(target),
-                    span: start.merge(end),
-                })
             }
             TokenKind::LParen => {
                 self.advance();
@@ -2647,6 +2653,62 @@ mod tests {
                 }
             }
             _ => panic!("expected Fn"),
+        }
+    }
+
+    #[test]
+    fn parses_contextual_alive_as_identifier_and_lease_guard() {
+        let src = r#"
+            lease comp Proj {
+                speed: Float,
+            }
+
+            struct Enemy {
+                alive: Bool,
+            }
+
+            fn tick(alive: Bool, proj: Proj) -> Bool r [Proj] w [Proj] {
+                let mut local = Enemy { alive: alive };
+                let mut flag = true;
+                if (local.alive) {
+                    local.alive = false;
+                }
+                if alive(proj) {
+                    flag = proj.speed > 0.0;
+                } else {
+                    flag = false;
+                }
+                return flag;
+            }
+
+            fn main() -> Int r [] w [] {
+                let mut alive = true;
+                if (alive) {
+                    alive = false;
+                }
+                if (alive) {
+                    return 1;
+                }
+                return 0;
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().expect("lex should succeed");
+        let prog = Parser::new(tokens)
+            .parse_program()
+            .expect("contextual 'alive' variable/param/field and 'if alive(...)' should parse cleanly");
+        assert_eq!(prog.items.len(), 4);
+        match &prog.items[2] {
+            Item::Fn(f) => {
+                assert_eq!(f.params[0].name, "alive");
+                assert!(matches!(f.body.stmts[3], Stmt::IfAlive { .. }));
+            }
+            other => panic!("expected fn tick, got {other:?}"),
+        }
+        match &prog.items[3] {
+            Item::Fn(f) => {
+                assert!(matches!(&f.body.stmts[0], Stmt::Let { name, mutable: true, .. } if name == "alive"));
+            }
+            other => panic!("expected fn main, got {other:?}"),
         }
     }
 

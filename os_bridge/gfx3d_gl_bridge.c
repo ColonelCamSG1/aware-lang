@@ -159,10 +159,12 @@ typedef struct {
 } AwareGL46Procs;
 
 typedef struct {
+    bool is_clear_depth;
     GLuint vao;
     GLsizei index_count;
     GLuint tex;
     bool cast_shadow;
+    bool unlit;
     float model[16];
     float mvp[16];
     float tint[4];
@@ -209,6 +211,7 @@ static GLint g_loc_shadow_params = -1;
 static GLint g_loc_tex = -1;
 static GLint g_loc_shadow_map = -1;
 static GLint g_loc_tint = -1;
+static GLint g_loc_unlit = -1;
 
 static GLuint g_shadow_program = 0u;
 static GLint g_loc_shadow_mvp = -1;
@@ -223,6 +226,7 @@ static AwareHud2dBuffer g_hud_buf = { NULL, 0u, 0u };
 
 static bool g_shadows_enabled = false;
 static bool g_shadow_cast_enabled = true;
+static bool g_unlit = false;
 static float g_shadow_half_extent = 15.0f;
 static float g_shadow_near = 0.5f;
 static float g_shadow_far = 60.0f;
@@ -348,6 +352,7 @@ static const char *const k_fragment_shader_src =
     "uniform sampler2D u_tex;\n"
     "uniform sampler2D u_shadow_map;\n"
     "uniform vec4 u_tint;\n"
+    "uniform int u_unlit;\n"
     "out vec4 frag_color;\n"
     "void main() {\n"
     "    vec3 n = normalize(v_world_normal);\n"
@@ -386,7 +391,8 @@ static const char *const k_fragment_shader_src =
     "        illum += u_pt_color_intensity[i].xyz * (inten * atten * pt_ndotl);\n"
     "    }\n"
     "    vec4 texel_col = texture(u_tex, v_uv);\n"
-    "    vec3 lit = (v_color * u_tint.rgb * texel_col.rgb) * illum;\n"
+    "    vec3 base_col = v_color * u_tint.rgb * texel_col.rgb;\n"
+    "    vec3 lit = (u_unlit != 0) ? base_col : (base_col * illum);\n"
     "    frag_color = vec4(lit, texel_col.a * u_tint.a);\n"
     "}\n";
 
@@ -780,6 +786,7 @@ static bool build_default_pipeline(void) {
     g_loc_tex = g_gl.GetUniformLocation(prog, "u_tex");
     g_loc_shadow_map = g_gl.GetUniformLocation(prog, "u_shadow_map");
     g_loc_tint = g_gl.GetUniformLocation(prog, "u_tint");
+    g_loc_unlit = g_gl.GetUniformLocation(prog, "u_unlit");
     return true;
 }
 
@@ -1307,6 +1314,7 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_shadows_enabled = false;
     g_shadow_cast_enabled = true;
+    g_unlit = false;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -1384,9 +1392,11 @@ void aware_gfx3d_close(void) {
     g_loc_tex = -1;
     g_loc_shadow_map = -1;
     g_loc_tint = -1;
+    g_loc_unlit = -1;
     g_loc_shadow_mvp = -1;
     g_shadows_enabled = false;
     g_shadow_cast_enabled = true;
+    g_unlit = false;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -1398,6 +1408,7 @@ void aware_gfx3d_close(void) {
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_shadows_enabled = false;
     g_shadow_cast_enabled = true;
+    g_unlit = false;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -1482,6 +1493,7 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     }
     sync_viewport_if_needed();
     aware_hud2d_clear(&g_hud_buf);
+    g_unlit = false;
     if (g_shadows_enabled) {
         g_gl_clear_color[0] = (float)r;
         g_gl_clear_color[1] = (float)g;
@@ -1530,7 +1542,7 @@ void aware_gfx3d_end_frame(void) {
         g_gl.UseProgram(g_shadow_program);
         for (size_t i = 0u; i < g_gl_draw_cmd_count; ++i) {
             const AwareGlDrawCmd *dc = &g_gl_draw_cmds[i];
-            if (!dc->cast_shadow) {
+            if (dc->is_clear_depth || !dc->cast_shadow) {
                 continue;
             }
             float light_mvp[16];
@@ -1562,6 +1574,10 @@ void aware_gfx3d_end_frame(void) {
         g_gl.ActiveTexture(GL_TEXTURE0);
         for (size_t i = 0u; i < g_gl_draw_cmd_count; ++i) {
             const AwareGlDrawCmd *dc = &g_gl_draw_cmds[i];
+            if (dc->is_clear_depth) {
+                g_gl.Clear(GL_DEPTH_BUFFER_BIT);
+                continue;
+            }
             g_gl.BindTexture(GL_TEXTURE_2D, dc->tex);
             if (g_loc_mvp >= 0) {
                 g_gl.UniformMatrix4fv(g_loc_mvp, 1, GL_FALSE, dc->mvp);
@@ -1571,6 +1587,9 @@ void aware_gfx3d_end_frame(void) {
             }
             if (g_loc_tint >= 0) {
                 g_gl.Uniform4fv(g_loc_tint, 1, dc->tint);
+            }
+            if (g_loc_unlit >= 0) {
+                g_gl.Uniform1i(g_loc_unlit, dc->unlit ? 1 : 0);
             }
             g_gl.BindVertexArray(dc->vao);
             g_gl.DrawElements(GL_TRIANGLES, dc->index_count, GL_UNSIGNED_INT, (const void *)0);
@@ -1584,6 +1603,36 @@ void aware_gfx3d_end_frame(void) {
     if (!g_has_delta_stamp) {
         g_last_delta_ns = SDL_GetTicksNS();
     }
+}
+
+void aware_gfx3d_clear_depth(void) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    if (g_gl_recording) {
+        if (g_gl_draw_cmd_count == g_gl_draw_cmd_cap) {
+            size_t new_cap = (g_gl_draw_cmd_cap == 0u) ? 64u : (g_gl_draw_cmd_cap * 2u);
+            AwareGlDrawCmd *grown = (AwareGlDrawCmd *)realloc(
+                g_gl_draw_cmds,
+                new_cap * sizeof(AwareGlDrawCmd)
+            );
+            if (grown == NULL) {
+                return;
+            }
+            g_gl_draw_cmds = grown;
+            g_gl_draw_cmd_cap = new_cap;
+        }
+        AwareGlDrawCmd *dc = &g_gl_draw_cmds[g_gl_draw_cmd_count++];
+        memset(dc, 0, sizeof(*dc));
+        dc->is_clear_depth = true;
+        dc->cast_shadow = false;
+        return;
+    }
+    g_gl.Clear(GL_DEPTH_BUFFER_BIT);
+}
+
+void aware_gfx3d_set_unlit(bool enabled) {
+    g_unlit = enabled;
 }
 
 void aware_gfx3d_set_camera(
@@ -2195,6 +2244,7 @@ static void draw_mesh_with_mat4_tinted(
             g_gl_draw_cmd_cap = new_cap;
         }
         AwareGlDrawCmd *dc = &g_gl_draw_cmds[g_gl_draw_cmd_count++];
+        dc->is_clear_depth = false;
         dc->vao = g_meshes[handle].vao;
         dc->index_count = g_meshes[handle].index_count;
         int64_t tex_idx = (g_bound_texture >= 0 && g_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
@@ -2203,6 +2253,7 @@ static void draw_mesh_with_mat4_tinted(
             : 0;
         dc->tex = g_textures[tex_idx].active ? g_textures[tex_idx].tex : 0u;
         dc->cast_shadow = g_shadow_cast_enabled;
+        dc->unlit = g_unlit;
         memcpy(dc->model, model, sizeof(dc->model));
         memcpy(dc->mvp, mvp, sizeof(dc->mvp));
         memcpy(dc->tint, tint, sizeof(dc->tint));
@@ -2219,6 +2270,9 @@ static void draw_mesh_with_mat4_tinted(
     }
     if (g_loc_tint >= 0) {
         g_gl.Uniform4fv(g_loc_tint, 1, tint);
+    }
+    if (g_loc_unlit >= 0) {
+        g_gl.Uniform1i(g_loc_unlit, g_unlit ? 1 : 0);
     }
     g_gl.BindVertexArray(g_meshes[handle].vao);
     g_gl.DrawElements(GL_TRIANGLES, g_meshes[handle].index_count, GL_UNSIGNED_INT, (const void *)0);

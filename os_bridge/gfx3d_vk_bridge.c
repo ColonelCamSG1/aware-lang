@@ -62,11 +62,13 @@ typedef struct {
 } AwareVkLightUbo;
 
 typedef struct {
+    bool is_clear_depth;
     VkBuffer vbuf;
     VkBuffer ibuf;
     uint32_t index_count;
     VkDescriptorSet tex_desc_set;
     bool cast_shadow;
+    bool unlit;
     float model[16];
     float mvp[16];
     float tint[4];
@@ -246,8 +248,8 @@ static const uint32_t k_aware_vk_vert_spv[565] = {
     0x00010038u
 };
 
-static const uint32_t k_aware_vk_frag_spv[1279] = {
-    0x07230203u, 0x00010300u, 0x00000000u, 0x000000dfu, 0x00000000u, 0x00020011u,
+static const uint32_t k_aware_vk_frag_spv[1319] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x000000e7u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
     0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x000b000fu, 0x00000004u,
     0x00000002u, 0x6e69616du, 0x00000000u, 0x00000005u, 0x00000006u, 0x00000007u,
@@ -272,25 +274,27 @@ static const uint32_t k_aware_vk_frag_spv[1279] = {
     0x0000000fu, 0x00030021u, 0x00000010u, 0x0000000eu, 0x00030016u, 0x00000011u,
     0x00000020u, 0x00040017u, 0x00000012u, 0x00000011u, 0x00000002u, 0x00040017u,
     0x00000013u, 0x00000011u, 0x00000003u, 0x00040017u, 0x00000014u, 0x00000011u,
-    0x00000004u, 0x00040018u, 0x00000015u, 0x00000014u, 0x00000004u, 0x00040015u,
-    0x00000016u, 0x00000020u, 0x00000000u, 0x00040015u, 0x00000017u, 0x00000020u,
-    0x00000001u, 0x0004002bu, 0x00000016u, 0x00000018u, 0x00000008u, 0x0004001cu,
-    0x00000019u, 0x00000014u, 0x00000018u, 0x0009001eu, 0x0000001au, 0x00000014u,
-    0x00000014u, 0x00000014u, 0x00000019u, 0x00000019u, 0x00000015u, 0x00000014u,
-    0x00090019u, 0x0000001bu, 0x00000011u, 0x00000001u, 0x00000000u, 0x00000000u,
-    0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu, 0x0000001cu, 0x0000001bu,
-    0x00040020u, 0x0000001du, 0x00000001u, 0x00000012u, 0x00040020u, 0x0000001eu,
-    0x00000001u, 0x00000013u, 0x00040020u, 0x0000001fu, 0x00000001u, 0x00000014u,
-    0x00040020u, 0x00000020u, 0x00000003u, 0x00000014u, 0x00040020u, 0x00000021u,
-    0x00000000u, 0x0000001cu, 0x00040020u, 0x00000022u, 0x00000002u, 0x0000001au,
-    0x00040020u, 0x00000023u, 0x00000002u, 0x00000014u, 0x00070021u, 0x00000024u,
-    0x00000013u, 0x00000013u, 0x00000013u, 0x00000014u, 0x00000014u, 0x00090021u,
-    0x00000025u, 0x00000011u, 0x00000012u, 0x00000011u, 0x00000011u, 0x00000011u,
-    0x00000011u, 0x00000011u, 0x0004002bu, 0x00000011u, 0x00000026u, 0xbf800000u,
-    0x0004002bu, 0x00000011u, 0x00000027u, 0x00000000u, 0x0004002bu, 0x00000011u,
-    0x00000028u, 0x3f000000u, 0x0004002bu, 0x00000011u, 0x00000029u, 0x3f800000u,
-    0x0004002bu, 0x00000011u, 0x0000002au, 0x38d1b717u, 0x0004002bu, 0x00000011u,
-    0x0000002bu, 0x3de38e39u, 0x0004002bu, 0x00000017u, 0x0000002cu, 0x00000000u,
+    0x00000004u, 0x00040017u, 0x000000dfu, 0x0000000fu, 0x00000003u, 0x00040018u,
+    0x00000015u, 0x00000014u, 0x00000004u, 0x00040015u, 0x00000016u, 0x00000020u,
+    0x00000000u, 0x00040015u, 0x00000017u, 0x00000020u, 0x00000001u, 0x0004002bu,
+    0x00000016u, 0x00000018u, 0x00000008u, 0x0004001cu, 0x00000019u, 0x00000014u,
+    0x00000018u, 0x0009001eu, 0x0000001au, 0x00000014u, 0x00000014u, 0x00000014u,
+    0x00000019u, 0x00000019u, 0x00000015u, 0x00000014u, 0x00090019u, 0x0000001bu,
+    0x00000011u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
+    0x00000000u, 0x0003001bu, 0x0000001cu, 0x0000001bu, 0x00040020u, 0x0000001du,
+    0x00000001u, 0x00000012u, 0x00040020u, 0x0000001eu, 0x00000001u, 0x00000013u,
+    0x00040020u, 0x0000001fu, 0x00000001u, 0x00000014u, 0x00040020u, 0x00000020u,
+    0x00000003u, 0x00000014u, 0x00040020u, 0x00000021u, 0x00000000u, 0x0000001cu,
+    0x00040020u, 0x00000022u, 0x00000002u, 0x0000001au, 0x00040020u, 0x00000023u,
+    0x00000002u, 0x00000014u, 0x00070021u, 0x00000024u, 0x00000013u, 0x00000013u,
+    0x00000013u, 0x00000014u, 0x00000014u, 0x00090021u, 0x00000025u, 0x00000011u,
+    0x00000012u, 0x00000011u, 0x00000011u, 0x00000011u, 0x00000011u, 0x00000011u,
+    0x0004002bu, 0x00000011u, 0x00000026u, 0xbf800000u, 0x0004002bu, 0x00000011u,
+    0x00000027u, 0x00000000u, 0x0004002bu, 0x00000011u, 0x00000028u, 0x3f000000u,
+    0x0004002bu, 0x00000011u, 0x00000029u, 0x3f800000u, 0x0004002bu, 0x00000011u,
+    0x0000002au, 0x38d1b717u, 0x0004002bu, 0x00000011u, 0x0000002bu, 0x3de38e39u,
+    0x0004002bu, 0x00000011u, 0x000000e0u, 0x3fc00000u, 0x0004002bu, 0x00000011u,
+    0x000000e1u, 0x40000000u, 0x0004002bu, 0x00000017u, 0x0000002cu, 0x00000000u,
     0x0004002bu, 0x00000017u, 0x0000002du, 0x00000001u, 0x0004002bu, 0x00000017u,
     0x0000002eu, 0x00000002u, 0x0004002bu, 0x00000017u, 0x0000002fu, 0x00000003u,
     0x0004002bu, 0x00000017u, 0x00000030u, 0x00000004u, 0x0004002bu, 0x00000017u,
@@ -457,10 +461,14 @@ static const uint32_t k_aware_vk_frag_spv[1279] = {
     0x00000013u, 0x000000d7u, 0x000000d6u, 0x000000d6u, 0x00000000u, 0x00000001u,
     0x00000002u, 0x00050051u, 0x00000011u, 0x000000d8u, 0x000000d6u, 0x00000003u,
     0x00050085u, 0x00000013u, 0x000000d9u, 0x00000060u, 0x000000d7u, 0x00050085u,
-    0x00000013u, 0x000000dau, 0x000000d9u, 0x000000d4u, 0x00050085u, 0x00000011u,
-    0x000000deu, 0x000000d8u, 0x000000ddu, 0x00050050u, 0x00000014u, 0x000000dbu,
-    0x000000dau, 0x000000deu, 0x0003003eu, 0x0000000au, 0x000000dbu, 0x000100fdu,
-    0x00010038u
+    0x00000013u, 0x000000dau, 0x000000d9u, 0x000000d4u, 0x000500bau, 0x0000000fu,
+    0x000000e2u, 0x000000ddu, 0x000000e0u, 0x00050083u, 0x00000011u, 0x000000e3u,
+    0x000000ddu, 0x000000e1u, 0x000600a9u, 0x00000011u, 0x000000e4u, 0x000000e2u,
+    0x000000e3u, 0x000000ddu, 0x00060050u, 0x000000dfu, 0x000000e5u, 0x000000e2u,
+    0x000000e2u, 0x000000e2u, 0x000600a9u, 0x00000013u, 0x000000e6u, 0x000000e5u,
+    0x000000d9u, 0x000000dau, 0x00050085u, 0x00000011u, 0x000000deu, 0x000000d8u,
+    0x000000e4u, 0x00050050u, 0x00000014u, 0x000000dbu, 0x000000e6u, 0x000000deu,
+    0x0003003eu, 0x0000000au, 0x000000dbu, 0x000100fdu, 0x00010038u
 };
 
 /* --- Global Vulkan State --- */
@@ -568,6 +576,7 @@ static bool g_vk_shadow_layout_ready = false;
 
 static bool g_shadows_enabled = false;
 static bool g_shadow_cast_enabled = true;
+static bool g_unlit = false;
 static float g_shadow_half_extent = 15.0f;
 static float g_shadow_near = 0.5f;
 static float g_shadow_far = 60.0f;
@@ -3745,6 +3754,7 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_shadows_enabled = false;
     g_shadow_cast_enabled = true;
+    g_unlit = false;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -3938,6 +3948,7 @@ void aware_gfx3d_close(void) {
     memset(g_pt_color_intensity, 0, sizeof(g_pt_color_intensity));
     g_shadows_enabled = false;
     g_shadow_cast_enabled = true;
+    g_unlit = false;
     g_shadow_half_extent = 15.0f;
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
@@ -3972,6 +3983,7 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
         }
     }
     aware_hud2d_clear(&g_hud_buf);
+    g_unlit = false;
 
     VkFence fence = g_vk_in_flight[g_vk_cur_frame];
     vkWaitForFences(g_vk_device, 1u, &fence, VK_TRUE, UINT64_MAX);
@@ -4118,6 +4130,54 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     g_vk_in_frame = true;
 }
 
+static void emit_vk_clear_depth(VkCommandBuffer cmd) {
+    VkClearAttachment att;
+    memset(&att, 0, sizeof(att));
+    att.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    att.clearValue.depthStencil.depth = 1.0f;
+    att.clearValue.depthStencil.stencil = 0u;
+
+    VkClearRect rect;
+    memset(&rect, 0, sizeof(rect));
+    rect.rect.offset.x = 0;
+    rect.rect.offset.y = 0;
+    rect.rect.extent = g_vk_extent;
+    rect.baseArrayLayer = 0u;
+    rect.layerCount = 1u;
+
+    vkCmdClearAttachments(cmd, 1u, &att, 1u, &rect);
+}
+
+void aware_gfx3d_clear_depth(void) {
+    if (!g_vk_initialized || !g_vk_in_frame) {
+        return;
+    }
+    if (g_vk_recording_shadow_frame) {
+        if (g_vk_draw_cmd_count == g_vk_draw_cmd_cap) {
+            size_t new_cap = (g_vk_draw_cmd_cap == 0u) ? 64u : (g_vk_draw_cmd_cap * 2u);
+            AwareVkDrawCmd *grown = (AwareVkDrawCmd *)realloc(
+                g_vk_draw_cmds,
+                new_cap * sizeof(AwareVkDrawCmd)
+            );
+            if (grown == NULL) {
+                return;
+            }
+            g_vk_draw_cmds = grown;
+            g_vk_draw_cmd_cap = new_cap;
+        }
+        AwareVkDrawCmd *dc = &g_vk_draw_cmds[g_vk_draw_cmd_count++];
+        memset(dc, 0, sizeof(*dc));
+        dc->is_clear_depth = true;
+        dc->cast_shadow = false;
+        return;
+    }
+    emit_vk_clear_depth(g_vk_cmd_bufs[g_vk_cur_frame]);
+}
+
+void aware_gfx3d_set_unlit(bool enabled) {
+    g_unlit = enabled;
+}
+
 void aware_gfx3d_end_frame(void) {
     if (!g_vk_initialized || !g_vk_in_frame) {
         return;
@@ -4166,7 +4226,7 @@ void aware_gfx3d_end_frame(void) {
 
         for (size_t i = 0u; i < g_vk_draw_cmd_count; ++i) {
             const AwareVkDrawCmd *dc = &g_vk_draw_cmds[i];
-            if (!dc->cast_shadow) {
+            if (dc->is_clear_depth || !dc->cast_shadow) {
                 continue;
             }
             float light_mvp[16];
@@ -4240,6 +4300,10 @@ void aware_gfx3d_end_frame(void) {
 
         for (size_t i = 0u; i < g_vk_draw_cmd_count; ++i) {
             const AwareVkDrawCmd *dc = &g_vk_draw_cmds[i];
+            if (dc->is_clear_depth) {
+                emit_vk_clear_depth(cmd);
+                continue;
+            }
             if (dc->tex_desc_set != VK_NULL_HANDLE) {
                 vkCmdBindDescriptorSets(
                     cmd,
@@ -4258,7 +4322,7 @@ void aware_gfx3d_end_frame(void) {
             pc.model[3] = dc->tint[0];
             pc.model[7] = dc->tint[1];
             pc.model[11] = dc->tint[2];
-            pc.model[15] = dc->tint[3];
+            pc.model[15] = dc->unlit ? (dc->tint[3] + 2.0f) : dc->tint[3];
             vkCmdPushConstants(
                 cmd,
                 g_vk_pipeline_layout,
@@ -4919,7 +4983,7 @@ static void draw_mesh_with_mat4_tinted(
     pc.model[3] = tint[0];
     pc.model[7] = tint[1];
     pc.model[11] = tint[2];
-    pc.model[15] = tint[3];
+    pc.model[15] = g_unlit ? (tint[3] + 2.0f) : tint[3];
 
     int64_t tex_idx = (g_vk_bound_texture >= 0 && g_vk_bound_texture <= AWARE_GFX3D_MAX_TEXTURES &&
                        g_vk_textures[g_vk_bound_texture].active)
@@ -4941,11 +5005,13 @@ static void draw_mesh_with_mat4_tinted(
             g_vk_draw_cmd_cap = new_cap;
         }
         AwareVkDrawCmd *dc = &g_vk_draw_cmds[g_vk_draw_cmd_count++];
+        dc->is_clear_depth = false;
         dc->vbuf = g_vk_meshes[handle].vbuf;
         dc->ibuf = g_vk_meshes[handle].ibuf;
         dc->index_count = g_vk_meshes[handle].index_count;
         dc->tex_desc_set = tex_ds;
         dc->cast_shadow = g_shadow_cast_enabled;
+        dc->unlit = g_unlit;
         memcpy(dc->model, model, sizeof(dc->model));
         memcpy(dc->mvp, pc.mvp, sizeof(dc->mvp));
         memcpy(dc->tint, tint, sizeof(dc->tint));
