@@ -295,11 +295,22 @@ pub fn is_hard_keyword(name: &str) -> bool {
     )
 }
 
-fn is_internal_bridge_extern(name: &str) -> bool {
+pub fn is_internal_bridge_extern(name: &str) -> bool {
     name.starts_with("aware_rt_")
         || name.starts_with("aware_sdl_")
         || name.starts_with("aware_gfx3d_")
         || name.starts_with("aware_audio_")
+}
+
+/// Returns true if `path` resides inside an `os_bridge/` directory (flat Zone 1 exports).
+pub fn is_bridge_path(path: &Path, project_root: Option<&Path>) -> bool {
+    let rel = if let Some(root) = project_root {
+        path.strip_prefix(root).unwrap_or(path)
+    } else {
+        path
+    };
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    norm.starts_with("os_bridge/") || norm.contains("/os_bridge/")
 }
 
 fn path_module_stem(path: &Path) -> String {
@@ -1387,6 +1398,55 @@ impl FileIndex {
         }
     }
 
+    /// Finds the identifier reference covering `byte_offset` (preferring interior matches,
+    /// falling back to cursor immediately at the end of an identifier).
+    pub fn ref_at_offset(&self, byte_offset: usize) -> Option<&SymbolRef> {
+        if let Some(r) = self
+            .refs
+            .iter()
+            .find(|r| r.span.start <= byte_offset && byte_offset < r.span.end)
+        {
+            return Some(r);
+        }
+        self.refs
+            .iter()
+            .find(|r| r.span.start <= byte_offset && byte_offset <= r.span.end)
+    }
+
+    /// Formats a compact hover signature for a top-level declaration in this file matching `name`.
+    pub fn format_top_level_signature(&self, name: &str) -> Option<String> {
+        if let Some(f) = self
+            .functions
+            .iter()
+            .find(|f| f.name == name && !(f.is_extern && is_internal_bridge_extern(&f.name)))
+        {
+            return Some(f.format_compact());
+        }
+        if let Some(s) = self.structs.iter().find(|s| s.name == name) {
+            return Some(s.format_compact());
+        }
+        if let Some(c) = self.components.iter().find(|c| c.name == name) {
+            return Some(c.format_compact());
+        }
+        if let Some(e) = self.enums.iter().find(|e| e.name == name) {
+            return Some(e.format_compact());
+        }
+        if let Some(c) = self.consts.iter().find(|c| c.name == name) {
+            return Some(c.format_compact());
+        }
+        None
+    }
+
+    /// Formats a compact hover label for a local binding or parameter inside `fn_name`.
+    pub fn format_local_signature(&self, fn_name: &str, local_name: &str) -> Option<String> {
+        if let Some(func) = self.functions.iter().find(|f| f.name == fn_name) {
+            if let Some(param) = func.params.iter().find(|p| p.name == local_name) {
+                return Some(format!("param {}", param.format_compact()));
+            }
+        }
+        Some(format!("local {local_name}"))
+    }
+
     fn top_level_names(&self) -> HashSet<String> {
         let mut names = HashSet::new();
         for f in &self.functions {
@@ -1432,6 +1492,33 @@ fn find_qualified_ident_span(
         }
     }
     None
+}
+
+/// Best-effort import extraction for buffers that temporarily fail to parse mid-edit (e.g. during completion).
+pub fn extract_import_paths_lossy(abs_path: &Path, source: &str) -> Vec<ImportSig> {
+    let project_root = find_project_root_for(abs_path);
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("import") {
+            let rest = rest.trim_start();
+            if let Some(after_quote) = rest.strip_prefix('"') {
+                if let Some(end_q) = after_quote.find('"') {
+                    let raw = &after_quote[..end_q];
+                    let resolved = resolve_import_path(abs_path, raw, project_root.as_deref());
+                    out.push(ImportSig {
+                        raw_path: raw.to_string(),
+                        resolved_path: resolved,
+                        module_stem: path_module_stem(Path::new(raw)),
+                        reads: Vec::new(),
+                        writes: Vec::new(),
+                        span: Span::new(0, 0, 1, 1),
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Collects `.aware` files from explicit CLI paths (files or directories) or the current workspace.
@@ -1508,6 +1595,25 @@ impl WorkspaceIndex {
         entry_paths: &[PathBuf],
         follow_local_imports: bool,
     ) -> Result<Self, String> {
+        Self::build_with_overrides(
+            entry_paths,
+            follow_local_imports,
+            false,
+            &HashMap::new(),
+            false,
+        )
+    }
+
+    /// Indexes `entry_paths` using in-memory `overrides` (keyed by canonical `PathBuf`) whenever
+    /// available, falling back to disk for unopened files. When `include_std_and_bridge_imports`
+    /// is true, `std/` and `os_bridge/` imports are indexed too (used by LSP hover/completion).
+    pub fn build_with_overrides(
+        entry_paths: &[PathBuf],
+        follow_imports: bool,
+        include_std_and_bridge_imports: bool,
+        overrides: &HashMap<PathBuf, String>,
+        tolerate_parse_errors: bool,
+    ) -> Result<Self, String> {
         let explicit_abs: HashSet<PathBuf> = entry_paths
             .iter()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
@@ -1523,16 +1629,51 @@ impl WorkspaceIndex {
                 continue;
             }
             let display = display_path_relative_to_cwd(&abs);
-            let source = fs::read_to_string(&abs)
-                .map_err(|e| format!("failed to read '{display}': {e}"))?;
-            let file_idx = FileIndex::from_source(&display, abs.clone(), &source)?;
+            let source = if let Some(in_mem) = overrides.get(&abs) {
+                in_mem.clone()
+            } else {
+                match fs::read_to_string(&abs) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if tolerate_parse_errors {
+                            continue;
+                        }
+                        return Err(format!("failed to read '{display}': {e}"));
+                    }
+                }
+            };
 
-            if follow_local_imports {
+            let file_idx = match FileIndex::from_source(&display, abs.clone(), &source) {
+                Ok(idx) => idx,
+                Err(err) => {
+                    if !tolerate_parse_errors {
+                        return Err(err);
+                    }
+                    // Keep lossy import list so LSP completion still sees imported modules mid-edit.
+                    let lossy_imports = extract_import_paths_lossy(&abs, &source);
+                    FileIndex {
+                        file: display,
+                        abs_path: abs.clone(),
+                        module_stem: path_module_stem(&abs),
+                        source,
+                        imports: lossy_imports,
+                        functions: Vec::new(),
+                        structs: Vec::new(),
+                        components: Vec::new(),
+                        enums: Vec::new(),
+                        consts: Vec::new(),
+                        refs: Vec::new(),
+                    }
+                }
+            };
+
+            if follow_imports {
                 let project_root = find_project_root_for(&abs);
                 for imp in &file_idx.imports {
                     if let Some(target_abs) = &imp.resolved_path {
                         let is_explicit = explicit_abs.contains(target_abs);
-                        if is_explicit
+                        if include_std_and_bridge_imports
+                            || is_explicit
                             || !is_std_or_bridge_path(target_abs, project_root.as_deref())
                         {
                             if !seen.contains(target_abs) {
@@ -1547,6 +1688,106 @@ impl WorkspaceIndex {
 
         files.sort_by(|a, b| a.file.cmp(&b.file));
         Ok(WorkspaceIndex { files })
+    }
+
+    /// Finds an indexed file by canonical path.
+    pub fn find_file(&self, abs_path: &Path) -> Option<&FileIndex> {
+        let canon = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+        self.files.iter().find(|f| f.abs_path == canon || f.abs_path == abs_path)
+    }
+
+    /// Looks up a compact Markdown hover signature for the symbol at `byte_offset` in `doc_abs`.
+    pub fn lookup_hover_markdown(
+        &self,
+        doc_abs: &Path,
+        byte_offset: usize,
+    ) -> Option<(String, Span)> {
+        let doc = self.find_file(doc_abs)?;
+        let sym_ref = doc.ref_at_offset(byte_offset)?;
+
+        let sig_text: Option<String> = if let Some(mod_q) = &sym_ref.module_qualifier {
+            // Qualified reference `mod_q::name` -> find imported file matching `mod_q`.
+            let target_file = doc.imports.iter().find_map(|imp| {
+                if imp.module_stem == *mod_q {
+                    imp.resolved_path
+                        .as_deref()
+                        .and_then(|p| self.find_file(p))
+                        .or_else(|| self.files.iter().find(|f| f.module_stem == *mod_q))
+                } else {
+                    None
+                }
+            });
+            target_file.and_then(|tf| tf.format_top_level_signature(&sym_ref.name))
+        } else if sym_ref.kind == SymbolKind::Local {
+            sym_ref
+                .owner_scope
+                .as_deref()
+                .and_then(|owner| doc.format_local_signature(owner, &sym_ref.name))
+        } else if sym_ref.kind == SymbolKind::Field {
+            self.lookup_field_signature(doc, sym_ref)
+        } else {
+            // Check current document first, then flat-exported Zone 1 `os_bridge/` imports.
+            doc.format_top_level_signature(&sym_ref.name).or_else(|| {
+                let root = find_project_root_for(&doc.abs_path);
+                for imp in &doc.imports {
+                    if let Some(target_abs) = &imp.resolved_path {
+                        if is_bridge_path(target_abs, root.as_deref()) {
+                            if let Some(tf) = self.find_file(target_abs) {
+                                if let Some(sig) = tf.format_top_level_signature(&sym_ref.name) {
+                                    return Some(sig);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            })
+        };
+
+        sig_text.map(|sig| (format!("```aware\n{sig}\n```"), sym_ref.span))
+    }
+
+    fn lookup_field_signature(&self, doc: &FileIndex, sym_ref: &SymbolRef) -> Option<String> {
+        let owner_hint = sym_ref.owner_scope.as_deref();
+        // Check owner hint in current doc or imported files first.
+        if let Some(owner_raw) = owner_hint {
+            let (mod_hint, owner_name) = match owner_raw.split_once("::") {
+                Some((m, n)) => (Some(m), n),
+                None => (None, owner_raw),
+            };
+            for f in &self.files {
+                if let Some(m) = mod_hint {
+                    if f.module_stem != m {
+                        continue;
+                    }
+                }
+                if let Some(s) = f.structs.iter().find(|s| s.name == owner_name) {
+                    if let Some(fld) = s.fields.iter().find(|fl| fl.name == sym_ref.name) {
+                        return Some(format!("{}.{}: {}", s.name, fld.name, fld.ty));
+                    }
+                }
+                if let Some(c) = f.components.iter().find(|c| c.name == owner_name) {
+                    if let Some(fld) = c.fields.iter().find(|fl| fl.name == sym_ref.name) {
+                        return Some(format!("{}.{}: {}", c.name, fld.name, fld.ty));
+                    }
+                }
+            }
+        }
+        // Fallback: search structs/comps in current doc first, then imported files.
+        for f in std::iter::once(doc).chain(self.files.iter().filter(|f| f.abs_path != doc.abs_path))
+        {
+            for s in &f.structs {
+                if let Some(fld) = s.fields.iter().find(|fl| fl.name == sym_ref.name) {
+                    return Some(format!("{}.{}: {}", s.name, fld.name, fld.ty));
+                }
+            }
+            for c in &f.components {
+                if let Some(fld) = c.fields.iter().find(|fl| fl.name == sym_ref.name) {
+                    return Some(format!("{}.{}: {}", c.name, fld.name, fld.ty));
+                }
+            }
+        }
+        None
     }
 
     /// Formats ultra-compact, one-line-per-item API signatures (zero bodies, zero comments).
@@ -1734,9 +1975,7 @@ impl WorkspaceIndex {
         format!("[\n{}\n]\n", items.join(",\n"))
     }
 
-    /// Plans a scope-aware, span-exact rename of `old_name` -> `new_name` across the indexed files.
-    /// Validates `new_name` is a legal non-keyword identifier and rejects same-scope collisions.
-    pub fn plan_rename(&self, old_name: &str, new_name: &str) -> Result<Vec<RenameEdit>, String> {
+    fn validate_rename_names(old_name: &str, new_name: &str) -> Result<(), String> {
         if !is_valid_ident(old_name) {
             return Err(format!("invalid source identifier '{old_name}'"));
         }
@@ -1753,66 +1992,164 @@ impl WorkspaceIndex {
         if old_name == new_name {
             return Err(format!("source and target names are identical ('{old_name}')"));
         }
+        Ok(())
+    }
 
-        // 1. Check if `old_name` is declared as a top-level symbol in one or more indexed files.
-        let mut decl_files: Vec<&FileIndex> = Vec::new();
-        for f in &self.files {
-            if f.top_level_names().contains(old_name) {
-                decl_files.push(f);
+    fn plan_top_level_rename(
+        &self,
+        decl_files: &[&FileIndex],
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Vec<RenameEdit>, String> {
+        for df in decl_files {
+            if df.top_level_names().contains(new_name) {
+                return Err(format!(
+                    "name collision: '{}' already exists in '{}'",
+                    new_name, df.file
+                ));
             }
         }
 
+        let decl_abs_set: HashSet<&PathBuf> = decl_files.iter().map(|f| &f.abs_path).collect();
+        let decl_stems: HashSet<&str> = decl_files.iter().map(|f| f.module_stem.as_str()).collect();
         let mut edits: Vec<RenameEdit> = Vec::new();
 
-        if !decl_files.is_empty() {
-            // Collision check: `new_name` must not already exist as a top-level symbol in any declaring file.
-            for df in &decl_files {
-                if df.top_level_names().contains(new_name) {
-                    return Err(format!(
-                        "name collision: '{}' already exists in '{}'",
-                        new_name, df.file
-                    ));
+        for f in &self.files {
+            let is_decl_file = decl_abs_set.contains(&f.abs_path);
+            let imported_stems_pointing_to_decl: HashSet<&str> = f
+                .imports
+                .iter()
+                .filter_map(|imp| {
+                    let points = imp
+                        .resolved_path
+                        .as_ref()
+                        .is_some_and(|p| decl_abs_set.contains(p))
+                        || decl_stems.contains(imp.module_stem.as_str());
+                    if points {
+                        Some(imp.module_stem.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for r in &f.refs {
+                if r.name != old_name {
+                    continue;
+                }
+                if matches!(r.kind, SymbolKind::Field | SymbolKind::Local) {
+                    continue;
+                }
+                let matches_target = match &r.module_qualifier {
+                    None => is_decl_file,
+                    Some(q) => imported_stems_pointing_to_decl.contains(q.as_str()),
+                };
+                if matches_target {
+                    let (l, c, el, ec) = span_to_1based_range(Some(r.span), Some(&f.source));
+                    edits.push(RenameEdit {
+                        file: f.file.clone(),
+                        abs_path: f.abs_path.clone(),
+                        start: r.span.start,
+                        end: r.span.end,
+                        line: l,
+                        col: c,
+                        end_line: el,
+                        end_col: ec,
+                        old: old_name.to_string(),
+                        new: new_name.to_string(),
+                    });
                 }
             }
+        }
+        Ok(edits)
+    }
 
-            let decl_abs_set: HashSet<&PathBuf> = decl_files.iter().map(|f| &f.abs_path).collect();
-            let decl_stems: HashSet<&str> = decl_files.iter().map(|f| f.module_stem.as_str()).collect();
+    fn plan_local_scopes_rename(
+        local_scopes: &[(&FileIndex, String)],
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Vec<RenameEdit>, String> {
+        let mut edits = Vec::new();
+        for (f, owner) in local_scopes {
+            let collides_local = f.refs.iter().any(|r| {
+                r.is_decl
+                    && r.kind == SymbolKind::Local
+                    && r.owner_scope.as_deref() == Some(owner.as_str())
+                    && r.name == new_name
+            });
+            if collides_local {
+                return Err(format!(
+                    "name collision: local '{}' already exists in function '{}' ({})",
+                    new_name, owner, f.file
+                ));
+            }
+            if f.top_level_names().contains(new_name) {
+                return Err(format!(
+                    "name collision: '{}' already exists as a top-level symbol in '{}'",
+                    new_name, f.file
+                ));
+            }
+            for r in &f.refs {
+                if r.kind == SymbolKind::Local
+                    && r.owner_scope.as_deref() == Some(owner.as_str())
+                    && r.name == old_name
+                {
+                    let (l, c, el, ec) = span_to_1based_range(Some(r.span), Some(&f.source));
+                    edits.push(RenameEdit {
+                        file: f.file.clone(),
+                        abs_path: f.abs_path.clone(),
+                        start: r.span.start,
+                        end: r.span.end,
+                        line: l,
+                        col: c,
+                        end_line: el,
+                        end_col: ec,
+                        old: old_name.to_string(),
+                        new: new_name.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(edits)
+    }
 
+    fn plan_field_rename(
+        &self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Vec<RenameEdit>, String> {
+        let mut field_owners: Vec<(&FileIndex, String)> = Vec::new();
+        for f in &self.files {
+            for s in &f.structs {
+                if s.fields.iter().any(|fld| fld.name == old_name) {
+                    if s.fields.iter().any(|fld| fld.name == new_name) {
+                        return Err(format!(
+                            "name collision: field '{}' already exists on struct '{}' ({})",
+                            new_name, s.name, f.file
+                        ));
+                    }
+                    field_owners.push((f, s.name.clone()));
+                }
+            }
+            for c in &f.components {
+                if c.fields.iter().any(|fld| fld.name == old_name) {
+                    if c.fields.iter().any(|fld| fld.name == new_name) {
+                        return Err(format!(
+                            "name collision: field '{}' already exists on component '{}' ({})",
+                            new_name, c.name, f.file
+                        ));
+                    }
+                    field_owners.push((f, c.name.clone()));
+                }
+            }
+        }
+
+        let mut edits = Vec::new();
+        if !field_owners.is_empty() {
             for f in &self.files {
-                let is_decl_file = decl_abs_set.contains(&f.abs_path);
-                // Which imported module prefixes in `f` resolve to one of `decl_files`?
-                let imported_stems_pointing_to_decl: HashSet<&str> = f
-                    .imports
-                    .iter()
-                    .filter_map(|imp| {
-                        let points = imp
-                            .resolved_path
-                            .as_ref()
-                            .is_some_and(|p| decl_abs_set.contains(p))
-                            || decl_stems.contains(imp.module_stem.as_str());
-                        if points {
-                            Some(imp.module_stem.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
                 for r in &f.refs {
-                    if r.name != old_name {
-                        continue;
-                    }
-                    // Never rewrite struct/comp fields or local variables when renaming a top-level symbol.
-                    if matches!(r.kind, SymbolKind::Field | SymbolKind::Local) {
-                        continue;
-                    }
-                    let matches_target = match &r.module_qualifier {
-                        None => is_decl_file,
-                        Some(q) => imported_stems_pointing_to_decl.contains(q.as_str()),
-                    };
-                    if matches_target {
-                        let (l, c, el, ec) =
-                            span_to_1based_range(Some(r.span), Some(&f.source));
+                    if r.kind == SymbolKind::Field && r.name == old_name {
+                        let (l, c, el, ec) = span_to_1based_range(Some(r.span), Some(&f.source));
                         edits.push(RenameEdit {
                             file: f.file.clone(),
                             abs_path: f.abs_path.clone(),
@@ -1828,6 +2165,100 @@ impl WorkspaceIndex {
                     }
                 }
             }
+        }
+        Ok(edits)
+    }
+
+    fn finalize_rename_edits(
+        mut edits: Vec<RenameEdit>,
+        old_name: &str,
+    ) -> Result<Vec<RenameEdit>, String> {
+        if edits.is_empty() {
+            return Err(format!(
+                "symbol '{}' not found in indexed target file(s)",
+                old_name
+            ));
+        }
+        edits.sort_by(|a, b| a.file.cmp(&b.file).then(a.start.cmp(&b.start)));
+        edits.dedup_by(|a, b| a.abs_path == b.abs_path && a.start == b.start && a.end == b.end);
+        Ok(edits)
+    }
+
+    /// Plans a cursor-targeted rename at `byte_offset` in `doc_abs` (used by `awarec lsp`),
+    /// reusing the exact validation and scope-aware planning rules of `plan_rename`.
+    pub fn plan_rename_at_offset(
+        &self,
+        doc_abs: &Path,
+        byte_offset: usize,
+        new_name: &str,
+    ) -> Result<Vec<RenameEdit>, String> {
+        let doc = self
+            .find_file(doc_abs)
+            .ok_or_else(|| "active document is not indexed".to_string())?;
+        let sym_ref = doc
+            .ref_at_offset(byte_offset)
+            .ok_or_else(|| "no renameable symbol at cursor position".to_string())?;
+        let old_name = sym_ref.name.as_str();
+        Self::validate_rename_names(old_name, new_name)?;
+
+        let edits = match sym_ref.kind {
+            SymbolKind::Local => {
+                let owner = sym_ref
+                    .owner_scope
+                    .clone()
+                    .ok_or_else(|| "local symbol has no owning function scope".to_string())?;
+                Self::plan_local_scopes_rename(&[(doc, owner)], old_name, new_name)?
+            }
+            SymbolKind::Field => self.plan_field_rename(old_name, new_name)?,
+            _ => {
+                let decl_files: Vec<&FileIndex> = if let Some(mod_q) = &sym_ref.module_qualifier {
+                    doc.imports
+                        .iter()
+                        .filter(|imp| imp.module_stem == *mod_q)
+                        .filter_map(|imp| {
+                            imp.resolved_path
+                                .as_deref()
+                                .and_then(|p| self.find_file(p))
+                                .or_else(|| self.files.iter().find(|f| f.module_stem == *mod_q))
+                        })
+                        .filter(|f| f.top_level_names().contains(old_name))
+                        .collect()
+                } else if doc.top_level_names().contains(old_name) {
+                    vec![doc]
+                } else {
+                    self.files
+                        .iter()
+                        .filter(|f| f.top_level_names().contains(old_name))
+                        .collect()
+                };
+
+                if decl_files.is_empty() {
+                    return Err(format!(
+                        "symbol '{}' is not declared in editable project files",
+                        old_name
+                    ));
+                }
+                self.plan_top_level_rename(&decl_files, old_name, new_name)?
+            }
+        };
+
+        Self::finalize_rename_edits(edits, old_name)
+    }
+
+    /// Plans a scope-aware, span-exact rename of `old_name` -> `new_name` across the indexed files.
+    /// Validates `new_name` is a legal non-keyword identifier and rejects same-scope collisions.
+    pub fn plan_rename(&self, old_name: &str, new_name: &str) -> Result<Vec<RenameEdit>, String> {
+        Self::validate_rename_names(old_name, new_name)?;
+
+        // 1. Check if `old_name` is declared as a top-level symbol in one or more indexed files.
+        let decl_files: Vec<&FileIndex> = self
+            .files
+            .iter()
+            .filter(|f| f.top_level_names().contains(old_name))
+            .collect();
+
+        let edits = if !decl_files.is_empty() {
+            self.plan_top_level_rename(&decl_files, old_name, new_name)?
         } else {
             // 2. Otherwise check for local variable/param declarations in any indexed file.
             let mut local_scopes: Vec<(&FileIndex, String)> = Vec::new();
@@ -1847,111 +2278,14 @@ impl WorkspaceIndex {
             }
 
             if !local_scopes.is_empty() {
-                for (f, owner) in &local_scopes {
-                    // Check collision with another local/param in the same function or top-level symbol.
-                    let collides_local = f.refs.iter().any(|r| {
-                        r.is_decl
-                            && r.kind == SymbolKind::Local
-                            && r.owner_scope.as_deref() == Some(owner.as_str())
-                            && r.name == new_name
-                    });
-                    if collides_local {
-                        return Err(format!(
-                            "name collision: local '{}' already exists in function '{}' ({})",
-                            new_name, owner, f.file
-                        ));
-                    }
-                    if f.top_level_names().contains(new_name) {
-                        return Err(format!(
-                            "name collision: '{}' already exists as a top-level symbol in '{}'",
-                            new_name, f.file
-                        ));
-                    }
-                    for r in &f.refs {
-                        if r.kind == SymbolKind::Local
-                            && r.owner_scope.as_deref() == Some(owner.as_str())
-                            && r.name == old_name
-                        {
-                            let (l, c, el, ec) =
-                                span_to_1based_range(Some(r.span), Some(&f.source));
-                            edits.push(RenameEdit {
-                                file: f.file.clone(),
-                                abs_path: f.abs_path.clone(),
-                                start: r.span.start,
-                                end: r.span.end,
-                                line: l,
-                                col: c,
-                                end_line: el,
-                                end_col: ec,
-                                old: old_name.to_string(),
-                                new: new_name.to_string(),
-                            });
-                        }
-                    }
-                }
+                Self::plan_local_scopes_rename(&local_scopes, old_name, new_name)?
             } else {
                 // 3. Otherwise check for struct/component field declarations.
-                let mut field_owners: Vec<(&FileIndex, String)> = Vec::new();
-                for f in &self.files {
-                    for s in &f.structs {
-                        if s.fields.iter().any(|fld| fld.name == old_name) {
-                            if s.fields.iter().any(|fld| fld.name == new_name) {
-                                return Err(format!(
-                                    "name collision: field '{}' already exists on struct '{}' ({})",
-                                    new_name, s.name, f.file
-                                ));
-                            }
-                            field_owners.push((f, s.name.clone()));
-                        }
-                    }
-                    for c in &f.components {
-                        if c.fields.iter().any(|fld| fld.name == old_name) {
-                            if c.fields.iter().any(|fld| fld.name == new_name) {
-                                return Err(format!(
-                                    "name collision: field '{}' already exists on component '{}' ({})",
-                                    new_name, c.name, f.file
-                                ));
-                            }
-                            field_owners.push((f, c.name.clone()));
-                        }
-                    }
-                }
-
-                if !field_owners.is_empty() {
-                    for f in &self.files {
-                        for r in &f.refs {
-                            if r.kind == SymbolKind::Field && r.name == old_name {
-                                let (l, c, el, ec) =
-                                    span_to_1based_range(Some(r.span), Some(&f.source));
-                                edits.push(RenameEdit {
-                                    file: f.file.clone(),
-                                    abs_path: f.abs_path.clone(),
-                                    start: r.span.start,
-                                    end: r.span.end,
-                                    line: l,
-                                    col: c,
-                                    end_line: el,
-                                    end_col: ec,
-                                    old: old_name.to_string(),
-                                    new: new_name.to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
+                self.plan_field_rename(old_name, new_name)?
             }
-        }
+        };
 
-        if edits.is_empty() {
-            return Err(format!(
-                "symbol '{}' not found in indexed target file(s)",
-                old_name
-            ));
-        }
-
-        edits.sort_by(|a, b| a.file.cmp(&b.file).then(a.start.cmp(&b.start)));
-        edits.dedup_by(|a, b| a.abs_path == b.abs_path && a.start == b.start && a.end == b.end);
-        Ok(edits)
+        Self::finalize_rename_edits(edits, old_name)
     }
 }
 

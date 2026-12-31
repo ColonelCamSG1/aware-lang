@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::audit::find_project_root_for;
 use crate::diag::{check_source_in_memory, escape_json_string, StructuredDiagnostic};
+use crate::symbols::{
+    collect_aware_files, is_bridge_path, is_internal_bridge_extern, FileIndex, WorkspaceIndex,
+};
 
 /// Minimal JSON value representation (zero external dependencies) for JSON-RPC 2.0 / LSP.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +39,14 @@ impl JsonValue {
     pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        match self {
+            JsonValue::Int(i) if *i >= 0 => usize::try_from(*i).ok(),
+            JsonValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
             _ => None,
         }
     }
@@ -386,6 +397,502 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Converts a local filesystem path into a standard `file://` URI (percent-encoding reserved bytes).
+pub fn path_to_uri(path: &Path) -> String {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file://");
+    if !norm.starts_with('/') {
+        out.push('/');
+    }
+    for (idx, b) in norm.bytes().enumerate() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            || (b == b':' && idx == 1 && norm.as_bytes()[0].is_ascii_alphabetic());
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = b"0123456789ABCDEF"[(b >> 4) as usize] as char;
+            let lo = b"0123456789ABCDEF"[(b & 0x0F) as usize] as char;
+            out.push(hi);
+            out.push(lo);
+        }
+    }
+    out
+}
+
+/// Converts a 0-based LSP `(line, utf16_character)` position into a byte offset inside `source`.
+pub fn lsp_position_to_byte_offset(
+    source: &str,
+    target_line: usize,
+    target_utf16_col: usize,
+) -> Option<usize> {
+    let mut line_start = 0usize;
+    for (line_idx, raw_line) in source.split('\n').enumerate() {
+        let line_text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line_idx == target_line {
+            let mut utf16_col = 0usize;
+            for (rel_byte, ch) in line_text.char_indices() {
+                if utf16_col >= target_utf16_col {
+                    return Some(line_start + rel_byte);
+                }
+                utf16_col += ch.len_utf16();
+            }
+            return Some(line_start + line_text.len());
+        }
+        line_start += raw_line.len() + 1;
+    }
+    None
+}
+
+/// Converts a byte offset inside `source` into a 0-based LSP `(line, utf16_character)` position.
+pub fn byte_offset_to_lsp_position(source: &str, byte_offset: usize) -> (usize, usize) {
+    let mut clamped = byte_offset.min(source.len());
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let mut line = 0usize;
+    let mut utf16_col = 0usize;
+    for ch in source[..clamped].chars() {
+        if ch == '\n' {
+            line += 1;
+            utf16_col = 0;
+        } else if ch != '\r' {
+            utf16_col += ch.len_utf16();
+        }
+    }
+    (line, utf16_col)
+}
+
+fn build_open_doc_overrides(open_docs: &HashMap<String, String>) -> HashMap<PathBuf, String> {
+    let mut map = HashMap::new();
+    for (uri, text) in open_docs {
+        let p = uri_to_path(uri);
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        map.insert(canon, text.clone());
+    }
+    map
+}
+
+fn resolve_uri_for_path(abs_path: &Path, open_docs: &HashMap<String, String>) -> String {
+    let canon = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+    for uri in open_docs.keys() {
+        let p = uri_to_path(uri);
+        let p_canon = fs::canonicalize(&p).unwrap_or(p);
+        if p_canon == canon {
+            return uri.clone();
+        }
+    }
+    path_to_uri(&canon)
+}
+
+fn load_document_text(uri: &str, open_docs: &HashMap<String, String>) -> Option<String> {
+    open_docs
+        .get(uri)
+        .cloned()
+        .or_else(|| fs::read_to_string(uri_to_path(uri)).ok())
+}
+
+fn extract_uri_and_position(params: Option<&JsonValue>) -> Option<(&str, usize, usize)> {
+    let p = params?;
+    let uri = p
+        .get("textDocument")
+        .and_then(|td| td.get("uri"))
+        .and_then(JsonValue::as_str)?;
+    let pos = p.get("position")?;
+    let line = pos.get("line").and_then(JsonValue::as_usize)?;
+    let character = pos.get("character").and_then(JsonValue::as_usize)?;
+    Some((uri, line, character))
+}
+
+fn handle_hover(
+    uri: &str,
+    line: usize,
+    character: usize,
+    open_docs: &HashMap<String, String>,
+) -> String {
+    let Some(source) = load_document_text(uri, open_docs) else {
+        return "null".to_string();
+    };
+    let Some(byte_offset) = lsp_position_to_byte_offset(&source, line, character) else {
+        return "null".to_string();
+    };
+    let doc_path = uri_to_path(uri);
+    let doc_abs = fs::canonicalize(&doc_path).unwrap_or(doc_path);
+    let mut overrides = build_open_doc_overrides(open_docs);
+    overrides.insert(doc_abs.clone(), source.clone());
+
+    let Ok(ws) = WorkspaceIndex::build_with_overrides(&[doc_abs.clone()], true, true, &overrides, true) else {
+        return "null".to_string();
+    };
+    let Some((markdown, span)) = ws.lookup_hover_markdown(&doc_abs, byte_offset) else {
+        return "null".to_string();
+    };
+    let (sl, sc) = byte_offset_to_lsp_position(&source, span.start);
+    let (el, ec) = byte_offset_to_lsp_position(&source, span.end);
+    format!(
+        "{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}},\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
+        escape_json_string(&markdown),
+        sl,
+        sc,
+        el,
+        ec,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletionEntry {
+    label: String,
+    kind: u8,
+    detail: String,
+    insert_text: String,
+}
+
+fn push_file_symbol_completions(
+    file: &FileIndex,
+    prefix: Option<&str>,
+    include_fields: bool,
+    out: &mut Vec<CompletionEntry>,
+) {
+    let qual = |name: &str| match prefix {
+        Some(p) => format!("{p}::{name}"),
+        None => name.to_string(),
+    };
+    for f in &file.functions {
+        if f.is_extern && is_internal_bridge_extern(&f.name) {
+            continue;
+        }
+        let label = qual(&f.name);
+        out.push(CompletionEntry {
+            insert_text: label.clone(),
+            label,
+            kind: 3, // Function
+            detail: f.format_compact(),
+        });
+    }
+    for s in &file.structs {
+        let label = qual(&s.name);
+        out.push(CompletionEntry {
+            insert_text: label.clone(),
+            label,
+            kind: 22, // Struct
+            detail: s.format_compact(),
+        });
+        if include_fields {
+            for fld in &s.fields {
+                out.push(CompletionEntry {
+                    label: fld.name.clone(),
+                    kind: 5, // Field
+                    detail: format!("{}.{}: {}", s.name, fld.name, fld.ty),
+                    insert_text: fld.name.clone(),
+                });
+            }
+        }
+    }
+    for c in &file.components {
+        let label = qual(&c.name);
+        out.push(CompletionEntry {
+            insert_text: label.clone(),
+            label,
+            kind: 22, // Struct / Comp
+            detail: c.format_compact(),
+        });
+        if include_fields {
+            for fld in &c.fields {
+                out.push(CompletionEntry {
+                    label: fld.name.clone(),
+                    kind: 5, // Field
+                    detail: format!("{}.{}: {}", c.name, fld.name, fld.ty),
+                    insert_text: fld.name.clone(),
+                });
+            }
+        }
+    }
+    for e in &file.enums {
+        let label = qual(&e.name);
+        out.push(CompletionEntry {
+            insert_text: label.clone(),
+            label,
+            kind: 13, // Enum
+            detail: e.format_compact(),
+        });
+    }
+    for c in &file.consts {
+        let label = qual(&c.name);
+        out.push(CompletionEntry {
+            insert_text: label.clone(),
+            label,
+            kind: 21, // Constant
+            detail: c.format_compact(),
+        });
+    }
+}
+
+fn push_enum_variant_completions(
+    file: &FileIndex,
+    enum_name: &str,
+    out: &mut Vec<CompletionEntry>,
+) {
+    if let Some(e) = file.enums.iter().find(|e| e.name == enum_name) {
+        for (vname, payload) in &e.variants {
+            let detail = match payload {
+                Some(ty) => format!("{}::{vname}({ty})", e.name),
+                None => format!("{}::{vname}", e.name),
+            };
+            out.push(CompletionEntry {
+                label: vname.clone(),
+                kind: 20, // EnumMember
+                detail,
+                insert_text: vname.clone(),
+            });
+        }
+    }
+}
+
+fn trailing_ident(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    &s[start..]
+}
+
+fn handle_completion(
+    uri: &str,
+    line: usize,
+    character: usize,
+    open_docs: &HashMap<String, String>,
+) -> String {
+    let Some(source) = load_document_text(uri, open_docs) else {
+        return "{\"isIncomplete\":false,\"items\":[]}".to_string();
+    };
+    let byte_offset = lsp_position_to_byte_offset(&source, line, character).unwrap_or(source.len());
+    let doc_path = uri_to_path(uri);
+    let doc_abs = fs::canonicalize(&doc_path).unwrap_or(doc_path);
+    let mut overrides = build_open_doc_overrides(open_docs);
+    overrides.insert(doc_abs.clone(), source.clone());
+
+    let Ok(ws) = WorkspaceIndex::build_with_overrides(&[doc_abs.clone()], true, true, &overrides, true) else {
+        return "{\"isIncomplete\":false,\"items\":[]}".to_string();
+    };
+    let Some(doc) = ws.find_file(&doc_abs) else {
+        return "{\"isIncomplete\":false,\"items\":[]}".to_string();
+    };
+
+    // Inspect the line prefix before cursor to detect `mod::` / `Enum::` or `.` member context.
+    let prefix_slice = &source[..byte_offset.min(source.len())];
+    let line_prefix = prefix_slice
+        .rsplit_once('\n')
+        .map(|(_, tail)| tail)
+        .unwrap_or(prefix_slice);
+    let ident_part = trailing_ident(line_prefix);
+    let before_ident = &line_prefix[..line_prefix.len() - ident_part.len()];
+
+    let mut entries: Vec<CompletionEntry> = Vec::new();
+    let project_root = find_project_root_for(&doc.abs_path);
+
+    if let Some(before_cc) = before_ident.strip_suffix("::") {
+        let qualifier = trailing_ident(before_cc);
+        if !qualifier.is_empty() {
+            // 1. Check local or imported enum variants (`Enum::`)
+            push_enum_variant_completions(doc, qualifier, &mut entries);
+            // 2. Check imported module (`mod::`)
+            for imp in &doc.imports {
+                if imp.module_stem == qualifier {
+                    if let Some(tf) = imp
+                        .resolved_path
+                        .as_deref()
+                        .and_then(|p| ws.find_file(p))
+                        .or_else(|| ws.files.iter().find(|f| f.module_stem == qualifier))
+                    {
+                        push_file_symbol_completions(tf, None, false, &mut entries);
+                    }
+                }
+            }
+            // 3. Check `mod::Enum::`
+            if entries.is_empty() {
+                if let Some(before_prev_cc) = before_cc
+                    [..before_cc.len() - qualifier.len()]
+                    .strip_suffix("::")
+                {
+                    let mod_q = trailing_ident(before_prev_cc);
+                    for imp in &doc.imports {
+                        if imp.module_stem == mod_q {
+                            if let Some(tf) = imp
+                                .resolved_path
+                                .as_deref()
+                                .and_then(|p| ws.find_file(p))
+                            {
+                                push_enum_variant_completions(tf, qualifier, &mut entries);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(before_dot) = before_ident.strip_suffix('.') {
+        let recv = trailing_ident(before_dot);
+        if !recv.is_empty() {
+            push_enum_variant_completions(doc, recv, &mut entries);
+        }
+        // Emit fields from current document and imported modules
+        for f in std::iter::once(doc).chain(ws.files.iter().filter(|f| f.abs_path != doc.abs_path))
+        {
+            for s in &f.structs {
+                for fld in &s.fields {
+                    entries.push(CompletionEntry {
+                        label: fld.name.clone(),
+                        kind: 5,
+                        detail: format!("{}.{}: {}", s.name, fld.name, fld.ty),
+                        insert_text: fld.name.clone(),
+                    });
+                }
+            }
+            for c in &f.components {
+                for fld in &c.fields {
+                    entries.push(CompletionEntry {
+                        label: fld.name.clone(),
+                        kind: 5,
+                        detail: format!("{}.{}: {}", c.name, fld.name, fld.ty),
+                        insert_text: fld.name.clone(),
+                    });
+                }
+            }
+        }
+    } else {
+        // General scope: current doc symbols + fields + imported modules (flat for os_bridge/, qualified for std/ & local).
+        push_file_symbol_completions(doc, None, true, &mut entries);
+        for imp in &doc.imports {
+            let Some(target_abs) = &imp.resolved_path else {
+                continue;
+            };
+            let Some(tf) = ws.find_file(target_abs) else {
+                continue;
+            };
+            if is_bridge_path(target_abs, project_root.as_deref()) {
+                push_file_symbol_completions(tf, None, true, &mut entries);
+            } else {
+                push_file_symbol_completions(tf, Some(&imp.module_stem), true, &mut entries);
+            }
+        }
+    }
+
+    // Deduplicate deterministically while preserving useful ordering.
+    entries.sort_by(|a, b| {
+        a.label
+            .cmp(&b.label)
+            .then(a.kind.cmp(&b.kind))
+            .then(a.detail.cmp(&b.detail))
+    });
+    let mut seen: HashSet<(String, u8, String)> = HashSet::new();
+    let mut json_items: Vec<String> = Vec::new();
+    for item in entries {
+        if !seen.insert((item.label.clone(), item.kind, item.detail.clone())) {
+            continue;
+        }
+        json_items.push(format!(
+            "{{\"label\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"insertText\":\"{}\"}}",
+            escape_json_string(&item.label),
+            item.kind,
+            escape_json_string(&item.detail),
+            escape_json_string(&item.insert_text),
+        ));
+    }
+
+    format!(
+        "{{\"isIncomplete\":false,\"items\":[{}]}}",
+        json_items.join(",")
+    )
+}
+
+fn handle_rename(
+    uri: &str,
+    line: usize,
+    character: usize,
+    new_name: &str,
+    open_docs: &HashMap<String, String>,
+) -> Result<String, String> {
+    let source = load_document_text(uri, open_docs)
+        .ok_or_else(|| format!("unable to read document '{uri}'"))?;
+    let byte_offset = lsp_position_to_byte_offset(&source, line, character)
+        .ok_or_else(|| "cursor position is out of document bounds".to_string())?;
+    let doc_path = uri_to_path(uri);
+    let doc_abs = fs::canonicalize(&doc_path).unwrap_or(doc_path);
+    let mut overrides = build_open_doc_overrides(open_docs);
+    overrides.insert(doc_abs.clone(), source);
+
+    // Gather the active document, all other open local documents, and local workspace `.aware` files
+    // so cross-file renames update both open and unopened local project files.
+    let mut entry_paths: Vec<PathBuf> = vec![doc_abs.clone()];
+    for open_uri in open_docs.keys() {
+        let p = uri_to_path(open_uri);
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        if !entry_paths.contains(&canon) {
+            entry_paths.push(canon);
+        }
+    }
+    let scan_root = find_project_root_for(&doc_abs)
+        .or_else(|| doc_abs.parent().map(Path::to_path_buf));
+    if let Some(root) = scan_root {
+        if let Ok(local_files) = collect_aware_files(&[root.to_string_lossy().into_owned()], false) {
+            let root_ref = Some(root.as_path());
+            for lf in local_files {
+                let canon = fs::canonicalize(&lf).unwrap_or(lf);
+                // Keep `std/` and `os_bridge/` out of workspace rename unless active doc is inside them.
+                let rel = canon.strip_prefix(&root).unwrap_or(&canon);
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if (rel_s.starts_with("std/") || rel_s.starts_with("os_bridge/"))
+                    && !is_bridge_path(&doc_abs, root_ref)
+                    && canon != doc_abs
+                {
+                    continue;
+                }
+                if !entry_paths.contains(&canon) {
+                    entry_paths.push(canon);
+                }
+            }
+        }
+    }
+
+    let ws = WorkspaceIndex::build_with_overrides(&entry_paths, true, false, &overrides, true)?;
+    let edits = ws.plan_rename_at_offset(&doc_abs, byte_offset, new_name)?;
+
+    // Group edits by canonical path -> URI -> TextEdit[]
+    let mut by_uri: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in edits {
+        let target_uri = resolve_uri_for_path(&e.abs_path, open_docs);
+        let file_src = ws
+            .find_file(&e.abs_path)
+            .map(|f| f.source.as_str())
+            .unwrap_or("");
+        let (sl, sc) = byte_offset_to_lsp_position(file_src, e.start);
+        let (el, ec) = byte_offset_to_lsp_position(file_src, e.end);
+        let text_edit = format!(
+            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}",
+            sl,
+            sc,
+            el,
+            ec,
+            escape_json_string(&e.new),
+        );
+        by_uri.entry(target_uri).or_default().push(text_edit);
+    }
+
+    let changes_entries: Vec<String> = by_uri
+        .into_iter()
+        .map(|(file_uri, list)| {
+            format!(
+                "\"{}\":[{}]",
+                escape_json_string(&file_uri),
+                list.join(",")
+            )
+        })
+        .collect();
+
+    Ok(format!("{{\"changes\":{{{}}}}}", changes_entries.join(",")))
+}
+
 /// Reads a single Content-Length framed LSP JSON-RPC message.
 /// Returns `Ok(None)` on clean EOF.
 pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
@@ -570,7 +1077,7 @@ pub fn run_lsp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io:
             "initialize" => {
                 if let Some(req_id) = id {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"diagnosticProvider\":{{\"interFileDependencies\":true,\"workspaceDiagnostics\":false}}}},\"serverInfo\":{{\"name\":\"awarec-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"renameProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\"]}},\"diagnosticProvider\":{{\"interFileDependencies\":true,\"workspaceDiagnostics\":false}}}},\"serverInfo\":{{\"name\":\"awarec-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id.to_json_string(),
                         escape_json_string(env!("CARGO_PKG_VERSION")),
                     );
@@ -651,6 +1158,66 @@ pub fn run_lsp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io:
                     open_docs.remove(uri);
                     let notif = build_publish_diagnostics_notification(uri, &[]);
                     write_lsp_message(writer, &notif)?;
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(req_id) = id {
+                    let result_json =
+                        if let Some((uri, line, character)) = extract_uri_and_position(params) {
+                            handle_hover(uri, line, character, &open_docs)
+                        } else {
+                            "null".to_string()
+                        };
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_string(),
+                        result_json,
+                    );
+                    write_lsp_message(writer, &resp)?;
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(req_id) = id {
+                    let result_json =
+                        if let Some((uri, line, character)) = extract_uri_and_position(params) {
+                            handle_completion(uri, line, character, &open_docs)
+                        } else {
+                            "{\"isIncomplete\":false,\"items\":[]}".to_string()
+                        };
+                    let resp = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                        req_id.to_json_string(),
+                        result_json,
+                    );
+                    write_lsp_message(writer, &resp)?;
+                }
+            }
+            "textDocument/rename" => {
+                if let Some(req_id) = id {
+                    let new_name = params
+                        .and_then(|p| p.get("newName"))
+                        .and_then(JsonValue::as_str);
+                    let resp = match (extract_uri_and_position(params), new_name) {
+                        (Some((uri, line, character)), Some(nn)) => {
+                            match handle_rename(uri, line, character, nn, &open_docs) {
+                                Ok(edit_json) => format!(
+                                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+                                    req_id.to_json_string(),
+                                    edit_json,
+                                ),
+                                Err(err_msg) => format!(
+                                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32602,\"message\":\"{}\"}}}}",
+                                    req_id.to_json_string(),
+                                    escape_json_string(&err_msg),
+                                ),
+                            }
+                        }
+                        _ => format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32602,\"message\":\"missing textDocument, position, or newName parameter\"}}}}",
+                            req_id.to_json_string(),
+                        ),
+                    };
+                    write_lsp_message(writer, &resp)?;
                 }
             }
             "textDocument/diagnostic" => {
@@ -833,5 +1400,19 @@ mod tests {
 
         assert_eq!(messages[3].get("id"), Some(&JsonValue::Int(2)));
         assert_eq!(messages[3].get("result"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn utf16_lsp_position_roundtrip_handles_ascii_and_astral_chars() {
+        // '😀' is 4 UTF-8 bytes and 2 UTF-16 code units.
+        let src = "let s = \"😀\";\nlet x = 1;\n";
+        // Line 0: `let s = "` = 9 UTF-16 units; `😀` = +2 -> `";` starts at UTF-16 col 11.
+        let off = lsp_position_to_byte_offset(src, 0, 11).unwrap();
+        assert_eq!(&src[off..off + 2], "\";");
+        assert_eq!(byte_offset_to_lsp_position(src, off), (0, 11));
+
+        let line1_x = lsp_position_to_byte_offset(src, 1, 4).unwrap();
+        assert_eq!(&src[line1_x..line1_x + 1], "x");
+        assert_eq!(byte_offset_to_lsp_position(src, line1_x), (1, 4));
     }
 }

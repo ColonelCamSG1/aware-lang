@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.38.0 Alpha ]
+                       [ v0.38.1 Alpha ]
 
 ---
 
@@ -173,7 +173,7 @@ awarec build app.aware -o dist/app
 
 ### Editor Support (Neovim LSP)
 
-Add to your Neovim `init.lua` for live diagnostics on `.aware` files:
+Add to your Neovim `init.lua` for live diagnostics, hover signatures, completion, and workspace rename on `.aware` files:
 
 ```lua
 vim.api.nvim_create_autocmd("FileType", {
