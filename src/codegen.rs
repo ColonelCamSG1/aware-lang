@@ -5622,6 +5622,15 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                     if name == "cos" {
                         return Ok(format!("cos({joined})"));
                     }
+                    if name == "tan" {
+                        return Ok(format!("tan({joined})"));
+                    }
+                    if name == "floor" {
+                        return Ok(format!("floor({joined})"));
+                    }
+                    if name == "atan2" {
+                        return Ok(format!("atan2({joined})"));
+                    }
                     if name == "abs" {
                         let is_f = args
                             .first()
@@ -6174,7 +6183,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                     "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
                     "str_to_int" => Some(Type::Int),
                     "file_write" | "file_write_bytes" => Some(Type::Void),
-                    "sqrt" | "sin" | "cos" => Some(Type::Float),
+                    "sqrt" | "sin" | "cos" | "tan" | "floor" | "atan2" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
@@ -12828,11 +12837,17 @@ mod tests {
             r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, Input, OsConsole] {{
+            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, Input, Audio, OsConsole] {{
                 let backend = gfx3d_backend_name();
                 os_log(backend, backend.len());
                 let pre_size = gfx3d_window_width() + gfx3d_window_height();
                 os_log("gl_pre_size", pre_size);
+                let math_ok = (floor(3.9) == 3.0) && (abs(tan(0.0)) < 0.0001) && (atan2(1.0, 1.0) > 0.78 && atan2(1.0, 1.0) < 0.79);
+                if (math_ok) {{
+                    os_log("gl_math_ok", 1);
+                }} else {{
+                    os_log("gl_math_ok", 0);
+                }}
                 let ok = gfx3d_open("Aware GL 4.6 Smoke", 320, 200);
                 if (ok == 0) {{
                     os_log("gl_context_unavailable", 0);
@@ -12939,15 +12954,17 @@ mod tests {
                     for churn_i in 0..8 {{
                         if (churn_i == 4) {{
                             gfx3d_shadows_set_enabled(1);
+                            gfx3d_shadows_set_center(1.5, 0.0, -2.0);
                             gfx3d_shadows_set_bounds(-5.0, 0.0, -1.0);
                             gfx3d_shadows_set_bounds(12.0, 0.5, 40.0);
                             gfx3d_shadows_set_bias(0.002);
+                            gfx3d_audio_beep(440.0, 10);
                         }}
                         let cm = gfx3d_mesh_create(verts, idx);
                         let ct = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_begin_frame(0.04, 0.06, 0.10);
                         gfx3d_bind_texture(ct);
-                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
+                        gfx3d_draw_mesh_trs_tinted(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0, 1.0, 0.4, 0.4, 0.85);
                         let ct_mid = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_bind_texture(ct_mid);
                         gfx3d_shadows_set_cast(0);
@@ -13050,9 +13067,14 @@ mod tests {
         if stdout.contains("[aware] gl_frame_rendered: 1") {
             assert!(
                 stdout.contains("[aware] gl_pre_size: 0")
+                    && stdout.contains("[aware] gl_math_ok: 1")
                     && stdout.contains("[aware] gl_win_w: 320")
                     && stdout.contains("[aware] gl_win_h: 200"),
                 "expected GL window dimensions 0 before open and 320x200 when open, got:\n{stdout}"
+            );
+            assert!(
+                !stderr.contains("SDL_SetWindowRelativeMouseMode failed"),
+                "offscreen GL relative mouse failure should be silenced on stderr, got:\n{stderr}"
             );
             assert!(
                 stdout.lines().any(|line| line == "gl_plain_println_ok"),
@@ -13223,11 +13245,17 @@ mod tests {
             r#"
             import "os_bridge/gfx3d.aware";
 
-            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, Input, OsConsole] {{
+            fn main() -> Int r [Display, Input, Time, OsFs] w [Display, Input, Audio, OsConsole] {{
                 let backend = gfx3d_backend_name();
                 os_log(backend, backend.len());
                 let pre_size = gfx3d_window_width() + gfx3d_window_height();
                 os_log("vk_pre_size", pre_size);
+                let math_ok = (floor(-1.2) == -2.0) && (abs(tan(0.0)) < 0.0001) && (atan2(0.0, -1.0) > 3.14);
+                if (math_ok) {{
+                    os_log("vk_math_ok", 1);
+                }} else {{
+                    os_log("vk_math_ok", 0);
+                }}
                 let ok = gfx3d_open("Aware Vulkan 1.4 Smoke", 320, 200);
                 if (ok == 0) {{
                     os_log("vk_context_unavailable", 0);
@@ -13336,15 +13364,17 @@ mod tests {
                     for churn_i in 0..8 {{
                         if (churn_i == 4) {{
                             gfx3d_shadows_set_enabled(1);
+                            gfx3d_shadows_set_center(1.5, 0.0, -2.0);
                             gfx3d_shadows_set_bounds(-5.0, 0.0, -1.0);
                             gfx3d_shadows_set_bounds(12.0, 0.5, 40.0);
                             gfx3d_shadows_set_bias(0.002);
+                            gfx3d_audio_beep(440.0, 10);
                         }}
                         let cm = gfx3d_mesh_create(verts, idx);
                         let ct = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_begin_frame(0.04, 0.06, 0.10);
                         gfx3d_bind_texture(ct);
-                        gfx3d_draw_mesh_trs(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0);
+                        gfx3d_draw_mesh_trs_tinted(cm, 0.0, 0.0, 0.0, 0.0, (churn_i as Float) * 0.1, 0.0, 1.0, 1.0, 1.0, 1.0, 0.4, 0.4, 0.85);
                         let ct_mid = gfx3d_texture_create(checker, 2, 2);
                         gfx3d_bind_texture(ct_mid);
                         gfx3d_shadows_set_cast(0);
@@ -13448,6 +13478,7 @@ mod tests {
         if stdout.contains("[aware] vk_frame_rendered: 1") {
             assert!(
                 stdout.contains("[aware] vk_pre_size: 0")
+                    && stdout.contains("[aware] vk_math_ok: 1")
                     && stdout.contains("[aware] vk_win_w: 320")
                     && stdout.contains("[aware] vk_win_h: 200"),
                 "expected Vulkan window dimensions 0 before open and 320x200 when open, got:\n{stdout}"

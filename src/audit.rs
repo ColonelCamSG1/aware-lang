@@ -2006,6 +2006,9 @@ fn is_builtin_pure_fn(name: &str) -> bool {
             | "sqrt"
             | "sin"
             | "cos"
+            | "tan"
+            | "floor"
+            | "atan2"
             | "abs"
             | "min"
             | "max"
@@ -6261,7 +6264,7 @@ impl<'a> Auditor<'a> {
                                 }
                             }
                         }
-                        "sqrt" | "sin" | "cos" => {
+                        "sqrt" | "sin" | "cos" | "tan" | "floor" => {
                             if args.len() != 1 {
                                 self.push_error(
                                     AuditRule::TypeSafety,
@@ -6282,6 +6285,35 @@ impl<'a> Auditor<'a> {
                                             "type mismatch in '{fn_name}(...)': expected 'Float', found '{t}'"
                                         ),
                                     );
+                                }
+                            }
+                        }
+                        "atan2" => {
+                            if args.len() != 2 {
+                                self.push_error(
+                                    AuditRule::TypeSafety,
+                                    self.source_path.clone(),
+                                    Some(*span),
+                                    format!(
+                                        "'atan2' expects 2 arguments (Float, Float), found {}",
+                                        args.len()
+                                    ),
+                                );
+                            } else {
+                                for (idx, arg) in args.iter().enumerate() {
+                                    if let Some(t) = env.infer_expr_type(arg) {
+                                        if t != Type::Float {
+                                            self.push_error(
+                                                AuditRule::TypeSafety,
+                                                self.source_path.clone(),
+                                                Some(arg.span()),
+                                                format!(
+                                                    "type mismatch in 'atan2(...)' argument {}: expected 'Float', found '{t}'",
+                                                    idx + 1
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -11162,7 +11194,7 @@ impl TypeEnv {
                     "file_read_bytes" => Some(Type::List(Box::new(Type::Int))),
                     "str_to_int" => Some(Type::Int),
                     "file_write" | "file_write_bytes" | "assert" => Some(Type::Void),
-                    "sqrt" | "sin" | "cos" => Some(Type::Float),
+                    "sqrt" | "sin" | "cos" | "tan" | "floor" | "atan2" => Some(Type::Float),
                     "abs" | "min" | "max" | "clamp" => {
                         args.first().and_then(|a| self.infer_expr_type(a))
                     }
@@ -12598,12 +12630,12 @@ impl<'a> LivenessTracker<'a> {
                     };
                     let help = if var.is_forall_param {
                         format!(
-                            "use '{}' inside the 'forall' body, or rename it to '_{}' if intentionally unused",
+                            "use '{}' inside the 'forall' body, or rename it to '__{}' if intentionally unused",
                             var.name, var.name
                         )
                     } else {
                         format!(
-                            "read '{}' in '{fn_disp}', remove it, or rename it to '_{}' if intentionally unused",
+                            "read '{}' in '{fn_disp}', remove it, or rename it to '__{}' if intentionally unused",
                             var.name, var.name
                         )
                     };

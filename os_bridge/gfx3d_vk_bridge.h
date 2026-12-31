@@ -78,6 +78,7 @@ void aware_gfx3d_shadows_set_enabled(int64_t enabled);
 void aware_gfx3d_shadows_set_bounds(double half_extent, double near_plane, double far_plane);
 void aware_gfx3d_shadows_set_bias(double bias);
 void aware_gfx3d_shadows_set_cast(int64_t enabled);
+void aware_gfx3d_shadows_set_center(double x, double y, double z);
 
 /* Mesh & Texture Handles and Drawing (w [Display]) */
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices);
@@ -107,6 +108,22 @@ void aware_gfx3d_draw_mesh_trs(
     double sx,
     double sy,
     double sz
+);
+void aware_gfx3d_draw_mesh_trs_tinted(
+    int64_t handle,
+    double tx,
+    double ty,
+    double tz,
+    double rx,
+    double ry,
+    double rz,
+    double sx,
+    double sy,
+    double sz,
+    double r,
+    double g,
+    double b,
+    double a
 );
 
 /* 2D Screen-Space HUD / Overlay Pass (w [Display]) */
@@ -159,5 +176,8 @@ double aware_gfx3d_mouse_dy(void);
 int64_t aware_gfx3d_time_ticks_ms(void);
 int64_t aware_gfx3d_time_ticks_us(void);
 double aware_gfx3d_time_delta(void);
+
+/* Audio (w [Audio]) */
+void aware_gfx3d_audio_beep(double freq, int64_t duration_ms);
 
 #endif /* AWARE_GFX3D_VK_BRIDGE_H */

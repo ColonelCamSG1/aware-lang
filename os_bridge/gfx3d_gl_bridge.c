@@ -165,6 +165,7 @@ typedef struct {
     bool cast_shadow;
     float model[16];
     float mvp[16];
+    float tint[4];
 } AwareGlDrawCmd;
 
 typedef struct {
@@ -207,6 +208,7 @@ static GLint g_loc_pt_color_intensity = -1;
 static GLint g_loc_shadow_params = -1;
 static GLint g_loc_tex = -1;
 static GLint g_loc_shadow_map = -1;
+static GLint g_loc_tint = -1;
 
 static GLuint g_shadow_program = 0u;
 static GLint g_loc_shadow_mvp = -1;
@@ -225,7 +227,9 @@ static float g_shadow_half_extent = 15.0f;
 static float g_shadow_near = 0.5f;
 static float g_shadow_far = 60.0f;
 static float g_shadow_bias = 0.002f;
+static float g_shadow_center[3] = { 0.0f, 0.0f, 0.0f };
 static float g_light_vp_mat[16];
+static SDL_AudioStream *g_gfx3d_beep_stream = NULL;
 
 static bool g_gl_recording = false;
 static float g_gl_clear_color[3] = { 0.0f, 0.0f, 0.0f };
@@ -343,6 +347,7 @@ static const char *const k_fragment_shader_src =
     "uniform vec3 u_shadow_params;\n"
     "uniform sampler2D u_tex;\n"
     "uniform sampler2D u_shadow_map;\n"
+    "uniform vec4 u_tint;\n"
     "out vec4 frag_color;\n"
     "void main() {\n"
     "    vec3 n = normalize(v_world_normal);\n"
@@ -381,8 +386,8 @@ static const char *const k_fragment_shader_src =
     "        illum += u_pt_color_intensity[i].xyz * (inten * atten * pt_ndotl);\n"
     "    }\n"
     "    vec4 texel_col = texture(u_tex, v_uv);\n"
-    "    vec3 lit = (v_color * texel_col.rgb) * illum;\n"
-    "    frag_color = vec4(lit, texel_col.a);\n"
+    "    vec3 lit = (v_color * u_tint.rgb * texel_col.rgb) * illum;\n"
+    "    frag_color = vec4(lit, texel_col.a * u_tint.a);\n"
     "}\n";
 
 /* --- Helpers --- */
@@ -401,6 +406,19 @@ static const char *gfx3d_cstr_view(AwareString s, char *stack_buf, size_t stack_
     memcpy(stack_buf, s.ptr, n);
     stack_buf[n] = '\0';
     return stack_buf;
+}
+
+static bool gfx3d_is_headless_driver(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (driver != NULL && (strcmp(driver, "dummy") == 0 || strcmp(driver, "offscreen") == 0)) {
+        return true;
+    }
+    const char *env_driver = getenv("SDL_VIDEODRIVER");
+    if (env_driver != NULL &&
+        (strcmp(env_driver, "dummy") == 0 || strcmp(env_driver, "offscreen") == 0)) {
+        return true;
+    }
+    return false;
 }
 
 static bool gfx3d_is_uncapped(void) {
@@ -548,14 +566,13 @@ static void mat4_ortho_gl(
 static void rebuild_light_vp_matrix(void) {
     float mid_dist = 0.5f * (g_shadow_near + g_shadow_far);
     float light_eye[3];
-    float origin[3] = { 0.0f, 0.0f, 0.0f };
-    light_eye[0] = -g_light_dir[0] * mid_dist;
-    light_eye[1] = -g_light_dir[1] * mid_dist;
-    light_eye[2] = -g_light_dir[2] * mid_dist;
+    light_eye[0] = g_shadow_center[0] - g_light_dir[0] * mid_dist;
+    light_eye[1] = g_shadow_center[1] - g_light_dir[1] * mid_dist;
+    light_eye[2] = g_shadow_center[2] - g_light_dir[2] * mid_dist;
 
     float lview[16];
     float lproj[16];
-    mat4_look_at(light_eye, origin, lview);
+    mat4_look_at(light_eye, g_shadow_center, lview);
     mat4_ortho_gl(g_shadow_half_extent, g_shadow_near, g_shadow_far, lproj);
     mat4_mul(lproj, lview, g_light_vp_mat);
 }
@@ -762,6 +779,7 @@ static bool build_default_pipeline(void) {
     g_loc_shadow_params = g_gl.GetUniformLocation(prog, "u_shadow_params");
     g_loc_tex = g_gl.GetUniformLocation(prog, "u_tex");
     g_loc_shadow_map = g_gl.GetUniformLocation(prog, "u_shadow_map");
+    g_loc_tint = g_gl.GetUniformLocation(prog, "u_tint");
     return true;
 }
 
@@ -1293,6 +1311,9 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
     g_shadow_bias = 0.002f;
+    g_shadow_center[0] = 0.0f;
+    g_shadow_center[1] = 0.0f;
+    g_shadow_center[2] = 0.0f;
     rebuild_light_vp_matrix();
     g_gl_recording = false;
     g_gl_draw_cmd_count = 0u;
@@ -1362,6 +1383,7 @@ void aware_gfx3d_close(void) {
     g_loc_shadow_params = -1;
     g_loc_tex = -1;
     g_loc_shadow_map = -1;
+    g_loc_tint = -1;
     g_loc_shadow_mvp = -1;
     g_shadows_enabled = false;
     g_shadow_cast_enabled = true;
@@ -1380,12 +1402,19 @@ void aware_gfx3d_close(void) {
     g_shadow_near = 0.5f;
     g_shadow_far = 60.0f;
     g_shadow_bias = 0.002f;
+    g_shadow_center[0] = 0.0f;
+    g_shadow_center[1] = 0.0f;
+    g_shadow_center[2] = 0.0f;
     rebuild_light_vp_matrix();
     g_gl_recording = false;
     g_gl_draw_cmd_count = 0u;
     g_lights_dirty = true;
     g_gl_loaded = false;
 
+    if (g_gfx3d_beep_stream != NULL) {
+        SDL_DestroyAudioStream(g_gfx3d_beep_stream);
+        g_gfx3d_beep_stream = NULL;
+    }
     if (g_gfx_gl_ctx != NULL) {
         SDL_GL_DestroyContext(g_gfx_gl_ctx);
         g_gfx_gl_ctx = NULL;
@@ -1464,6 +1493,8 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
     g_gl_recording = false;
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
     g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
+    g_gl.Enable(GL_BLEND);
+    g_gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     g_gl.ClearColor((GLfloat)r, (GLfloat)g, (GLfloat)b, 1.0f);
     g_gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     g_gl.UseProgram(g_shader_program);
@@ -1514,6 +1545,8 @@ void aware_gfx3d_end_frame(void) {
         /* Pass 2: Main color + depth pass sampling shadow map on texture unit 1 */
         g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
         g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
+        g_gl.Enable(GL_BLEND);
+        g_gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         g_gl.ClearColor(g_gl_clear_color[0], g_gl_clear_color[1], g_gl_clear_color[2], 1.0f);
         g_gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         g_gl.UseProgram(g_shader_program);
@@ -1535,6 +1568,9 @@ void aware_gfx3d_end_frame(void) {
             }
             if (g_loc_model >= 0) {
                 g_gl.UniformMatrix4fv(g_loc_model, 1, GL_FALSE, dc->model);
+            }
+            if (g_loc_tint >= 0) {
+                g_gl.Uniform4fv(g_loc_tint, 1, dc->tint);
             }
             g_gl.BindVertexArray(dc->vao);
             g_gl.DrawElements(GL_TRIANGLES, dc->index_count, GL_UNSIGNED_INT, (const void *)0);
@@ -1739,6 +1775,14 @@ void aware_gfx3d_shadows_set_bias(double bias) {
 
 void aware_gfx3d_shadows_set_cast(int64_t enabled) {
     g_shadow_cast_enabled = (enabled != 0);
+}
+
+void aware_gfx3d_shadows_set_center(double x, double y, double z) {
+    g_shadow_center[0] = (float)x;
+    g_shadow_center[1] = (float)y;
+    g_shadow_center[2] = (float)z;
+    rebuild_light_vp_matrix();
+    g_lights_dirty = true;
 }
 
 int64_t aware_gfx3d_mesh_create(AwareConstSlice_Float verts, AwareConstSlice_Int indices) {
@@ -2116,7 +2160,11 @@ void aware_gfx3d_bind_texture(int64_t handle) {
     g_gl.BindTexture(GL_TEXTURE_2D, g_textures[handle].tex);
 }
 
-static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
+static void draw_mesh_with_mat4_tinted(
+    int64_t handle,
+    const float model[16],
+    const float tint[4]
+) {
     if (g_gfx_window == NULL || !g_gl_loaded) {
         return;
     }
@@ -2157,6 +2205,7 @@ static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
         dc->cast_shadow = g_shadow_cast_enabled;
         memcpy(dc->model, model, sizeof(dc->model));
         memcpy(dc->mvp, mvp, sizeof(dc->mvp));
+        memcpy(dc->tint, tint, sizeof(dc->tint));
         return;
     }
     if (g_lights_dirty) {
@@ -2167,6 +2216,9 @@ static void draw_mesh_with_mat4(int64_t handle, const float model[16]) {
     }
     if (g_loc_model >= 0) {
         g_gl.UniformMatrix4fv(g_loc_model, 1, GL_FALSE, model);
+    }
+    if (g_loc_tint >= 0) {
+        g_gl.Uniform4fv(g_loc_tint, 1, tint);
     }
     g_gl.BindVertexArray(g_meshes[handle].vao);
     g_gl.DrawElements(GL_TRIANGLES, g_meshes[handle].index_count, GL_UNSIGNED_INT, (const void *)0);
@@ -2188,10 +2240,11 @@ void aware_gfx3d_draw_mesh(int64_t handle, AwareConstSlice_Float model_mat) {
     for (int i = 0; i < 16; ++i) {
         model[i] = (float)model_mat.ptr[i];
     }
-    draw_mesh_with_mat4(handle, model);
+    static const float k_default_tint[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    draw_mesh_with_mat4_tinted(handle, model, k_default_tint);
 }
 
-void aware_gfx3d_draw_mesh_trs(
+void aware_gfx3d_draw_mesh_trs_tinted(
     int64_t handle,
     double tx,
     double ty,
@@ -2201,7 +2254,11 @@ void aware_gfx3d_draw_mesh_trs(
     double rz,
     double sx,
     double sy,
-    double sz
+    double sz,
+    double r,
+    double g,
+    double b,
+    double a
 ) {
     float cx = cosf((float)rx);
     float srx = sinf((float)rx);
@@ -2232,7 +2289,49 @@ void aware_gfx3d_draw_mesh_trs(
     m[14] = (float)tz;
     m[15] = 1.0f;
 
-    draw_mesh_with_mat4(handle, m);
+    float tint[4];
+    tint[0] = (r > 0.0) ? (float)r : 0.0f;
+    tint[1] = (g > 0.0) ? (float)g : 0.0f;
+    tint[2] = (b > 0.0) ? (float)b : 0.0f;
+    float fa = (float)a;
+    if (fa < 0.0f) {
+        fa = 0.0f;
+    } else if (fa > 1.0f) {
+        fa = 1.0f;
+    }
+    tint[3] = fa;
+
+    draw_mesh_with_mat4_tinted(handle, m, tint);
+}
+
+void aware_gfx3d_draw_mesh_trs(
+    int64_t handle,
+    double tx,
+    double ty,
+    double tz,
+    double rx,
+    double ry,
+    double rz,
+    double sx,
+    double sy,
+    double sz
+) {
+    aware_gfx3d_draw_mesh_trs_tinted(
+        handle,
+        tx,
+        ty,
+        tz,
+        rx,
+        ry,
+        rz,
+        sx,
+        sy,
+        sz,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+    );
 }
 
 /* === 2D Screen-Space HUD / Overlay Pass (w [Display]) === */
@@ -2403,14 +2502,16 @@ bool aware_gfx3d_set_relative_mouse(bool enabled) {
     }
     bool ok = SDL_SetWindowRelativeMouseMode(g_gfx_window, enabled);
     if (!ok) {
-        fprintf(
-            stderr,
-            "aware gfx3d (%s:%d): SDL_SetWindowRelativeMouseMode failed: %s\n",
-            __FILE__,
-            __LINE__,
-            SDL_GetError()
-        );
-        fflush(stderr);
+        if (!gfx3d_is_headless_driver()) {
+            fprintf(
+                stderr,
+                "aware gfx3d (%s:%d): SDL_SetWindowRelativeMouseMode failed: %s\n",
+                __FILE__,
+                __LINE__,
+                SDL_GetError()
+            );
+            fflush(stderr);
+        }
         return false;
     }
     return true;
@@ -2449,4 +2550,95 @@ double aware_gfx3d_time_delta(void) {
         dt = 0.25;
     }
     return dt;
+}
+
+/* === Audio (w [Audio]) === */
+
+static bool ensure_gfx3d_audio_init(void) {
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            fprintf(
+                stderr,
+                "aware gfx3d (%s:%d): SDL_InitSubSystem(AUDIO) failed: %s\n",
+                __FILE__,
+                __LINE__,
+                SDL_GetError()
+            );
+            fflush(stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
+void aware_gfx3d_audio_beep(double freq, int64_t duration_ms) {
+    if (freq <= 0.0 || duration_ms <= 0) {
+        return;
+    }
+    if (!ensure_gfx3d_audio_init()) {
+        return;
+    }
+
+    const int sample_rate = 44100;
+    if (g_gfx3d_beep_stream == NULL) {
+        SDL_AudioSpec spec;
+        spec.format = SDL_AUDIO_F32;
+        spec.channels = 1;
+        spec.freq = sample_rate;
+        g_gfx3d_beep_stream = SDL_OpenAudioDeviceStream(
+            SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+            &spec,
+            NULL,
+            NULL
+        );
+        if (g_gfx3d_beep_stream == NULL) {
+            if (!gfx3d_is_headless_driver()) {
+                fprintf(
+                    stderr,
+                    "aware gfx3d (%s:%d): SDL_OpenAudioDeviceStream failed: %s\n",
+                    __FILE__,
+                    __LINE__,
+                    SDL_GetError()
+                );
+                fflush(stderr);
+            }
+            return;
+        }
+    }
+
+    int64_t clamped_ms = duration_ms > 5000 ? 5000 : duration_ms;
+    size_t sample_count = (size_t)((clamped_ms * sample_rate) / 1000);
+    if (sample_count == 0u) {
+        return;
+    }
+
+    float *samples = (float *)malloc(sample_count * sizeof(float));
+    if (samples == NULL) {
+        return;
+    }
+
+    double step = (2.0 * AWARE_PI * freq) / (double)sample_rate;
+    size_t fade = sample_count / 20u;
+    if (fade > 220u) {
+        fade = 220u;
+    }
+    for (size_t i = 0u; i < sample_count; ++i) {
+        double env = 0.25;
+        if (fade > 0u && i < fade) {
+            env *= (double)i / (double)fade;
+        } else if (fade > 0u && i + fade > sample_count) {
+            env *= (double)(sample_count - i) / (double)fade;
+        }
+        samples[i] = (float)(sin(step * (double)i) * env);
+    }
+
+    bool ok = SDL_PutAudioStreamData(
+        g_gfx3d_beep_stream,
+        samples,
+        (int)(sample_count * sizeof(float))
+    );
+    free(samples);
+    if (ok) {
+        SDL_ResumeAudioStreamDevice(g_gfx3d_beep_stream);
+    }
 }

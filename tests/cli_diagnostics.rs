@@ -190,7 +190,7 @@ fn main() -> Int r [OsFs] w [] {
     assert!(
         unread_err.contains("error[E0302]: unread forall parameter 'unused_y' in function 'main'")
             && unread_err.contains(" --> unread_forall.aware:2:21")
-            && unread_err.contains(" = help: use 'unused_y' inside the 'forall' body, or rename it to '_unused_y'"),
+            && unread_err.contains(" = help: use 'unused_y' inside the 'forall' body, or rename it to '__unused_y'"),
         "unexpected unread forall param diagnostic:\n{unread_err}"
     );
 
