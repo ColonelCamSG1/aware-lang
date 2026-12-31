@@ -2,6 +2,7 @@ mod audit;
 mod codegen;
 mod diag;
 mod lexer;
+mod lsp;
 mod parser;
 
 use std::env;
@@ -135,6 +136,22 @@ fn main() {
         }
         "test" => {
             compile_command(&args[1..], CompileMode::Test);
+            return;
+        }
+        "check" => {
+            check_command(&args[1..]);
+            return;
+        }
+        "lsp" => {
+            if !args[1..].is_empty() {
+                eprintln!("awarec lsp: unexpected argument '{}'", args[1]);
+                print_usage();
+                process::exit(1);
+            }
+            let code = lsp::run_stdio_lsp();
+            if code != 0 {
+                process::exit(code);
+            }
             return;
         }
         "init" => {
@@ -354,6 +371,135 @@ fn discover_test_files_in_dir(dir: &Path) -> Vec<String> {
     }
     found.sort();
     found
+}
+
+fn check_command(args: &[String]) {
+    let mut json_output = false;
+    let mut test_mode = false;
+    let mut file_path: Option<String> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            "--test" => test_mode = true,
+            _ if arg.starts_with('-') => {
+                eprintln!("awarec check: unknown option '{arg}'");
+                print_usage();
+                process::exit(1);
+            }
+            _ => {
+                if file_path.is_some() {
+                    eprintln!("awarec check: multiple input files are not supported");
+                    print_usage();
+                    process::exit(1);
+                }
+                file_path = Some(arg.clone());
+            }
+        }
+    }
+
+    let defaulted_to_main = file_path.is_none();
+    let path = file_path.unwrap_or_else(|| "main.aware".to_string());
+    if defaulted_to_main && !Path::new(&path).is_file() {
+        let msg = "could not find './main.aware' in the current directory".to_string();
+        if json_output {
+            let err_diag = diag::StructuredDiagnostic {
+                file: path,
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 1,
+                severity: "error",
+                code: "E0001".to_string(),
+                message: msg,
+                help: None,
+            };
+            print!("{}", diag::format_diagnostics_json(&[err_diag]));
+        } else {
+            eprintln!("awarec check: {msg}.");
+            eprintln!(
+                "  Pass a file path (`awarec check path/to/app.aware`) or create a starter project with `awarec init`."
+            );
+        }
+        process::exit(1);
+    }
+
+    let source = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("failed to read '{path}': {err}");
+            if json_output {
+                let err_diag = diag::StructuredDiagnostic {
+                    file: path,
+                    line: 1,
+                    column: 1,
+                    end_line: 1,
+                    end_column: 1,
+                    severity: "error",
+                    code: "E0001".to_string(),
+                    message: msg,
+                    help: None,
+                };
+                print!("{}", diag::format_diagnostics_json(&[err_diag]));
+            } else {
+                eprintln!("awarec check: {msg}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let result = diag::check_source_in_memory(Path::new(&path), &path, &source, test_mode);
+    if json_output {
+        print!("{}", diag::format_diagnostics_json(&result.diagnostics));
+        if result.has_errors {
+            process::exit(1);
+        }
+        return;
+    }
+
+    if result.has_errors {
+        let proj_root = find_project_root_for(Path::new(&path));
+        for d in &result.diagnostics {
+            let err_src =
+                diag::load_source_for_file(&d.file, &path, &source, proj_root.as_deref());
+            let span = if d.line > 0 && d.column > 0 {
+                let width = if d.end_line == d.line && d.end_column > d.column {
+                    d.end_column - d.column
+                } else {
+                    1
+                };
+                Some(lexer::Span::new(0, width, d.line, d.column))
+            } else {
+                None
+            };
+            let formatted = diag::format_diagnostic(
+                &diag::Diagnostic {
+                    code: &d.code,
+                    message: &d.message,
+                    file: &d.file,
+                    span,
+                    help: d.help.as_deref(),
+                },
+                err_src.as_deref(),
+            );
+            eprint!("{formatted}");
+        }
+        let err_count = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == "error")
+            .count();
+        eprintln!("awarec: check aborted due to {err_count} error(s)");
+        process::exit(1);
+    }
+
+    for d in &result.diagnostics {
+        eprintln!("warning: {}:{}:{}: {}", d.file, d.line, d.column, d.message);
+    }
+    println!(
+        "awarec: '{path}' passed Stages 1-3 cleanly ({} tokens, {} top-level items)",
+        result.token_count, result.item_count
+    );
 }
 
 fn compile_command(args: &[String], mode: CompileMode) {
@@ -1057,6 +1203,8 @@ fn usage_text() -> &'static str {
         "  awarec run [file.aware] [options...] [-- <program-args...>]\n",
         "  awarec test [file.aware] [options...] [-- <program-args...>]\n",
         "  awarec build [file.aware] [options...]\n",
+        "  awarec check [file.aware] [--json] [--test]\n",
+        "  awarec lsp\n",
         "  awarec <file.aware> [options...]\n",
         "  awarec init [dir] [--force]\n",
         "  awarec lock [dir]\n",

@@ -12,6 +12,8 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
   - `awarec run [file.aware] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles (defaulting to `./main.aware`) to a temporary executable, runs it immediately, forwards any arguments after `--`, and exits with the program's exit code.
   - `awarec test [file.aware] [--seed=<u64>] [--gfx3d=opengl|vulkan] [-- <program-args...>]` — compiles in test mode (enabling scoped `mock (...)` bridge overrides and `forall (...)` property-based tests), runs immediately, forwards any arguments after `--`, and exits with its status. When `[file.aware]` is omitted, discovers and runs all `*_test.aware` files in the current directory in sorted order (falling back to `./main.aware` if none exist).
   - `awarec build [file.aware] [-o <output>] [--target linux|windows] [--gfx3d=opengl|vulkan] [--test] [--seed=<u64>]` — compiles (defaulting to `./main.aware`) to `./<stem>` (e.g., `./main`) or `-o <output>` without running.
+  - `awarec check [file.aware] [--json] [--test]` — runs Stages 1–3 (Lexer, Parser, AI-Audit) without invoking `gcc` or emitting a binary; `--json` outputs a JSON array of `{ "file", "line", "column", "end_line", "end_column", "severity", "code", "message" }` diagnostics to `stdout` and exits `0` when clean or non-zero on errors.
+  - `awarec lsp` — starts a minimal stdio JSON-RPC 2.0 Language Server (`Content-Length` framing, full sync `textDocumentSync: 1`, `initialize`/`initialized`/`shutdown`/`exit`, `textDocument/didOpen`/`didChange`/`didSave`/`didClose`) publishing live Stage 1–3 `textDocument/publishDiagnostics` (with `stdout` strictly reserved for LSP frames).
   - `awarec <file.aware> [options...]` — direct compilation syntax (equivalent to `awarec build <file.aware> [options...]`).
   - `awarec init [dir] [--force]` — scaffolds a complete project (`os_bridge/`, `std/`, `bridge.lock`, `GEMINI.md`, starter `main.aware`, `.gitignore`).
   - `awarec lock [dir]` — regenerates `bridge.lock` with SHA-256 checksums and verified `r`/`w` exports for `os_bridge/*.aware`.
@@ -606,6 +608,15 @@ Stage 3 also runs a non-blocking warning pass (printing `warning: <file>:<line>:
 ### Diagnostic Error Codes & Formatting
 All Stage 1–3 compile errors are formatted in plain text (zero ANSI escape codes) with a stable error code, `file:line:col` location, offending source line with `^^^` caret underline, and targeted `= help:` hints when a concrete fix applies:
 - `E0101` (lexer), `E0201` (parser), `E0301` (Rule 1: orphan function), `E0302` (Rule 2: unread/dead write), `E0303` (Rule 3: `r`/`w` contract & import ceiling), `E0304` (Rule 4: OS bridge, `bridge.lock`, and test-mode gates), `E0305` (Rule 5: `try` policy purity), `E0306` (Rule 6: mandatory `if alive(...)` guard), `E0307` (type safety, imports, `mock` signatures, `parallel_for`, `forall`).
+- Machine-readable diagnostics: run `awarec check --json [file.aware]` for JSON output on `stdout`, or connect an editor to `awarec lsp` over stdio (e.g., in Neovim `init.lua`):
+  ```lua
+  vim.api.nvim_create_autocmd("FileType", {
+    pattern = "aware",
+    callback = function()
+      vim.lsp.start({ name = "awarec", cmd = { "awarec", "lsp" }, root_dir = vim.fs.root(0, { "bridge.lock" }) })
+    end,
+  })
+  ```
 
 ---
 

@@ -2,7 +2,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::lexer::Span;
+use crate::audit::{audit_project_file_with_options, find_project_root_for};
+use crate::lexer::{Lexer, Span};
+use crate::parser::Parser;
 
 /// A plain, structured compiler diagnostic (no ANSI escape codes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,11 +122,22 @@ pub fn load_source_for_file(
     entry_source: &str,
     project_root: Option<&Path>,
 ) -> Option<String> {
-    if diag_file == entry_path {
+    let norm_diag = diag_file.replace('\\', "/");
+    let norm_entry = entry_path.replace('\\', "/");
+    if norm_diag == norm_entry
+        || norm_diag.trim_start_matches('/') == norm_entry.trim_start_matches('/')
+    {
         return Some(entry_source.to_string());
     }
     let diag_p = Path::new(diag_file);
     let entry_p = Path::new(entry_path);
+    if let Some(root) = project_root {
+        if let Ok(rel_entry) = entry_p.strip_prefix(root) {
+            if norm_diag == rel_entry.to_string_lossy().replace('\\', "/") {
+                return Some(entry_source.to_string());
+            }
+        }
+    }
     if let (Ok(ca), Ok(cb)) = (fs::canonicalize(diag_p), fs::canonicalize(entry_p)) {
         if ca == cb {
             return Some(entry_source.to_string());
@@ -167,6 +180,240 @@ pub fn parse_error_help(message: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// A structured compiler diagnostic used by `awarec check --json` and `awarec lsp`.
+/// All line/column fields are 1-based; `end_column` is exclusive when a span has width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredDiagnostic {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub severity: &'static str,
+    pub code: String,
+    pub message: String,
+    pub help: Option<String>,
+}
+
+/// Output of running Stages 1-3 (Lexer, Parser, AI-Audit) without invoking codegen or `gcc`.
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub diagnostics: Vec<StructuredDiagnostic>,
+    pub has_errors: bool,
+    pub token_count: usize,
+    pub item_count: usize,
+}
+
+/// Computes 1-based `(line, column, end_line, end_column)` from an optional byte/line/col `Span`
+/// and optional source text, falling back cleanly when span/source information is incomplete.
+pub fn span_to_1based_range(span: Option<Span>, source: Option<&str>) -> (usize, usize, usize, usize) {
+    let Some(s) = span else {
+        return (1, 1, 1, 1);
+    };
+    if s.line == 0 || s.col == 0 {
+        return (1, 1, 1, 1);
+    }
+
+    let start_line = s.line;
+    let start_col = s.col;
+
+    if let Some(src) = source {
+        if s.start <= src.len() {
+            let start = clamp_char_boundary(src, s.start);
+            let end = clamp_char_boundary(src, s.end.min(src.len()));
+            if end > start {
+                let mut cur_line = start_line;
+                let mut cur_col = start_col;
+                for ch in src[start..end].chars() {
+                    if ch == '\n' {
+                        cur_line += 1;
+                        cur_col = 1;
+                    } else if ch != '\r' {
+                        cur_col += 1;
+                    }
+                }
+                return (start_line, start_col, cur_line, cur_col);
+            }
+            return (start_line, start_col, start_line, start_col);
+        }
+    }
+
+    let width = s.end.saturating_sub(s.start);
+    (start_line, start_col, start_line, start_col + width)
+}
+
+/// Runs Stages 1-3 (Lexer, Parser, AI-Audit) on an in-memory buffer while resolving
+/// imports and `bridge.lock` relative to `path` on disk. Never invokes `gcc` or emits files.
+pub fn check_source_in_memory(
+    path: &Path,
+    display_path: &str,
+    source: &str,
+    test_mode: bool,
+) -> CheckResult {
+    // Stage 1: Lexer
+    let tokens = match Lexer::new(source).tokenize() {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            let (line, column, end_line, end_column) =
+                span_to_1based_range(Some(err.span), Some(source));
+            return CheckResult {
+                diagnostics: vec![StructuredDiagnostic {
+                    file: display_path.to_string(),
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    severity: "error",
+                    code: "E0101".to_string(),
+                    message: err.message.clone(),
+                    help: lex_error_help(&err.message).map(str::to_string),
+                }],
+                has_errors: true,
+                token_count: 0,
+                item_count: 0,
+            };
+        }
+    };
+    let token_count = tokens.len().saturating_sub(1);
+
+    // Stage 2: Parser
+    let program = match Parser::new(tokens).parse_program() {
+        Ok(program) => program,
+        Err(err) => {
+            let (line, column, end_line, end_column) =
+                span_to_1based_range(Some(err.span), Some(source));
+            return CheckResult {
+                diagnostics: vec![StructuredDiagnostic {
+                    file: display_path.to_string(),
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    severity: "error",
+                    code: "E0201".to_string(),
+                    message: err.message.clone(),
+                    help: parse_error_help(&err.message).map(str::to_string),
+                }],
+                has_errors: true,
+                token_count,
+                item_count: 0,
+            };
+        }
+    };
+    let item_count = program.items.len();
+
+    // Stage 3: Semantic & AI-Audit Pass
+    match audit_project_file_with_options(path, &program, test_mode) {
+        Ok(audited) => {
+            let proj_root = audited.project_root.as_deref();
+            let mut diagnostics = Vec::with_capacity(audited.warnings.len());
+            for warn in &audited.warnings {
+                let warn_src =
+                    load_source_for_file(&warn.file, display_path, source, proj_root);
+                let (line, column, end_line, end_column) =
+                    span_to_1based_range(warn.span, warn_src.as_deref());
+                diagnostics.push(StructuredDiagnostic {
+                    file: warn.file.clone(),
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    severity: "warning",
+                    code: "W0301".to_string(),
+                    message: warn.message.clone(),
+                    help: None,
+                });
+            }
+            CheckResult {
+                diagnostics,
+                has_errors: false,
+                token_count,
+                item_count,
+            }
+        }
+        Err(errors) => {
+            let proj_root = find_project_root_for(path);
+            let mut diagnostics = Vec::with_capacity(errors.len());
+            for err in errors {
+                let err_src = load_source_for_file(
+                    &err.file,
+                    display_path,
+                    source,
+                    proj_root.as_deref(),
+                );
+                let (line, column, end_line, end_column) =
+                    span_to_1based_range(err.span, err_src.as_deref());
+                diagnostics.push(StructuredDiagnostic {
+                    file: err.file,
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    severity: "error",
+                    code: err.rule.error_code().to_string(),
+                    message: err.message,
+                    help: err.help,
+                });
+            }
+            CheckResult {
+                diagnostics,
+                has_errors: true,
+                token_count,
+                item_count,
+            }
+        }
+    }
+}
+
+/// Escapes a string for JSON string literal emission (without surrounding quotes).
+pub fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats a list of `StructuredDiagnostic` entries as a clean JSON array for `awarec check --json`.
+pub fn format_diagnostics_json(diagnostics: &[StructuredDiagnostic]) -> String {
+    if diagnostics.is_empty() {
+        return "[]\n".to_string();
+    }
+    let mut out = String::from("[\n");
+    for (idx, d) in diagnostics.iter().enumerate() {
+        let _ = write!(
+            out,
+            "  {{\"file\":\"{}\",\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":\"{}\"}}",
+            escape_json_string(&d.file),
+            d.line,
+            d.column,
+            d.end_line,
+            d.end_column,
+            escape_json_string(d.severity),
+            escape_json_string(&d.code),
+            escape_json_string(&d.message),
+        );
+        if idx + 1 < diagnostics.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
 }
 
 #[cfg(test)]

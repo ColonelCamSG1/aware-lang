@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.34.2 Alpha ]
+                       [ v0.35.0 Alpha ]
 
 ---
 
@@ -153,9 +153,29 @@ awarec run app.aware -- --demo
 awarec run --gfx3d=vulkan
 awarec run --gfx3d=opengl
 
+# Check Stages 1-3 without invoking gcc (human-readable or structured JSON)
+awarec check
+awarec check --json app.aware
+
+# Start the built-in stdio Language Server (for Neovim / editors)
+awarec lsp
+
 # Compile without running (outputs ./main or custom -o path)
 awarec build
 awarec build app.aware -o dist/app
+```
+
+### Editor Support (Neovim LSP)
+
+Add to your Neovim `init.lua` for live diagnostics on `.aware` files:
+
+```lua
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "aware",
+  callback = function()
+    vim.lsp.start({ name = "awarec", cmd = { "awarec", "lsp" }, root_dir = vim.fs.root(0, { "bridge.lock" }) })
+  end,
+})
 ```
 
 ---
