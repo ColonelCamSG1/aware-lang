@@ -4,6 +4,7 @@ mod diag;
 mod lexer;
 mod lsp;
 mod parser;
+mod symbols;
 
 use std::env;
 use std::fs;
@@ -144,6 +145,14 @@ fn main() {
         }
         "check" => {
             check_command(&args[1..]);
+            return;
+        }
+        "api" => {
+            api_command(&args[1..]);
+            return;
+        }
+        "rename" => {
+            rename_command(&args[1..]);
             return;
         }
         "lsp" => {
@@ -507,6 +516,216 @@ fn check_command(args: &[String]) {
     println!(
         "awarec: '{path}' passed Stages 1-3 cleanly ({} tokens, {} top-level items)",
         result.token_count, result.item_count
+    );
+}
+
+fn api_command(args: &[String]) {
+    let mut json_output = false;
+    let mut raw_paths: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            _ if arg.starts_with('-') => {
+                eprintln!("awarec api: unknown option '{arg}'");
+                print_usage();
+                process::exit(1);
+            }
+            _ => raw_paths.push(arg.clone()),
+        }
+    }
+
+    let paths = match symbols::collect_aware_files(&raw_paths, false) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("awarec api: {err}");
+            process::exit(1);
+        }
+    };
+
+    if paths.is_empty() {
+        eprintln!("awarec api: no '.aware' source files found");
+        process::exit(1);
+    }
+
+    let ws = match symbols::WorkspaceIndex::build(&paths, false) {
+        Ok(idx) => idx,
+        Err(err) => {
+            eprintln!("awarec api: {err}");
+            process::exit(1);
+        }
+    };
+
+    if json_output {
+        print!("{}", ws.format_api_json());
+    } else {
+        print!("{}", ws.format_api_text());
+    }
+}
+
+fn rename_command(args: &[String]) {
+    let mut dry_run = false;
+    let mut json_output = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "--json" => json_output = true,
+            _ if arg.starts_with('-') => {
+                eprintln!("awarec rename: unknown option '{arg}'");
+                print_usage();
+                process::exit(1);
+            }
+            _ => positionals.push(arg.clone()),
+        }
+    }
+
+    if positionals.len() < 2 {
+        eprintln!("awarec rename: expected `<old> <new> [path...]`");
+        print_usage();
+        process::exit(1);
+    }
+
+    let old_name = &positionals[0];
+    let new_name = &positionals[1];
+    let raw_paths = &positionals[2..];
+
+    let paths = match symbols::collect_aware_files(raw_paths, false) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("awarec rename: {err}");
+            process::exit(1);
+        }
+    };
+
+    if paths.is_empty() {
+        eprintln!("awarec rename: no '.aware' source files found");
+        process::exit(1);
+    }
+
+    let ws = match symbols::WorkspaceIndex::build(&paths, true) {
+        Ok(idx) => idx,
+        Err(err) => {
+            eprintln!("awarec rename: {err}");
+            process::exit(1);
+        }
+    };
+
+    let edits = match ws.plan_rename(old_name, new_name) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("awarec rename: {err}");
+            process::exit(1);
+        }
+    };
+
+    let mut unique_files: Vec<&str> = edits.iter().map(|e| e.file.as_str()).collect();
+    unique_files.sort();
+    unique_files.dedup();
+    let file_count = unique_files.len();
+
+    if dry_run {
+        if json_output {
+            print!("{}", symbols::format_rename_edits_json(&edits));
+        } else {
+            for e in &edits {
+                println!("{}:{}:{}: {} -> {}", e.file, e.line, e.col, e.old, e.new);
+            }
+            println!(
+                "awarec rename (dry-run): {} edit(s) across {} file(s)",
+                edits.len(),
+                file_count
+            );
+        }
+        return;
+    }
+
+    let modified = match symbols::apply_rename_edits(&edits) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("awarec rename: {err}");
+            process::exit(1);
+        }
+    };
+
+    // Verify renamed files: run full Stage 1-3 check on indexed entry files containing `fn main`,
+    // or verify modified files still lex and parse cleanly if no entry file is present.
+    let entry_files: Vec<(&str, &Path)> = ws
+        .files
+        .iter()
+        .filter(|f| f.functions.iter().any(|func| func.name == "main"))
+        .map(|f| (f.file.as_str(), f.abs_path.as_path()))
+        .collect();
+
+    let mut post_check_errors: Vec<String> = Vec::new();
+    if !entry_files.is_empty() {
+        for (display, abs_path) in entry_files {
+            match fs::read_to_string(abs_path) {
+                Ok(updated_src) => {
+                    let res = diag::check_source_in_memory(abs_path, display, &updated_src, false);
+                    if res.has_errors {
+                        for d in res.diagnostics.into_iter().filter(|d| d.severity == "error") {
+                            post_check_errors.push(format!(
+                                "{}:{}:{}: [{}] {}",
+                                d.file, d.line, d.column, d.code, d.message
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    post_check_errors.push(format!("failed to re-read '{display}': {err}"));
+                }
+            }
+        }
+    } else {
+        for (display, abs_path) in &modified {
+            match fs::read_to_string(abs_path) {
+                Ok(updated_src) => {
+                    if let Err(err) =
+                        symbols::FileIndex::from_source(display, abs_path.clone(), &updated_src)
+                    {
+                        post_check_errors.push(err);
+                    }
+                }
+                Err(err) => {
+                    post_check_errors.push(format!("failed to re-read '{display}': {err}"));
+                }
+            }
+        }
+    }
+
+    if json_output {
+        print!("{}", symbols::format_rename_edits_json(&edits));
+        if !post_check_errors.is_empty() {
+            for err in &post_check_errors {
+                eprintln!("awarec rename: post-check error: {err}");
+            }
+            process::exit(1);
+        }
+        return;
+    }
+
+    for e in &edits {
+        println!("{}:{}:{}: {} -> {}", e.file, e.line, e.col, e.old, e.new);
+    }
+    if !post_check_errors.is_empty() {
+        for err in &post_check_errors {
+            eprintln!("awarec rename: post-check error: {err}");
+        }
+        eprintln!(
+            "awarec rename: applied {} edit(s) across {} file(s), but post-rename check reported {} error(s)",
+            edits.len(),
+            modified.len(),
+            post_check_errors.len()
+        );
+        process::exit(1);
+    }
+
+    println!(
+        "awarec rename: applied {} edit(s) across {} file(s); check passed",
+        edits.len(),
+        modified.len()
     );
 }
 
@@ -1266,6 +1485,8 @@ fn usage_text() -> &'static str {
         "  awarec test [file.aware] [options...] [-- <program-args...>]\n",
         "  awarec build [file.aware] [options...]\n",
         "  awarec check [file.aware] [--json] [--test]\n",
+        "  awarec api [path...] [--json]\n",
+        "  awarec rename <old> <new> [path...] [--dry-run] [--json]\n",
         "  awarec lsp\n",
         "  awarec <file.aware> [options...]\n",
         "  awarec init [dir] [--force]\n",

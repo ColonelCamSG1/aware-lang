@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.37.0 Alpha ]
+                       [ v0.38.0 Alpha ]
 
 ---
 
@@ -157,6 +157,11 @@ awarec run --gfx3d=opengl
 # Check Stages 1-3 without invoking gcc (human-readable or structured JSON)
 awarec check
 awarec check --json app.aware
+
+# Dump compact API signatures (text or JSON) and run span-aware renames
+awarec api std/rng.aware
+awarec api --json os_bridge/audio.aware
+awarec rename old_fn new_fn --dry-run
 
 # Start the built-in stdio Language Server (for Neovim / editors)
 awarec lsp
