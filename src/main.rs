@@ -13,8 +13,8 @@ use std::process;
 use audit::{audit_project_file_with_options, find_project_root_for, generate_bridge_lock};
 use codegen::{
     compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c_with_options, program_uses_gfx3d, program_uses_sdl3, BuildOptions, Gfx3dBackend,
-    TargetPlatform,
+    generate_c_with_options, program_uses_audio, program_uses_gfx3d, program_uses_sdl3,
+    BuildOptions, Gfx3dBackend, TargetPlatform,
 };
 use lexer::Lexer;
 use parser::{Item, Parser};
@@ -33,6 +33,9 @@ const EMBED_GFX3D_VK_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_vk_bridge
 const EMBED_GFX3D_HUD2D_H: &str = include_str!("../os_bridge/gfx3d_hud2d.h");
 const EMBED_GFX3D_GLB_LOADER_H: &str = include_str!("../os_bridge/gfx3d_glb_loader.h");
 const EMBED_GFX3D_GLB_LOADER_C: &str = include_str!("../os_bridge/gfx3d_glb_loader.c");
+const EMBED_AUDIO_AWARE: &str = include_str!("../os_bridge/audio.aware");
+const EMBED_AUDIO_BRIDGE_H: &str = include_str!("../os_bridge/audio_bridge.h");
+const EMBED_AUDIO_BRIDGE_C: &str = include_str!("../os_bridge/audio_bridge.c");
 const EMBED_CGLTF_H: &str = include_str!("../os_bridge/cgltf.h");
 const EMBED_STB_IMAGE_H: &str = include_str!("../os_bridge/stb_image.h");
 const EMBED_STD_STR_AWARE: &str = include_str!("../std/str.aware");
@@ -293,6 +296,9 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("os_bridge/gfx3d_hud2d.h", EMBED_GFX3D_HUD2D_H),
         ("os_bridge/gfx3d_glb_loader.h", EMBED_GFX3D_GLB_LOADER_H),
         ("os_bridge/gfx3d_glb_loader.c", EMBED_GFX3D_GLB_LOADER_C),
+        ("os_bridge/audio.aware", EMBED_AUDIO_AWARE),
+        ("os_bridge/audio_bridge.h", EMBED_AUDIO_BRIDGE_H),
+        ("os_bridge/audio_bridge.c", EMBED_AUDIO_BRIDGE_C),
         ("os_bridge/cgltf.h", EMBED_CGLTF_H),
         ("os_bridge/stb_image.h", EMBED_STB_IMAGE_H),
         ("std/str.aware", EMBED_STD_STR_AWARE),
@@ -983,6 +989,11 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
         &audited.bridge_modules,
         &extra_link_flags,
     );
+    let requires_audio = program_uses_audio(
+        &audited.merged_program,
+        &audited.imported_files,
+        &audited.bridge_modules,
+    );
     if requires_sdl3 {
         if let Some(root) = &audited.project_root {
             let sdl_c = root.join("os_bridge").join("sdl3_bridge.c");
@@ -1088,17 +1099,63 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
             temp_gfx3d_dir = Some(tmp_dir);
         }
     }
+    let mut temp_audio_dir: Option<PathBuf> = None;
+    if requires_audio {
+        let mut found_audio_on_disk = false;
+        if let Some(root) = &audited.project_root {
+            let bridge_dir = root.join("os_bridge");
+            let audio_c = bridge_dir.join("audio_bridge.c");
+            if audio_c.is_file() {
+                if !extra_c_sources.contains(&audio_c) {
+                    extra_c_sources.push(audio_c);
+                }
+                found_audio_on_disk = true;
+            }
+            if bridge_dir.is_dir() && !extra_include_dirs.contains(&bridge_dir) {
+                extra_include_dirs.push(bridge_dir);
+            }
+        }
+        let user_supplied_audio = extra_c_sources.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "audio_bridge.c")
+        });
+        if !found_audio_on_disk && !user_supplied_audio {
+            let tmp_dir = env::temp_dir().join(format!("awarec_audio_bridge_{}", process::id()));
+            if let Err(err) = fs::create_dir_all(&tmp_dir) {
+                eprintln!(
+                    "awarec: failed to prepare embedded audio bridge in '{}': {err}",
+                    tmp_dir.display()
+                );
+                return 1;
+            }
+            let audio_h = tmp_dir.join("audio_bridge.h");
+            let audio_c = tmp_dir.join("audio_bridge.c");
+            if let Err(err) = fs::write(&audio_h, EMBED_AUDIO_BRIDGE_H)
+                .and_then(|_| fs::write(&audio_c, EMBED_AUDIO_BRIDGE_C))
+            {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                eprintln!("awarec: failed to write embedded audio_bridge.c: {err}");
+                return 1;
+            }
+            extra_c_sources.push(audio_c);
+            extra_include_dirs.push(tmp_dir.clone());
+            temp_audio_dir = Some(tmp_dir);
+        }
+    }
 
     let mut build_opts = BuildOptions {
         extra_c_sources,
         extra_include_dirs,
         extra_link_flags,
-        requires_sdl3: requires_sdl3 || requires_gfx3d,
+        requires_sdl3: requires_sdl3 || requires_gfx3d || requires_audio,
         requires_gfx3d,
         gfx3d_backend,
         sdl3_dll_path: None,
     };
-    if (requires_sdl3 || requires_gfx3d) && target == TargetPlatform::WindowsX86_64 {
+    if (requires_sdl3 || requires_gfx3d || requires_audio)
+        && target == TargetPlatform::WindowsX86_64
+    {
         configure_windows_sdl3_options(audited.project_root.as_deref(), &mut build_opts);
     }
 
@@ -1110,6 +1167,9 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
         &build_opts,
     );
     if let Some(tmp_dir) = temp_gfx3d_dir {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    if let Some(tmp_dir) = temp_audio_dir {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
     let compiler_used = match compile_result {
@@ -1228,6 +1288,7 @@ fn usage_text() -> &'static str {
         "\n",
         "Notes:\n",
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
+        "  Importing \"os_bridge/audio.aware\" automatically compiles os_bridge/audio_bridge.c and links -lSDL3 for 32-voice WAV mixing and looping tracks.\n",
         "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3, with async staging uploads and deferred GPU resource retirement) with 11-float UV meshes, RGBA textures, ambient + directional + 8 point lights, automatic 2048x2048 3x3 PCF directional shadow mapping, cached/multi-primitive .glb loading (os_bridge/gfx3d_glb_loader.c), named KEY_* scancodes, and microsecond timing.\n",
         "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )
@@ -1248,7 +1309,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 24);
+        assert_eq!(report.written.len(), 27);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -1268,6 +1329,9 @@ mod tests {
             "os_bridge/gfx3d_hud2d.h",
             "os_bridge/gfx3d_glb_loader.h",
             "os_bridge/gfx3d_glb_loader.c",
+            "os_bridge/audio.aware",
+            "os_bridge/audio_bridge.h",
+            "os_bridge/audio_bridge.c",
             "os_bridge/cgltf.h",
             "os_bridge/stb_image.h",
             "std/str.aware",
@@ -1291,12 +1355,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 24);
+        assert_eq!(second.skipped.len(), 27);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 24);
+        assert_eq!(forced.written.len(), 27);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock
@@ -1315,7 +1379,11 @@ mod tests {
         let lock_before =
             audit::BridgeLock::parse(&fs::read_to_string(dir.join("bridge.lock")).unwrap())
                 .expect("embedded bridge.lock should parse");
-        assert_eq!(lock_before.files.len(), 5);
+        assert_eq!(lock_before.files.len(), 6);
+        assert!(lock_before.exports.contains_key("audio_init"));
+        assert!(lock_before.exports.contains_key("audio_load_wav"));
+        assert!(lock_before.exports.contains_key("audio_play"));
+        assert!(lock_before.exports.contains_key("audio_is_playing"));
         assert!(lock_before.exports.contains_key("display_open"));
         assert!(lock_before.exports.contains_key("display_draw_text"));
         assert!(lock_before.exports.contains_key("time_delta"));

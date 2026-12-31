@@ -4,6 +4,7 @@
 #   file <os_bridge/path.aware> sha256=<64-hex-sha256>
 #   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]
 
+file os_bridge/audio.aware sha256=de607a5795a7e1e48570ae095c01faa3608928e84c4d75ab78aed4b7960c6d6b
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
 file os_bridge/gfx3d.aware sha256=e25b53cc9e0b8c13c4bf40f9e54e054b9cf6b1e1757f49ffdb3b0c1e9767d224
 file os_bridge/io.aware sha256=1768d2a28cebc058aaae8304ae693826fdca2bfd514c1435909f1c04113974f0
@@ -11,7 +12,17 @@ file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128
 file os_bridge/sdl3.aware sha256=77e450cedde1cc6f68275b7346ab8ac6b040a20406d64cdbb00290bb50196640
 
 export audio_beep from os_bridge/sdl3.aware r=[] w=[Audio]
+export audio_init from os_bridge/audio.aware r=[] w=[Audio]
+export audio_is_playing from os_bridge/audio.aware r=[Audio] w=[]
+export audio_load_wav from os_bridge/audio.aware r=[OsFs] w=[Audio]
+export audio_play from os_bridge/audio.aware r=[] w=[Audio]
 export audio_play_wav from os_bridge/sdl3.aware r=[] w=[Audio]
+export audio_set_master_volume from os_bridge/audio.aware r=[] w=[Audio]
+export audio_set_volume from os_bridge/audio.aware r=[] w=[Audio]
+export audio_shutdown from os_bridge/audio.aware r=[] w=[Audio]
+export audio_stop from os_bridge/audio.aware r=[] w=[Audio]
+export audio_stop_all from os_bridge/audio.aware r=[] w=[Audio]
+export audio_unload from os_bridge/audio.aware r=[] w=[Audio]
 export cli_argc from os_bridge/proc.aware r=[OsProc] w=[]
 export cli_argv from os_bridge/proc.aware r=[OsProc] w=[]
 export display_begin_lines from os_bridge/sdl3.aware r=[] w=[Display]

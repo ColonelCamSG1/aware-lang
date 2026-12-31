@@ -1,0 +1,63 @@
+// Zone 1: Standalone SDL3 multi-voice WAV audio mixer OS bridge.
+// Backed by os_bridge/audio_bridge.c and automatically linked with -lSDL3.
+// Zero KEY_* or window-symbol collisions with os_bridge/gfx3d.aware or os_bridge/sdl3.aware.
+
+// --- Raw C-FFI bindings (implemented in os_bridge/audio_bridge.c) ---
+extern fn aware_audio_init() -> Bool r [] w [Audio];
+extern fn aware_audio_shutdown() -> Void r [] w [Audio];
+extern fn aware_audio_load_wav(path: String) -> Int r [OsFs] w [Audio];
+extern fn aware_audio_unload(handle: Int) -> Void r [] w [Audio];
+extern fn aware_audio_play(handle: Int, volume: Float, looping: Bool) -> Int r [] w [Audio];
+extern fn aware_audio_stop(voice_handle: Int) -> Void r [] w [Audio];
+extern fn aware_audio_stop_all() -> Void r [] w [Audio];
+extern fn aware_audio_set_volume(voice_handle: Int, volume: Float) -> Void r [] w [Audio];
+extern fn aware_audio_set_master_volume(volume: Float) -> Void r [] w [Audio];
+extern fn aware_audio_is_playing(voice_handle: Int) -> Bool r [Audio] w [];
+
+// --- Lifecycle & Clip Management ---
+
+fn audio_init() -> Bool r [] w [Audio] {
+    let ok: Bool = aware_audio_init();
+    return ok;
+}
+
+fn audio_shutdown() -> Void r [] w [Audio] {
+    aware_audio_shutdown();
+}
+
+fn audio_load_wav(path: String) -> Int r [OsFs] w [Audio] {
+    let handle: Int = aware_audio_load_wav(path);
+    return handle;
+}
+
+fn audio_unload(handle: Int) -> Void r [] w [Audio] {
+    aware_audio_unload(handle);
+}
+
+// --- Voice Playback & Mixing ---
+
+fn audio_play(handle: Int, volume: Float, looping: Bool) -> Int r [] w [Audio] {
+    let voice: Int = aware_audio_play(handle, volume, looping);
+    return voice;
+}
+
+fn audio_stop(voice_handle: Int) -> Void r [] w [Audio] {
+    aware_audio_stop(voice_handle);
+}
+
+fn audio_stop_all() -> Void r [] w [Audio] {
+    aware_audio_stop_all();
+}
+
+fn audio_set_volume(voice_handle: Int, volume: Float) -> Void r [] w [Audio] {
+    aware_audio_set_volume(voice_handle, volume);
+}
+
+fn audio_set_master_volume(volume: Float) -> Void r [] w [Audio] {
+    aware_audio_set_master_volume(volume);
+}
+
+fn audio_is_playing(voice_handle: Int) -> Bool r [Audio] w [] {
+    let playing: Bool = aware_audio_is_playing(voice_handle);
+    return playing;
+}

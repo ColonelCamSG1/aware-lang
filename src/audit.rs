@@ -360,6 +360,7 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
                     && !ext.name.starts_with("aware_rt_")
                     && !ext.name.starts_with("aware_sdl_")
                     && !ext.name.starts_with("aware_gfx3d_")
+                    && !ext.name.starts_with("aware_audio_")
                 {
                     export_entries.push(BridgeExport {
                         name: ext.name.clone(),
@@ -16461,6 +16462,11 @@ mod tests {
             include_str!("../os_bridge/gfx3d.aware"),
         )
         .unwrap();
+        std::fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Valid: full gfx3d lifecycle (11-float UV mesh + RGBA texture + GLB loading) with r [Display, Input, OsFs] w [Display]
@@ -16736,6 +16742,11 @@ mod tests {
         std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Project-root-relative `import "os_bridge/gfx3d.aware";` from `examples/showcase/main.aware`
@@ -16792,6 +16803,11 @@ mod tests {
         std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Valid mock in test_mode = true (also validates Rule 1 stub reachability,
@@ -16963,6 +16979,11 @@ mod tests {
         std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Valid forall across Int, Float, Bool, String composed with mock + assert in test mode
@@ -17106,6 +17127,11 @@ mod tests {
         std::fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
         std::fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        std::fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         std::fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
         std::fs::write(dir.join("std/vec.aware"), include_str!("../std/vec.aware")).unwrap();
 

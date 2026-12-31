@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.36.0 Alpha ]
+                       [ v0.37.0 Alpha ]
 
 ---
 
@@ -37,6 +37,7 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
   - Raw `extern fn` bindings are restricted to `os_bridge/` and verified against SHA-256 hashes and permissions in `bridge.lock`.
   - **`os_bridge/sdl3.aware`**: SDL3 2D rendering (with batched lines/triangles), BMP textures, input, audio, and timers.
   - **`os_bridge/gfx3d.aware`**: Backend-agnostic Z-buffered 3D graphics bridge backed by OpenGL 4.6 Core (GLSL 4.60) and Vulkan 1.4 (SPIR-V) with textures, multi-lighting, directional shadow mapping, and `.glb` loading.
+  - **`os_bridge/audio.aware`**: Standalone SDL3 32-voice WAV audio mixer (`audio_load_wav`, overlapping SFX, looping music, per-voice/master volume) with zero collisions with `gfx3d.aware` or `sdl3.aware`.
 - **Policy-Driven Fault Handling**
   - Component-scoped `try <policy> (CompA, ...)` blocks with built-in `rollback`, `clamp`, `skip`, and `halt` policies.
 - **Multi-Core Compute**

@@ -473,6 +473,15 @@ A backend-agnostic, handle-based hardware Z-buffered 3D graphics interface with 
 | **`r [Time]`** | `gfx3d_time_ticks_ms() -> Int`, `gfx3d_time_ticks_us() -> Int`, `gfx3d_time_delta() -> Float` | Monotonic millisecond ticks, sub-millisecond microsecond ticks (`SDL_GetTicksNS() / 1000`), and clamped frame delta seconds. |
 | **`w [Audio]`** | `gfx3d_audio_beep(freq: Float, duration_ms: Int)` | Built-in SDL3 audio stream sine-wave tone synthesis (no `os_bridge/sdl3.aware` import required, avoiding `KEY_*` constant collisions). |
 
+### 4.2c Standalone Multi-Voice Audio Bridge (`os_bridge/audio.aware`)
+Backed by `os_bridge/audio_bridge.h` and `os_bridge/audio_bridge.c` over SDL3's built-in audio API (`SDL_LoadWAV`, `SDL_ConvertAudioSamples`, `SDL_OpenAudioDeviceStream`). Importing `"os_bridge/audio.aware"` **automatically compiles `os_bridge/audio_bridge.c` and links `-lSDL3`** on Linux and Windows, with zero `KEY_*` or window-symbol collisions so it composes cleanly alongside `os_bridge/gfx3d.aware` or `os_bridge/sdl3.aware`. Uses a fixed 256-clip / 32-voice 48 kHz stereo float32 software mixer with stack-only callback mixing (zero heap churn during playback), smooth soft-limiting output clamp, ABA-safe generation-tagged voice handles, and graceful headless (`SDL_AUDIODRIVER=dummy`) operation:
+
+| Contract | Bridge Functions | Description |
+| :--- | :--- | :--- |
+| **`w [Audio]`** | `audio_init() -> Bool`, `audio_shutdown()`, `audio_unload(handle)`, `audio_play(handle, volume, looping) -> Int`, `audio_stop(voice_handle)`, `audio_stop_all()`, `audio_set_volume(voice_handle, volume)`, `audio_set_master_volume(volume)` | Idempotent audio stream lifecycle, clip unloading (auto-stopping active voices), 32-voice overlapping SFX & looping music playback (returns voice handle `>= 0` or `-1`), per-voice / global stop, and clamped per-voice / master volume control. |
+| **`r [OsFs] w [Audio]`** | `audio_load_wav(path: String) -> Int` | Loads a `.wav` file via `SDL_LoadWAV` and resamples to 48 kHz stereo float32; returns clip handle `>= 0` or `-1` on missing/invalid file. |
+| **`r [Audio]`** | `audio_is_playing(voice_handle: Int) -> Bool` | Queries whether the generation-matched voice handle is currently active. |
+
 ### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.
 - **Mandatory `r [...] w [...]` Contracts (Contextual Keywords):** Every function outside `/os_bridge/` must explicitly declare both `r [...]` (components/resources read) and `w [...]` (components/resources written). `r` and `w` are **contextual keywords**: they are parsed as contract clauses only in function signatures, `extern fn` signatures, and `import` ceilings, and remain ordinary identifiers everywhere else (`struct Rgb { r: Int, g: Int, b: Int }`, `col.r`, `rect.w`, `let r = 10`, `let w = 640`, and function parameters):

@@ -317,6 +317,46 @@ pub fn program_uses_gfx3d(
     false
 }
 
+/// Checks whether a program requires the standalone audio bridge (`os_bridge/audio.aware`).
+pub fn program_uses_audio(
+    program: &Program,
+    imported_files: &[String],
+    bridge_modules: &[(String, Program)],
+) -> bool {
+    if imported_files.iter().any(|p| p == "os_bridge/audio.aware") {
+        return true;
+    }
+
+    let mut audio_symbols: HashSet<String> = HashSet::new();
+    for (bpath, bprog) in bridge_modules {
+        if bpath == "os_bridge/audio.aware" {
+            for item in &bprog.items {
+                match item {
+                    Item::Fn(f) => {
+                        audio_symbols.insert(f.name.clone());
+                    }
+                    Item::ExternFn(e) => {
+                        audio_symbols.insert(e.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if audio_symbols.is_empty() {
+        return false;
+    }
+
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            if block_calls_any(&f.body, &audio_symbols) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn block_calls_any(block: &Block, symbols: &HashSet<String>) -> bool {
     block.stmts.iter().any(|s| stmt_calls_any(s, symbols))
 }
@@ -11279,6 +11319,11 @@ mod tests {
             include_str!("../os_bridge/gfx3d.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -11403,6 +11448,11 @@ mod tests {
             include_str!("../os_bridge/gfx3d.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -11496,6 +11546,11 @@ mod tests {
         fs::write(
             dir.join("os_bridge/gfx3d.aware"),
             include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
@@ -11934,6 +11989,11 @@ mod tests {
             include_str!("../os_bridge/gfx3d.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -12276,6 +12336,11 @@ mod tests {
         fs::write(
             dir.join("os_bridge/gfx3d.aware"),
             include_str!("../os_bridge/gfx3d.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
@@ -12867,6 +12932,11 @@ mod tests {
             include_str!("../os_bridge/stb_image.h"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
         let fixture_path = dir.join("fixture.glb");
         fs::write(&fixture_path, build_test_glb_fixture()).unwrap();
@@ -13278,6 +13348,11 @@ mod tests {
             include_str!("../os_bridge/stb_image.h"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
         let fixture_path = dir.join("fixture.glb");
         fs::write(&fixture_path, build_test_glb_fixture()).unwrap();
@@ -13606,6 +13681,11 @@ mod tests {
         fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
         fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
         fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Production build without `mock`: verify zero `aware_mock_` indirection in C11.
@@ -13803,6 +13883,11 @@ mod tests {
         fs::write(dir.join("os_bridge/proc.aware"), include_str!("../os_bridge/proc.aware")).unwrap();
         fs::write(dir.join("os_bridge/sdl3.aware"), include_str!("../os_bridge/sdl3.aware")).unwrap();
         fs::write(dir.join("os_bridge/gfx3d.aware"), include_str!("../os_bridge/gfx3d.aware")).unwrap();
+        fs::write(
+            dir.join("os_bridge/audio.aware"),
+            include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Production build without `forall`: verify zero PRNG / shrinker code in C11.
