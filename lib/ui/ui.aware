@@ -1,0 +1,260 @@
+// Pure Aware Baseline Pack — Minimal Immediate-Mode 2D UI (`lib/ui/ui.aware`)
+// Built strictly on `os_bridge/sdl3.aware` 2D HUD and input APIs (zero externs).
+
+import "os_bridge/sdl3.aware";
+
+const UI_CHAR_W: Int = 8;
+const UI_CHAR_H: Int = 8;
+
+struct UiColor {
+    r: Int,
+    g: Int,
+    b: Int,
+}
+
+struct UiState {
+    mouse_x: Int,
+    mouse_y: Int,
+    mouse_down: Bool,
+    prev_mouse_down: Bool,
+    mouse_clicked: Bool,
+    focus_index: Int,
+    widget_count: Int,
+    prev_up: Bool,
+    prev_down: Bool,
+    prev_activate: Bool,
+    activate_pressed: Bool,
+    left_held: Bool,
+    right_held: Bool,
+}
+
+fn ui_color(r: Int, g: Int, b: Int) -> UiColor r [] w [] {
+    return UiColor {
+        r: clamp(r, 0, 255),
+        g: clamp(g, 0, 255),
+        b: clamp(b, 0, 255),
+    };
+}
+
+fn ui_new() -> UiState r [] w [] {
+    return UiState {
+        mouse_x: 0,
+        mouse_y: 0,
+        mouse_down: false,
+        prev_mouse_down: false,
+        mouse_clicked: false,
+        focus_index: 0,
+        widget_count: 0,
+        prev_up: false,
+        prev_down: false,
+        prev_activate: false,
+        activate_pressed: false,
+        left_held: false,
+        right_held: false,
+    };
+}
+
+fn ui_begin(inout ui: UiState) -> Void r [Input] w [] {
+    ui.mouse_x = input_mouse_x();
+    ui.mouse_y = input_mouse_y();
+    let down_now = input_mouse_down(1) != 0;
+    ui.mouse_clicked = down_now && !ui.prev_mouse_down;
+    ui.prev_mouse_down = down_now;
+    ui.mouse_down = down_now;
+
+    let up_now = input_key_down(KEY_UP) != 0 || input_key_down(KEY_W) != 0;
+    let nav_down_now = input_key_down(KEY_DOWN) != 0 || input_key_down(KEY_S) != 0;
+    let act_now = input_key_down(KEY_ENTER) != 0 || input_key_down(KEY_SPACE) != 0;
+
+    if (ui.widget_count > 0) {
+        if (up_now && !ui.prev_up) {
+            ui.focus_index -= 1;
+            if (ui.focus_index < 0) {
+                ui.focus_index = ui.widget_count - 1;
+            }
+        }
+        if (nav_down_now && !ui.prev_down) {
+            ui.focus_index += 1;
+            if (ui.focus_index >= ui.widget_count) {
+                ui.focus_index = 0;
+            }
+        }
+    }
+
+    ui.prev_up = up_now;
+    ui.prev_down = nav_down_now;
+    ui.activate_pressed = act_now && !ui.prev_activate;
+    ui.prev_activate = act_now;
+    ui.left_held = input_key_down(KEY_LEFT) != 0 || input_key_down(KEY_A) != 0;
+    ui.right_held = input_key_down(KEY_RIGHT) != 0 || input_key_down(KEY_D) != 0;
+    ui.widget_count = 0;
+}
+
+fn point_in_rect(px: Int, py: Int, x: Int, y: Int, w: Int, h: Int) -> Bool r [] w [] {
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+// --- Core Widgets ---
+
+fn panel(x: Int, y: Int, w: Int, h: Int, bg: UiColor, border: UiColor) -> Void r [] w [Display] {
+    display_draw_rect(x, y, w, h, border.r, border.g, border.b);
+    if (w > 4 && h > 4) {
+        display_draw_rect(x + 2, y + 2, w - 4, h - 4, bg.r, bg.g, bg.b);
+    }
+}
+
+fn label(
+    text: String,
+    x: Int,
+    y: Int,
+    w: Int,
+    centered: Bool,
+    color: UiColor
+) -> Void r [] w [Display] {
+    let mut tx = x;
+    if (centered) {
+        let text_w = text.len() * UI_CHAR_W;
+        tx = x + max(0, (w - text_w) / 2);
+    }
+    display_draw_text(text, tx, y, color.r, color.g, color.b);
+}
+
+fn button(
+    inout ui: UiState,
+    text: String,
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int
+) -> Bool r [] w [Display] {
+    let id = ui.widget_count;
+    ui.widget_count += 1;
+
+    let hovered = point_in_rect(ui.mouse_x, ui.mouse_y, x, y, w, h);
+    let mut triggered = false;
+    if (hovered && ui.mouse_clicked) {
+        ui.focus_index = id;
+        triggered = true;
+    }
+
+    let focused = ui.focus_index == id;
+    if (focused && ui.activate_pressed) {
+        triggered = true;
+    }
+
+    let mut bg = ui_color(34, 42, 58);
+    let mut border = ui_color(86, 102, 130);
+    if (hovered && ui.mouse_down) {
+        bg = ui_color(60, 88, 128);
+        border = ui_color(140, 210, 255);
+    } else if (focused || hovered) {
+        bg = ui_color(48, 62, 86);
+        border = ui_color(120, 196, 255);
+    }
+
+    panel(x, y, w, h, bg, border);
+    let ty = y + max(0, (h - UI_CHAR_H) / 2);
+    label(text, x, ty, w, true, ui_color(238, 244, 252));
+    return triggered;
+}
+
+fn checkbox(
+    inout ui: UiState,
+    text: String,
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int,
+    checked: Bool
+) -> Bool r [] w [Display] {
+    let id = ui.widget_count;
+    ui.widget_count += 1;
+
+    let hovered = point_in_rect(ui.mouse_x, ui.mouse_y, x, y, w, h);
+    let mut next_val = checked;
+    if (hovered && ui.mouse_clicked) {
+        ui.focus_index = id;
+        next_val = !checked;
+    }
+
+    let focused = ui.focus_index == id;
+    if (focused && ui.activate_pressed) {
+        next_val = !next_val;
+    }
+
+    let mut row_bg = ui_color(24, 30, 42);
+    let mut row_border = ui_color(56, 68, 90);
+    if (focused || hovered) {
+        row_bg = ui_color(34, 44, 62);
+        row_border = ui_color(120, 196, 255);
+    }
+    panel(x, y, w, h, row_bg, row_border);
+
+    let box_sz = min(16, max(8, h - 8));
+    let bx = x + 8;
+    let by = y + max(0, (h - box_sz) / 2);
+    panel(bx, by, box_sz, box_sz, ui_color(18, 22, 32), ui_color(160, 178, 204));
+    if (next_val && box_sz > 6) {
+        display_draw_rect(bx + 3, by + 3, box_sz - 6, box_sz - 6, 96, 220, 150);
+    }
+
+    let ty = y + max(0, (h - UI_CHAR_H) / 2);
+    label(text, bx + box_sz + 8, ty, max(0, w - box_sz - 20), false, ui_color(232, 238, 246));
+    return next_val;
+}
+
+fn slider(
+    inout ui: UiState,
+    text: String,
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int,
+    value: Float
+) -> Float r [] w [Display] {
+    let id = ui.widget_count;
+    ui.widget_count += 1;
+
+    let mut next_val = clamp(value, 0.0, 1.0);
+    let hovered = point_in_rect(ui.mouse_x, ui.mouse_y, x, y, w, h);
+    let track_x = x + 8;
+    let track_w = max(16, w - 16);
+
+    if (hovered && ui.mouse_down) {
+        ui.focus_index = id;
+        let ratio = ((ui.mouse_x - track_x) as Float) / (track_w as Float);
+        next_val = clamp(ratio, 0.0, 1.0);
+    }
+
+    let focused = ui.focus_index == id;
+    if (focused) {
+        if (ui.left_held) {
+            next_val = clamp(next_val - 0.02, 0.0, 1.0);
+        }
+        if (ui.right_held) {
+            next_val = clamp(next_val + 0.02, 0.0, 1.0);
+        }
+    }
+
+    let mut bg = ui_color(24, 30, 42);
+    let mut border = ui_color(56, 68, 90);
+    if (focused || hovered) {
+        bg = ui_color(34, 44, 62);
+        border = ui_color(120, 196, 255);
+    }
+    panel(x, y, w, h, bg, border);
+
+    label(text, track_x, y + 6, track_w, false, ui_color(232, 238, 246));
+
+    let track_y = y + h - 14;
+    let track_h = 8;
+    display_draw_rect(track_x, track_y, track_w, track_h, 16, 20, 28);
+    let fill_w = ((track_w as Float) * next_val) as Int;
+    if (fill_w > 0) {
+        display_draw_rect(track_x, track_y, fill_w, track_h, 90, 195, 255);
+    }
+    let thumb_x = clamp(track_x + fill_w - 3, track_x, track_x + track_w - 6);
+    display_draw_rect(thumb_x, track_y - 2, 6, track_h + 4, 240, 246, 255);
+
+    return next_val;
+}

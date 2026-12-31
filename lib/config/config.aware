@@ -1,0 +1,185 @@
+// Pure Aware Baseline Pack — Key/Value Config (`lib/config/config.aware`)
+// Zero externs; uses fixed-capacity `Str<N>` storage and safe `loan`/`brief` file I/O.
+
+import "std/str.aware";
+import "os_bridge/fs.aware";
+
+const CFG_MAX_ENTRIES: Int = 64;
+const CFG_KEY_CAP: Int = 48;
+const CFG_VAL_CAP: Int = 128;
+
+struct Config {
+    count: Int,
+    keys: [Str<CFG_KEY_CAP>; CFG_MAX_ENTRIES],
+    values: [Str<CFG_VAL_CAP>; CFG_MAX_ENTRIES],
+}
+
+fn new() -> Config r [] w [] {
+    let empty_key: Str<CFG_KEY_CAP> = "";
+    let empty_val: Str<CFG_VAL_CAP> = "";
+    return Config {
+        count: 0,
+        keys: [empty_key; CFG_MAX_ENTRIES],
+        values: [empty_val; CFG_MAX_ENTRIES],
+    };
+}
+
+fn find_key(in cfg: Config, key: String) -> Int r [] w [] {
+    for i in 0..cfg.count {
+        if (cfg.keys[i] == key) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn set(inout cfg: Config, key: String, value: String) -> Bool r [] w [] {
+    if (key.len() == 0 || key.len() > CFG_KEY_CAP || value.len() > CFG_VAL_CAP) {
+        return false;
+    }
+    let idx = find_key(cfg, key);
+    if (idx >= 0) {
+        cfg.values[idx] = value;
+        return true;
+    }
+    if (cfg.count >= CFG_MAX_ENTRIES) {
+        return false;
+    }
+    let slot = cfg.count;
+    cfg.keys[slot] = key;
+    cfg.values[slot] = value;
+    cfg.count += 1;
+    return true;
+}
+
+fn set_int(inout cfg: Config, key: String, value: Int) -> Bool r [] w [] {
+    brief {
+        return set(cfg, key, int_to_str(value));
+    }
+}
+
+fn set_float(inout cfg: Config, key: String, value: Float) -> Bool r [] w [] {
+    brief {
+        return set(cfg, key, float_to_str_fixed(value, 4));
+    }
+}
+
+fn set_bool(inout cfg: Config, key: String, value: Bool) -> Bool r [] w [] {
+    if (value) {
+        return set(cfg, key, "true");
+    }
+    return set(cfg, key, "false");
+}
+
+fn get_str(in cfg: Config, key: String, fallback: String) -> Str<CFG_VAL_CAP> r [] w [] {
+    let idx = find_key(cfg, key);
+    if (idx >= 0) {
+        return cfg.values[idx];
+    }
+    let mut out: Str<CFG_VAL_CAP> = "";
+    if (fallback.len() <= CFG_VAL_CAP) {
+        out = fallback;
+    }
+    return out;
+}
+
+fn get_int(in cfg: Config, key: String, fallback: Int) -> Int r [] w [] {
+    let idx = find_key(cfg, key);
+    if (idx < 0) {
+        return fallback;
+    }
+    let mut result = fallback;
+    brief {
+        let raw = "" + cfg.values[idx];
+        let parsed = str::parse_int(raw);
+        if (parsed.ok) {
+            result = parsed.value;
+        }
+    }
+    return result;
+}
+
+fn get_float(in cfg: Config, key: String, fallback: Float) -> Float r [] w [] {
+    let idx = find_key(cfg, key);
+    if (idx < 0) {
+        return fallback;
+    }
+    let mut result = fallback;
+    brief {
+        let raw = "" + cfg.values[idx];
+        let parsed = str::parse_float(raw);
+        if (parsed.ok) {
+            result = parsed.value;
+        }
+    }
+    return result;
+}
+
+fn get_bool(in cfg: Config, key: String, fallback: Bool) -> Bool r [] w [] {
+    let idx = find_key(cfg, key);
+    if (idx < 0) {
+        return fallback;
+    }
+    if (cfg.values[idx] == "true" || cfg.values[idx] == "1" || cfg.values[idx] == "yes") {
+        return true;
+    }
+    if (cfg.values[idx] == "false" || cfg.values[idx] == "0" || cfg.values[idx] == "no") {
+        return false;
+    }
+    return fallback;
+}
+
+fn parse(text: String) -> Config r [] w [] {
+    let mut cfg = new();
+    let n = text.len();
+    let mut pos = 0;
+    while (pos < n) {
+        let nl = text.find_from("\n", pos);
+        let mut line_end = n;
+        let mut next_pos = n;
+        if (nl >= 0) {
+            line_end = nl;
+            next_pos = nl + 1;
+        }
+        if (line_end > pos && text.byte_at(line_end - 1) == 13) {
+            line_end -= 1;
+        }
+        brief {
+            let line = str::str_trim(text.slice(pos, line_end));
+            if (line.len() > 0 && !line.starts_with("#")) {
+                let eq = line.find("=");
+                if (eq > 0) {
+                    let k = str::str_trim(line.slice(0, eq));
+                    let v = str::str_trim(line.slice(eq + 1, line.len()));
+                    if (k.len() > 0) {
+                        if (!set(cfg, k, v)) {
+                            // Ignore entries exceeding fixed capacity.
+                        }
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    return cfg;
+}
+
+fn load(path: String) -> Config r [OsFs] w [] {
+    if (!fs_exists(path)) {
+        return new();
+    }
+    loan {
+        let raw = file_read(path);
+        return parse(raw);
+    }
+}
+
+fn save(path: String, in cfg: Config) -> Void r [] w [OsFs] {
+    brief {
+        let mut out: String = "";
+        for i in 0..cfg.count {
+            out = out + cfg.keys[i] + "=" + cfg.values[i] + "\n";
+        }
+        file_write(path, out);
+    }
+}

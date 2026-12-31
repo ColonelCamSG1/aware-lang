@@ -1,0 +1,84 @@
+// Pure Aware Baseline Pack — Leveled Logging (`lib/log/log.aware`)
+// Zero externs; writes leveled logs to console and optionally appends to a log file.
+
+import "os_bridge/io.aware";
+import "os_bridge/fs.aware";
+
+const LEVEL_INFO: Int = 0;
+const LEVEL_WARN: Int = 1;
+const LEVEL_ERROR: Int = 2;
+const LOG_PATH_CAP: Int = 128;
+
+struct Logger {
+    min_level: Int,
+    has_file: Bool,
+    file_path: Str<LOG_PATH_CAP>,
+}
+
+fn new(min_level: Int) -> Logger r [] w [] {
+    let empty_path: Str<LOG_PATH_CAP> = "";
+    return Logger {
+        min_level: clamp(min_level, LEVEL_INFO, LEVEL_ERROR),
+        has_file: false,
+        file_path: empty_path,
+    };
+}
+
+fn with_file(min_level: Int, path: String) -> Logger r [] w [] {
+    let mut stored: Str<LOG_PATH_CAP> = "";
+    let mut enabled = false;
+    if (path.len() > 0 && path.len() <= LOG_PATH_CAP) {
+        stored = path;
+        enabled = true;
+    }
+    return Logger {
+        min_level: clamp(min_level, LEVEL_INFO, LEVEL_ERROR),
+        has_file: enabled,
+        file_path: stored,
+    };
+}
+
+fn set_level(inout logger: Logger, min_level: Int) -> Void r [] w [] {
+    logger.min_level = clamp(min_level, LEVEL_INFO, LEVEL_ERROR);
+}
+
+fn append_line(path: String, line: String) -> Void r [OsFs] w [OsFs] {
+    if (fs_exists(path)) {
+        loan {
+            let existing = file_read(path);
+            let combined = existing + line + "\n";
+            file_write(path, combined);
+        }
+    } else {
+        brief {
+            let out = line + "\n";
+            file_write(path, out);
+        }
+    }
+}
+
+fn emit(in logger: Logger, level: Int, tag: String, msg: String) -> Void r [OsFs] w [OsConsole, OsFs] {
+    if (level < logger.min_level) {
+        return;
+    }
+    brief {
+        let line = "[" + tag + "] " + msg;
+        os_println(line);
+        if (logger.has_file) {
+            let p = "" + logger.file_path;
+            append_line(p, line);
+        }
+    }
+}
+
+fn info(in logger: Logger, msg: String) -> Void r [OsFs] w [OsConsole, OsFs] {
+    emit(logger, LEVEL_INFO, "INFO", msg);
+}
+
+fn warn(in logger: Logger, msg: String) -> Void r [OsFs] w [OsConsole, OsFs] {
+    emit(logger, LEVEL_WARN, "WARN", msg);
+}
+
+fn error(in logger: Logger, msg: String) -> Void r [OsFs] w [OsConsole, OsFs] {
+    emit(logger, LEVEL_ERROR, "ERROR", msg);
+}

@@ -1,0 +1,108 @@
+// Pure Aware Baseline Pack — Timing Helpers (`lib/time/time.aware`)
+// Zero externs, zero heap allocations, pure `r [] w []` contracts.
+
+struct FixedStep {
+    step_dt: Float,
+    max_frame_dt: Float,
+    accumulator: Float,
+}
+
+struct Cooldown {
+    duration: Float,
+    remaining: Float,
+}
+
+struct Stopwatch {
+    elapsed: Float,
+    running: Bool,
+}
+
+// --- Frame Delta Clamping ---
+
+fn clamp_dt(dt: Float, max_dt: Float) -> Float r [] w [] {
+    return clamp(dt, 0.0, max(0.0, max_dt));
+}
+
+// --- Fixed-Timestep Accumulator ---
+
+fn fixed_step_new(step_dt: Float, max_frame_dt: Float) -> FixedStep r [] w [] {
+    let safe_step = max(0.0001, step_dt);
+    let safe_max = max(safe_step, max_frame_dt);
+    return FixedStep {
+        step_dt: safe_step,
+        max_frame_dt: safe_max,
+        accumulator: 0.0,
+    };
+}
+
+fn fixed_step_push(inout fs: FixedStep, raw_dt: Float) -> Void r [] w [] {
+    fs.accumulator += clamp_dt(raw_dt, fs.max_frame_dt);
+}
+
+fn fixed_step_consume(inout fs: FixedStep) -> Bool r [] w [] {
+    if (fs.accumulator >= fs.step_dt) {
+        fs.accumulator -= fs.step_dt;
+        return true;
+    }
+    return false;
+}
+
+fn fixed_step_alpha(in fs: FixedStep) -> Float r [] w [] {
+    return clamp(fs.accumulator / fs.step_dt, 0.0, 1.0);
+}
+
+// --- Cooldown Timer ---
+
+fn cooldown_new(duration: Float) -> Cooldown r [] w [] {
+    return Cooldown {
+        duration: max(0.0, duration),
+        remaining: 0.0,
+    };
+}
+
+fn cooldown_tick(inout cd: Cooldown, dt: Float) -> Void r [] w [] {
+    cd.remaining = max(0.0, cd.remaining - max(0.0, dt));
+}
+
+fn cooldown_ready(in cd: Cooldown) -> Bool r [] w [] {
+    return cd.remaining <= 0.0;
+}
+
+fn cooldown_trigger(inout cd: Cooldown) -> Bool r [] w [] {
+    if (cd.remaining <= 0.0) {
+        cd.remaining = cd.duration;
+        return true;
+    }
+    return false;
+}
+
+// --- Stopwatch Timer ---
+
+fn stopwatch_new() -> Stopwatch r [] w [] {
+    return Stopwatch {
+        elapsed: 0.0,
+        running: false,
+    };
+}
+
+fn stopwatch_start(inout sw: Stopwatch) -> Void r [] w [] {
+    sw.running = true;
+}
+
+fn stopwatch_stop(inout sw: Stopwatch) -> Void r [] w [] {
+    sw.running = false;
+}
+
+fn stopwatch_reset(inout sw: Stopwatch) -> Void r [] w [] {
+    sw.elapsed = 0.0;
+}
+
+fn stopwatch_tick(inout sw: Stopwatch, dt: Float) -> Void r [] w [] {
+    if (sw.running) {
+        sw.elapsed += max(0.0, dt);
+    }
+}
+
+fn stopwatch_elapsed(in sw: Stopwatch) -> Float r [] w [] {
+    return sw.elapsed;
+}

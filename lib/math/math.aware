@@ -1,0 +1,190 @@
+// Pure Aware Baseline Pack — Math (`lib/math/math.aware`)
+// Zero externs, zero heap allocations, pure `r [] w []` contracts.
+
+struct Vec2 {
+    x: Float,
+    y: Float,
+}
+
+struct Vec3 {
+    x: Float,
+    y: Float,
+    z: Float,
+}
+
+struct Aabb2 {
+    min_x: Float,
+    min_y: Float,
+    max_x: Float,
+    max_y: Float,
+}
+
+struct Aabb3 {
+    min_x: Float,
+    min_y: Float,
+    min_z: Float,
+    max_x: Float,
+    max_y: Float,
+    max_z: Float,
+}
+
+// --- Scalar Helpers (Int & Float) ---
+
+fn min_i(a: Int, b: Int) -> Int r [] w [] {
+    return min(a, b);
+}
+
+fn max_i(a: Int, b: Int) -> Int r [] w [] {
+    return max(a, b);
+}
+
+fn clamp_i(v: Int, lo: Int, hi: Int) -> Int r [] w [] {
+    return clamp(v, lo, hi);
+}
+
+fn min_f(a: Float, b: Float) -> Float r [] w [] {
+    return min(a, b);
+}
+
+fn max_f(a: Float, b: Float) -> Float r [] w [] {
+    return max(a, b);
+}
+
+fn clamp_f(v: Float, lo: Float, hi: Float) -> Float r [] w [] {
+    return clamp(v, lo, hi);
+}
+
+fn lerp(a: Float, b: Float, t: Float) -> Float r [] w [] {
+    return a + (b - a) * t;
+}
+
+fn smoothstep(edge0: Float, edge1: Float, x: Float) -> Float r [] w [] {
+    let span = edge1 - edge0;
+    if (abs(span) <= 0.0000001) {
+        if (x < edge0) {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    let t = clamp((x - edge0) / span, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// --- Vec2 Helpers ---
+
+fn vec2(x: Float, y: Float) -> Vec2 r [] w [] {
+    return Vec2 { x: x, y: y };
+}
+
+fn vec2_add(a: Vec2, b: Vec2) -> Vec2 r [] w [] {
+    return Vec2 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+    };
+}
+
+fn vec2_sub(a: Vec2, b: Vec2) -> Vec2 r [] w [] {
+    return Vec2 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+    };
+}
+
+fn vec2_scale(v: Vec2, s: Float) -> Vec2 r [] w [] {
+    return Vec2 {
+        x: v.x * s,
+        y: v.y * s,
+    };
+}
+
+fn vec2_dot(a: Vec2, b: Vec2) -> Float r [] w [] {
+    return a.x * b.x + a.y * b.y;
+}
+
+fn vec2_length(v: Vec2) -> Float r [] w [] {
+    return sqrt(vec2_dot(v, v));
+}
+
+fn vec2_normalize(v: Vec2) -> Vec2 r [] w [] {
+    let len = vec2_length(v);
+    if (len <= 0.0000001) {
+        return Vec2 { x: 0.0, y: 0.0 };
+    }
+    return vec2_scale(v, 1.0 / len);
+}
+
+// --- Vec3 Helpers ---
+
+fn vec3(x: Float, y: Float, z: Float) -> Vec3 r [] w [] {
+    return Vec3 { x: x, y: y, z: z };
+}
+
+fn vec3_add(a: Vec3, b: Vec3) -> Vec3 r [] w [] {
+    return Vec3 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+    };
+}
+
+fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 r [] w [] {
+    return Vec3 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+    };
+}
+
+fn vec3_scale(v: Vec3, s: Float) -> Vec3 r [] w [] {
+    return Vec3 {
+        x: v.x * s,
+        y: v.y * s,
+        z: v.z * s,
+    };
+}
+
+fn vec3_dot(a: Vec3, b: Vec3) -> Float r [] w [] {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+fn vec3_length(v: Vec3) -> Float r [] w [] {
+    return sqrt(vec3_dot(v, v));
+}
+
+fn vec3_normalize(v: Vec3) -> Vec3 r [] w [] {
+    let len = vec3_length(v);
+    if (len <= 0.0000001) {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    }
+    return vec3_scale(v, 1.0 / len);
+}
+
+// --- Overlap Checks ---
+
+fn aabb2_overlaps(a: Aabb2, b: Aabb2) -> Bool r [] w [] {
+    return a.min_x <= b.max_x
+        && a.max_x >= b.min_x
+        && a.min_y <= b.max_y
+        && a.max_y >= b.min_y;
+}
+
+fn aabb3_overlaps(a: Aabb3, b: Aabb3) -> Bool r [] w [] {
+    return a.min_x <= b.max_x
+        && a.max_x >= b.min_x
+        && a.min_y <= b.max_y
+        && a.max_y >= b.min_y
+        && a.min_z <= b.max_z
+        && a.max_z >= b.min_z;
+}
+
+fn circle_overlaps(a: Vec2, ar: Float, b: Vec2, br: Float) -> Bool r [] w [] {
+    let diff = vec2_sub(a, b);
+    let rsum = max(0.0, ar) + max(0.0, br);
+    return vec2_dot(diff, diff) <= rsum * rsum;
+}
+
+fn sphere_overlaps(a: Vec3, ar: Float, b: Vec3, br: Float) -> Bool r [] w [] {
+    let diff = vec3_sub(a, b);
+    let rsum = max(0.0, ar) + max(0.0, br);
+    return vec3_dot(diff, diff) <= rsum * rsum;
+}

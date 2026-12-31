@@ -50,6 +50,16 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
 | `os_bridge/` | Built-in Zone 1 OS/hardware bridges (`sdl3`, `gfx3d`, `audio`, `net`, `io`, `fs`, `proc`) | Yes | Yes | Inward-only Zone 1; `api`, `lsp` |
 | `lib/<name>/` | User/community pure Aware drop-in modules (`lib/<name>/<name>.aware` + helpers) | **No** (Rule 4 `E0304`) | **No** | Fully audited (all 6 rules), no unaudited build note; `api`, `lsp`, `rename` |
 | `ext/<name>/` | User native C/C++/Zig/Rust FFI mods (`<name>.aware`, `*.c`/`*.h`, `lib*.a`, `flags.txt`) | Yes (`<name>.aware` only) | Yes (`awarec lock`) | Emits unaudited native code note; `api`, `lsp` (skipped by `rename`) |
+
+**Included Baseline Packs (`lib/`):**
+- `lib/math/math.aware`: scalar `min`/`max`/`clamp`/`lerp`/`smoothstep`, `Vec2`/`Vec3` math, and AABB/circle/sphere overlap checks (`r [] w []`).
+- `lib/config/config.aware`: fixed-capacity `key=value` config `parse`, typed `get_*` (with fallback), `set*`, and `loan`/`brief`-safe `load`/`save` (`OsFs`).
+- `lib/ui/ui.aware`: immediate-mode 2D HUD widgets over `os_bridge/sdl3.aware` (`panel`, left/center `label`, clickable/keyboard `button`, `checkbox`, clamped `0.0..1.0` `slider`).
+- `lib/log/log.aware`: leveled console + optional file-append logger (`info`, `warn`, `error`, configurable `min_level`) safely scoped inside `loan`/`brief`.
+- `lib/time/time.aware`: frame delta clamping (`clamp_dt`), fixed-timestep accumulator (`FixedStep`), `Cooldown`, and `Stopwatch` helpers (`r [] w []`).
+- `lib/str/str.aware`: self-contained text helpers (`trim`, `split`, `replace`, `starts_with`, `ends_with`, `parse_int_or`, `parse_float_or`) (`r [] w []`).
+- `lib/path/path.aware`: cross-platform path helpers handling `/` and `\` (`join`, `parent`, `filename`, `extension`) (`r [] w []`).
+- `lib/json/json.aware`: fixed-capacity arena JSON `parse` and `stringify` for flat/nested objects, arrays, strings, numbers, bools, and `null`, with fallback getters (`get_str`/`get_int`/`get_float`/`get_bool`) and builders (`r [] w []`).
 - **Policy-Driven Fault Handling**
   - Component-scoped `try <policy> (CompA, ...)` blocks with built-in `rollback`, `clamp`, `skip`, and `halt` policies.
 - **Multi-Core Compute**

@@ -1,0 +1,844 @@
+// Pure Aware Baseline Pack — Minimal JSON (`lib/json/json.aware`)
+// Zero externs, fixed-capacity arena, pure `r [] w []` contracts.
+// Supports flat and nested objects, arrays, strings, numbers, bools, and null.
+
+const JSON_MAX_NODES: Int = 128;
+const JSON_KEY_CAP: Int = 48;
+const JSON_STR_CAP: Int = 128;
+const JSON_OUT_CAP: Int = 2048;
+const JSON_MAX_DEPTH: Int = 16;
+
+const JSON_NULL: Int = 0;
+const JSON_BOOL: Int = 1;
+const JSON_INT: Int = 2;
+const JSON_FLOAT: Int = 3;
+const JSON_STRING: Int = 4;
+const JSON_ARRAY: Int = 5;
+const JSON_OBJECT: Int = 6;
+
+struct JsonNode {
+    kind: Int,
+    key: Str<JSON_KEY_CAP>,
+    bool_val: Bool,
+    int_val: Int,
+    float_val: Float,
+    str_val: Str<JSON_STR_CAP>,
+    first_child: Int,
+    next_sibling: Int,
+}
+
+struct JsonDoc {
+    ok: Bool,
+    root: Int,
+    count: Int,
+    nodes: [JsonNode; JSON_MAX_NODES],
+}
+
+struct ParseCursor {
+    pos: Int,
+}
+
+struct StrParseResult {
+    ok: Bool,
+    value: Str<JSON_STR_CAP>,
+}
+
+struct JsonWriter {
+    buf: Str<JSON_OUT_CAP>,
+    overflow: Bool,
+}
+
+// --- Internal Node Arena Helpers ---
+
+fn empty_node() -> JsonNode r [] w [] {
+    let ek: Str<JSON_KEY_CAP> = "";
+    let es: Str<JSON_STR_CAP> = "";
+    return JsonNode {
+        kind: JSON_NULL,
+        key: ek,
+        bool_val: false,
+        int_val: 0,
+        float_val: 0.0,
+        str_val: es,
+        first_child: -1,
+        next_sibling: -1,
+    };
+}
+
+fn empty_doc() -> JsonDoc r [] w [] {
+    return JsonDoc {
+        ok: true,
+        root: -1,
+        count: 0,
+        nodes: [empty_node(); JSON_MAX_NODES],
+    };
+}
+
+fn alloc_node(inout doc: JsonDoc, kind: Int) -> Int r [] w [] {
+    if (doc.count >= JSON_MAX_NODES) {
+        doc.ok = false;
+        return -1;
+    }
+    let id = doc.count;
+    doc.count += 1;
+    doc.nodes[id] = empty_node();
+    doc.nodes[id].kind = kind;
+    return id;
+}
+
+fn append_child(inout doc: JsonDoc, parent_id: Int, child_id: Int) -> Void r [] w [] {
+    if (parent_id < 0 || parent_id >= doc.count || child_id < 0 || child_id >= doc.count) {
+        return;
+    }
+    let first = doc.nodes[parent_id].first_child;
+    if (first < 0) {
+        doc.nodes[parent_id].first_child = child_id;
+        return;
+    }
+    let mut cur = first;
+    while (doc.nodes[cur].next_sibling >= 0) {
+        cur = doc.nodes[cur].next_sibling;
+    }
+    doc.nodes[cur].next_sibling = child_id;
+}
+
+fn find_or_alloc_slot(inout doc: JsonDoc, parent_id: Int, key: String, kind: Int) -> Int r [] w [] {
+    if (parent_id < 0 || parent_id >= doc.count) {
+        return -1;
+    }
+    let pkind = doc.nodes[parent_id].kind;
+    if (pkind == JSON_OBJECT) {
+        if (key.len() > JSON_KEY_CAP) {
+            return -1;
+        }
+        let existing = object_get(doc, parent_id, key);
+        if (existing >= 0) {
+            doc.nodes[existing].kind = kind;
+            doc.nodes[existing].bool_val = false;
+            doc.nodes[existing].int_val = 0;
+            doc.nodes[existing].float_val = 0.0;
+            doc.nodes[existing].str_val = "";
+            doc.nodes[existing].first_child = -1;
+            return existing;
+        }
+        let id = alloc_node(doc, kind);
+        if (id < 0) {
+            return -1;
+        }
+        doc.nodes[id].key = key;
+        append_child(doc, parent_id, id);
+        return id;
+    }
+    if (pkind == JSON_ARRAY) {
+        let id = alloc_node(doc, kind);
+        if (id < 0) {
+            return -1;
+        }
+        append_child(doc, parent_id, id);
+        return id;
+    }
+    return -1;
+}
+
+// --- Document Builders ---
+
+fn new_object() -> JsonDoc r [] w [] {
+    let mut doc = empty_doc();
+    doc.root = alloc_node(doc, JSON_OBJECT);
+    return doc;
+}
+
+fn new_array() -> JsonDoc r [] w [] {
+    let mut doc = empty_doc();
+    doc.root = alloc_node(doc, JSON_ARRAY);
+    return doc;
+}
+
+fn add_object(inout doc: JsonDoc, parent_id: Int, key: String) -> Int r [] w [] {
+    return find_or_alloc_slot(doc, parent_id, key, JSON_OBJECT);
+}
+
+fn add_array(inout doc: JsonDoc, parent_id: Int, key: String) -> Int r [] w [] {
+    return find_or_alloc_slot(doc, parent_id, key, JSON_ARRAY);
+}
+
+fn set_null(inout doc: JsonDoc, parent_id: Int, key: String) -> Int r [] w [] {
+    return find_or_alloc_slot(doc, parent_id, key, JSON_NULL);
+}
+
+fn set_bool(inout doc: JsonDoc, parent_id: Int, key: String, val: Bool) -> Int r [] w [] {
+    let id = find_or_alloc_slot(doc, parent_id, key, JSON_BOOL);
+    if (id >= 0) {
+        doc.nodes[id].bool_val = val;
+    }
+    return id;
+}
+
+fn set_int(inout doc: JsonDoc, parent_id: Int, key: String, val: Int) -> Int r [] w [] {
+    let id = find_or_alloc_slot(doc, parent_id, key, JSON_INT);
+    if (id >= 0) {
+        doc.nodes[id].int_val = val;
+        doc.nodes[id].float_val = val as Float;
+    }
+    return id;
+}
+
+fn set_float(inout doc: JsonDoc, parent_id: Int, key: String, val: Float) -> Int r [] w [] {
+    let id = find_or_alloc_slot(doc, parent_id, key, JSON_FLOAT);
+    if (id >= 0) {
+        doc.nodes[id].float_val = val;
+        doc.nodes[id].int_val = val as Int;
+    }
+    return id;
+}
+
+fn set_str(inout doc: JsonDoc, parent_id: Int, key: String, val: String) -> Int r [] w [] {
+    if (val.len() > JSON_STR_CAP) {
+        return -1;
+    }
+    let id = find_or_alloc_slot(doc, parent_id, key, JSON_STRING);
+    if (id >= 0) {
+        doc.nodes[id].str_val = val;
+    }
+    return id;
+}
+
+// --- Lookup & Typed Getters with Default Fallbacks ---
+
+fn node_kind(in doc: JsonDoc, id: Int) -> Int r [] w [] {
+    if (id < 0 || id >= doc.count) {
+        return JSON_NULL;
+    }
+    return doc.nodes[id].kind;
+}
+
+fn is_null(in doc: JsonDoc, id: Int) -> Bool r [] w [] {
+    return node_kind(doc, id) == JSON_NULL;
+}
+
+fn object_get(in doc: JsonDoc, obj_id: Int, key: String) -> Int r [] w [] {
+    if (obj_id < 0 || obj_id >= doc.count || doc.nodes[obj_id].kind != JSON_OBJECT) {
+        return -1;
+    }
+    let mut cur = doc.nodes[obj_id].first_child;
+    while (cur >= 0) {
+        if (doc.nodes[cur].key == key) {
+            return cur;
+        }
+        cur = doc.nodes[cur].next_sibling;
+    }
+    return -1;
+}
+
+fn array_len(in doc: JsonDoc, arr_id: Int) -> Int r [] w [] {
+    if (arr_id < 0 || arr_id >= doc.count || doc.nodes[arr_id].kind != JSON_ARRAY) {
+        return 0;
+    }
+    let mut n = 0;
+    let mut cur = doc.nodes[arr_id].first_child;
+    while (cur >= 0) {
+        n += 1;
+        cur = doc.nodes[cur].next_sibling;
+    }
+    return n;
+}
+
+fn array_get(in doc: JsonDoc, arr_id: Int, index: Int) -> Int r [] w [] {
+    if (index < 0 || arr_id < 0 || arr_id >= doc.count || doc.nodes[arr_id].kind != JSON_ARRAY) {
+        return -1;
+    }
+    let mut i = 0;
+    let mut cur = doc.nodes[arr_id].first_child;
+    while (cur >= 0) {
+        if (i == index) {
+            return cur;
+        }
+        i += 1;
+        cur = doc.nodes[cur].next_sibling;
+    }
+    return -1;
+}
+
+fn as_str(in doc: JsonDoc, id: Int, fallback: String) -> Str<JSON_STR_CAP> r [] w [] {
+    if (id >= 0 && id < doc.count && doc.nodes[id].kind == JSON_STRING) {
+        return doc.nodes[id].str_val;
+    }
+    let mut out: Str<JSON_STR_CAP> = "";
+    if (fallback.len() <= JSON_STR_CAP) {
+        out = fallback;
+    }
+    return out;
+}
+
+fn as_int(in doc: JsonDoc, id: Int, fallback: Int) -> Int r [] w [] {
+    if (id >= 0 && id < doc.count) {
+        let k = doc.nodes[id].kind;
+        if (k == JSON_INT || k == JSON_FLOAT) {
+            return doc.nodes[id].int_val;
+        }
+    }
+    return fallback;
+}
+
+fn as_float(in doc: JsonDoc, id: Int, fallback: Float) -> Float r [] w [] {
+    if (id >= 0 && id < doc.count) {
+        let k = doc.nodes[id].kind;
+        if (k == JSON_FLOAT || k == JSON_INT) {
+            return doc.nodes[id].float_val;
+        }
+    }
+    return fallback;
+}
+
+fn as_bool(in doc: JsonDoc, id: Int, fallback: Bool) -> Bool r [] w [] {
+    if (id >= 0 && id < doc.count && doc.nodes[id].kind == JSON_BOOL) {
+        return doc.nodes[id].bool_val;
+    }
+    return fallback;
+}
+
+fn get_str(in doc: JsonDoc, obj_id: Int, key: String, fallback: String) -> Str<JSON_STR_CAP> r [] w [] {
+    return as_str(doc, object_get(doc, obj_id, key), fallback);
+}
+
+fn get_int(in doc: JsonDoc, obj_id: Int, key: String, fallback: Int) -> Int r [] w [] {
+    return as_int(doc, object_get(doc, obj_id, key), fallback);
+}
+
+fn get_float(in doc: JsonDoc, obj_id: Int, key: String, fallback: Float) -> Float r [] w [] {
+    return as_float(doc, object_get(doc, obj_id, key), fallback);
+}
+
+fn get_bool(in doc: JsonDoc, obj_id: Int, key: String, fallback: Bool) -> Bool r [] w [] {
+    return as_bool(doc, object_get(doc, obj_id, key), fallback);
+}
+
+// --- JSON Parser ---
+
+fn is_ws(b: Int) -> Bool r [] w [] {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn skip_ws(text: String, inout cur: ParseCursor) -> Void r [] w [] {
+    let n = text.len();
+    while (cur.pos < n && is_ws(text.byte_at(cur.pos))) {
+        cur.pos += 1;
+    }
+}
+
+fn match_literal(text: String, inout cur: ParseCursor, lit: String) -> Bool r [] w [] {
+    let llen = lit.len();
+    if (cur.pos + llen > text.len()) {
+        return false;
+    }
+    for i in 0..llen {
+        if (text.byte_at(cur.pos + i) != lit.byte_at(i)) {
+            return false;
+        }
+    }
+    cur.pos += llen;
+    return true;
+}
+
+fn parse_string_raw(text: String, inout cur: ParseCursor) -> StrParseResult r [] w [] {
+    let empty: Str<JSON_STR_CAP> = "";
+    let n = text.len();
+    if (cur.pos >= n || text.byte_at(cur.pos) != 34) {
+        return StrParseResult { ok: false, value: empty };
+    }
+    cur.pos += 1;
+
+    let mut out: Str<JSON_STR_CAP> = "";
+    let mut run_start = cur.pos;
+    let mut closed = false;
+    let mut valid = true;
+
+    brief {
+        let mut acc: String = "";
+        while (cur.pos < n) {
+            let b = text.byte_at(cur.pos);
+            if (b == 34) {
+                if (cur.pos > run_start) {
+                    acc = acc + text.slice(run_start, cur.pos);
+                }
+                cur.pos += 1;
+                closed = true;
+                break;
+            }
+            if (b == 92) {
+                if (cur.pos > run_start) {
+                    acc = acc + text.slice(run_start, cur.pos);
+                }
+                cur.pos += 1;
+                if (cur.pos >= n) {
+                    valid = false;
+                    break;
+                }
+                let esc = text.byte_at(cur.pos);
+                if (esc == 34) {
+                    acc = acc + "\"";
+                } else if (esc == 92) {
+                    acc = acc + "\\";
+                } else if (esc == 47) {
+                    acc = acc + "/";
+                } else if (esc == 110) {
+                    acc = acc + "\n";
+                } else if (esc == 114) {
+                    acc = acc + "\r";
+                } else if (esc == 116) {
+                    acc = acc + "\t";
+                } else {
+                    valid = false;
+                    break;
+                }
+                cur.pos += 1;
+                run_start = cur.pos;
+                continue;
+            }
+            if (b < 32) {
+                valid = false;
+                break;
+            }
+            cur.pos += 1;
+        }
+        if (closed && valid && acc.len() <= JSON_STR_CAP) {
+            out = acc;
+        } else {
+            valid = false;
+        }
+    }
+
+    return StrParseResult {
+        ok: closed && valid,
+        value: out,
+    };
+}
+
+fn parse_number(text: String, inout doc: JsonDoc, inout cur: ParseCursor) -> Int r [] w [] {
+    let n = text.len();
+    let mut neg = false;
+    if (cur.pos < n && text.byte_at(cur.pos) == 45) {
+        neg = true;
+        cur.pos += 1;
+    }
+    if (cur.pos >= n) {
+        doc.ok = false;
+        return -1;
+    }
+    let first = text.byte_at(cur.pos);
+    if (first < 48 || first > 57) {
+        doc.ok = false;
+        return -1;
+    }
+
+    let mut int_acc = 0;
+    let mut float_int = 0.0;
+    while (cur.pos < n) {
+        let b = text.byte_at(cur.pos);
+        if (b < 48 || b > 57) {
+            break;
+        }
+        let d = b - 48;
+        if (int_acc <= 922337203685477580) {
+            int_acc = int_acc * 10 + d;
+        }
+        float_int = float_int * 10.0 + (d as Float);
+        cur.pos += 1;
+    }
+
+    let mut is_float = false;
+    let mut frac = 0.0;
+    let mut frac_scale = 0.1;
+    if (cur.pos < n && text.byte_at(cur.pos) == 46) {
+        is_float = true;
+        cur.pos += 1;
+        let mut frac_digits = 0;
+        while (cur.pos < n) {
+            let b = text.byte_at(cur.pos);
+            if (b < 48 || b > 57) {
+                break;
+            }
+            frac += ((b - 48) as Float) * frac_scale;
+            frac_scale *= 0.1;
+            frac_digits += 1;
+            cur.pos += 1;
+        }
+        if (frac_digits == 0) {
+            doc.ok = false;
+            return -1;
+        }
+    }
+
+    let mut exp_val = 0;
+    let mut exp_neg = false;
+    if (cur.pos < n && (text.byte_at(cur.pos) == 101 || text.byte_at(cur.pos) == 69)) {
+        is_float = true;
+        cur.pos += 1;
+        if (cur.pos < n && text.byte_at(cur.pos) == 45) {
+            exp_neg = true;
+            cur.pos += 1;
+        } else if (cur.pos < n && text.byte_at(cur.pos) == 43) {
+            cur.pos += 1;
+        }
+        let mut exp_digits = 0;
+        while (cur.pos < n) {
+            let b = text.byte_at(cur.pos);
+            if (b < 48 || b > 57) {
+                break;
+            }
+            exp_val = exp_val * 10 + (b - 48);
+            exp_digits += 1;
+            cur.pos += 1;
+        }
+        if (exp_digits == 0) {
+            doc.ok = false;
+            return -1;
+        }
+    }
+
+    if (!is_float) {
+        let id = alloc_node(doc, JSON_INT);
+        if (id < 0) {
+            return -1;
+        }
+        let mut final_i = int_acc;
+        if (neg) {
+            final_i = -final_i;
+        }
+        doc.nodes[id].int_val = final_i;
+        doc.nodes[id].float_val = final_i as Float;
+        return id;
+    }
+
+    let mut final_f = float_int + frac;
+    if (exp_val > 0) {
+        let mut signed_exp = exp_val;
+        if (exp_neg) {
+            signed_exp = -signed_exp;
+        }
+        final_f *= pow(10.0, signed_exp as Float);
+    }
+    if (neg) {
+        final_f = -final_f;
+    }
+    let id = alloc_node(doc, JSON_FLOAT);
+    if (id < 0) {
+        return -1;
+    }
+    doc.nodes[id].float_val = final_f;
+    doc.nodes[id].int_val = final_f as Int;
+    return id;
+}
+
+fn parse_array(text: String, inout doc: JsonDoc, inout cur: ParseCursor, depth: Int) -> Int r [] w [] {
+    let arr_id = alloc_node(doc, JSON_ARRAY);
+    if (arr_id < 0) {
+        return -1;
+    }
+    cur.pos += 1; // consume '['
+    skip_ws(text, cur);
+    if (cur.pos < text.len() && text.byte_at(cur.pos) == 93) {
+        cur.pos += 1;
+        return arr_id;
+    }
+    let mut done = false;
+    while (!done) {
+        let elem_id = parse_value(text, doc, cur, depth + 1);
+        if (elem_id < 0 || !doc.ok) {
+            doc.ok = false;
+            return -1;
+        }
+        append_child(doc, arr_id, elem_id);
+        skip_ws(text, cur);
+        if (cur.pos >= text.len()) {
+            doc.ok = false;
+            return -1;
+        }
+        let b = text.byte_at(cur.pos);
+        if (b == 44) {
+            cur.pos += 1;
+        } else if (b == 93) {
+            cur.pos += 1;
+            done = true;
+        } else {
+            doc.ok = false;
+            return -1;
+        }
+    }
+    return arr_id;
+}
+
+fn parse_object(text: String, inout doc: JsonDoc, inout cur: ParseCursor, depth: Int) -> Int r [] w [] {
+    let obj_id = alloc_node(doc, JSON_OBJECT);
+    if (obj_id < 0) {
+        return -1;
+    }
+    cur.pos += 1; // consume '{'
+    skip_ws(text, cur);
+    if (cur.pos < text.len() && text.byte_at(cur.pos) == 125) {
+        cur.pos += 1;
+        return obj_id;
+    }
+    let mut done = false;
+    while (!done) {
+        skip_ws(text, cur);
+        let key_res = parse_string_raw(text, cur);
+        if (!key_res.ok || key_res.value.len() > JSON_KEY_CAP) {
+            doc.ok = false;
+            return -1;
+        }
+        skip_ws(text, cur);
+        if (cur.pos >= text.len() || text.byte_at(cur.pos) != 58) {
+            doc.ok = false;
+            return -1;
+        }
+        cur.pos += 1; // consume ':'
+
+        let val_id = parse_value(text, doc, cur, depth + 1);
+        if (val_id < 0 || !doc.ok) {
+            doc.ok = false;
+            return -1;
+        }
+        doc.nodes[val_id].key = key_res.value;
+        append_child(doc, obj_id, val_id);
+
+        skip_ws(text, cur);
+        if (cur.pos >= text.len()) {
+            doc.ok = false;
+            return -1;
+        }
+        let b = text.byte_at(cur.pos);
+        if (b == 44) {
+            cur.pos += 1;
+        } else if (b == 125) {
+            cur.pos += 1;
+            done = true;
+        } else {
+            doc.ok = false;
+            return -1;
+        }
+    }
+    return obj_id;
+}
+
+fn parse_value(text: String, inout doc: JsonDoc, inout cur: ParseCursor, depth: Int) -> Int r [] w [] {
+    if (depth > JSON_MAX_DEPTH) {
+        doc.ok = false;
+        return -1;
+    }
+    skip_ws(text, cur);
+    if (cur.pos >= text.len()) {
+        doc.ok = false;
+        return -1;
+    }
+    let b = text.byte_at(cur.pos);
+    if (b == 123) {
+        return parse_object(text, doc, cur, depth);
+    }
+    if (b == 91) {
+        return parse_array(text, doc, cur, depth);
+    }
+    if (b == 34) {
+        let s = parse_string_raw(text, cur);
+        if (!s.ok) {
+            doc.ok = false;
+            return -1;
+        }
+        let id = alloc_node(doc, JSON_STRING);
+        if (id >= 0) {
+            doc.nodes[id].str_val = s.value;
+        }
+        return id;
+    }
+    if (b == 116) {
+        if (!match_literal(text, cur, "true")) {
+            doc.ok = false;
+            return -1;
+        }
+        let id = alloc_node(doc, JSON_BOOL);
+        if (id >= 0) {
+            doc.nodes[id].bool_val = true;
+        }
+        return id;
+    }
+    if (b == 102) {
+        if (!match_literal(text, cur, "false")) {
+            doc.ok = false;
+            return -1;
+        }
+        let id = alloc_node(doc, JSON_BOOL);
+        if (id >= 0) {
+            doc.nodes[id].bool_val = false;
+        }
+        return id;
+    }
+    if (b == 110) {
+        if (!match_literal(text, cur, "null")) {
+            doc.ok = false;
+            return -1;
+        }
+        return alloc_node(doc, JSON_NULL);
+    }
+    if (b == 45 || (b >= 48 && b <= 57)) {
+        return parse_number(text, doc, cur);
+    }
+    doc.ok = false;
+    return -1;
+}
+
+fn parse(text: String) -> JsonDoc r [] w [] {
+    let mut doc = empty_doc();
+    let mut cur = ParseCursor { pos: 0 };
+    doc.root = parse_value(text, doc, cur, 0);
+    if (doc.ok) {
+        skip_ws(text, cur);
+        if (cur.pos != text.len()) {
+            doc.ok = false;
+        }
+    }
+    return doc;
+}
+
+// --- JSON Serializer ---
+
+fn writer_push(inout w: JsonWriter, piece: String) -> Void r [] w [] {
+    if (w.overflow || piece.len() == 0) {
+        return;
+    }
+    if (w.buf.len() + piece.len() > JSON_OUT_CAP) {
+        w.overflow = true;
+        return;
+    }
+    brief {
+        let combined = w.buf + piece;
+        w.buf = combined;
+    }
+}
+
+fn writer_push_escaped(inout w: JsonWriter, s: String) -> Void r [] w [] {
+    writer_push(w, "\"");
+    let n = s.len();
+    let mut run_start = 0;
+    for i in 0..n {
+        let b = s.byte_at(i);
+        if (b == 34 || b == 92 || b == 10 || b == 13 || b == 9) {
+            if (i > run_start) {
+                brief {
+                    writer_push(w, s.slice(run_start, i));
+                }
+            }
+            if (b == 34) {
+                writer_push(w, "\\\"");
+            } else if (b == 92) {
+                writer_push(w, "\\\\");
+            } else if (b == 10) {
+                writer_push(w, "\\n");
+            } else if (b == 13) {
+                writer_push(w, "\\r");
+            } else {
+                writer_push(w, "\\t");
+            }
+            run_start = i + 1;
+        }
+    }
+    if (n > run_start) {
+        brief {
+            writer_push(w, s.slice(run_start, n));
+        }
+    }
+    writer_push(w, "\"");
+}
+
+fn write_node(in doc: JsonDoc, id: Int, inout w: JsonWriter, depth: Int) -> Void r [] w [] {
+    if (w.overflow || depth > JSON_MAX_DEPTH || id < 0 || id >= doc.count) {
+        writer_push(w, "null");
+        return;
+    }
+    let k = doc.nodes[id].kind;
+    if (k == JSON_NULL) {
+        writer_push(w, "null");
+        return;
+    }
+    if (k == JSON_BOOL) {
+        if (doc.nodes[id].bool_val) {
+            writer_push(w, "true");
+        } else {
+            writer_push(w, "false");
+        }
+        return;
+    }
+    if (k == JSON_INT) {
+        brief {
+            writer_push(w, int_to_str(doc.nodes[id].int_val));
+        }
+        return;
+    }
+    if (k == JSON_FLOAT) {
+        let fv = doc.nodes[id].float_val;
+        if (fv != fv) {
+            writer_push(w, "null");
+            return;
+        }
+        brief {
+            writer_push(w, float_to_str(fv));
+        }
+        return;
+    }
+    if (k == JSON_STRING) {
+        brief {
+            let s = "" + doc.nodes[id].str_val;
+            writer_push_escaped(w, s);
+        }
+        return;
+    }
+    if (k == JSON_ARRAY) {
+        writer_push(w, "[");
+        let mut cur = doc.nodes[id].first_child;
+        let mut first = true;
+        while (cur >= 0) {
+            if (!first) {
+                writer_push(w, ",");
+            }
+            first = false;
+            write_node(doc, cur, w, depth + 1);
+            cur = doc.nodes[cur].next_sibling;
+        }
+        writer_push(w, "]");
+        return;
+    }
+    if (k == JSON_OBJECT) {
+        writer_push(w, "{");
+        let mut cur = doc.nodes[id].first_child;
+        let mut first = true;
+        while (cur >= 0) {
+            if (!first) {
+                writer_push(w, ",");
+            }
+            first = false;
+            brief {
+                let key_s = "" + doc.nodes[cur].key;
+                writer_push_escaped(w, key_s);
+            }
+            writer_push(w, ":");
+            write_node(doc, cur, w, depth + 1);
+            cur = doc.nodes[cur].next_sibling;
+        }
+        writer_push(w, "}");
+    }
+}
+
+fn stringify(in doc: JsonDoc) -> Str<JSON_OUT_CAP> r [] w [] {
+    let empty: Str<JSON_OUT_CAP> = "";
+    let mut w = JsonWriter {
+        buf: empty,
+        overflow: false,
+    };
+    if (!doc.ok || doc.root < 0) {
+        return w.buf;
+    }
+    write_node(doc, doc.root, w, 0);
+    if (w.overflow) {
+        return empty;
+    }
+    return w.buf;
+}

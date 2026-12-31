@@ -1,0 +1,130 @@
+// Pure Aware Baseline Pack — Cross-Platform Path Helpers (`lib/path/path.aware`)
+// Zero externs, handles both `/` and `\` separators, pure `r [] w []` contracts.
+
+const PATH_CAP: Int = 256;
+
+fn is_sep(b: Int) -> Bool r [] w [] {
+    return b == 47 || b == 92;
+}
+
+fn preferred_sep(base: String) -> String r [] w [] {
+    let mut has_backslash = false;
+    let mut has_slash = false;
+    for i in 0..base.len() {
+        let b = base.byte_at(i);
+        if (b == 92) {
+            has_backslash = true;
+        } else if (b == 47) {
+            has_slash = true;
+        }
+    }
+    if (has_backslash && !has_slash) {
+        return "\\";
+    }
+    return "/";
+}
+
+fn join(base: String, child: String) -> Str<PATH_CAP> r [] w [] {
+    let mut out: Str<PATH_CAP> = "";
+    if (base.len() == 0) {
+        if (child.len() <= PATH_CAP) {
+            out = child;
+        }
+        return out;
+    }
+    if (child.len() == 0) {
+        if (base.len() <= PATH_CAP) {
+            out = base;
+        }
+        return out;
+    }
+
+    let mut base_end = base.len();
+    while (base_end > 1 && is_sep(base.byte_at(base_end - 1))) {
+        base_end -= 1;
+    }
+    let mut child_start = 0;
+    while (child_start < child.len() && is_sep(child.byte_at(child_start))) {
+        child_start += 1;
+    }
+
+    let sep = preferred_sep(base);
+    brief {
+        let lhs = base.slice(0, base_end);
+        let rhs = child.slice(child_start, child.len());
+        let mut combined = lhs;
+        if (base_end == 1 && is_sep(base.byte_at(0))) {
+            combined = combined + rhs;
+        } else if (rhs.len() > 0) {
+            combined = combined + sep + rhs;
+        }
+        if (combined.len() <= PATH_CAP) {
+            out = combined;
+        }
+    }
+    return out;
+}
+
+fn parent(path: String) -> String r [] w [] {
+    let mut end = path.len();
+    while (end > 1 && is_sep(path.byte_at(end - 1))) {
+        end -= 1;
+    }
+    let mut sep_idx = -1;
+    let mut i = end;
+    while (i > 0) {
+        i -= 1;
+        if (is_sep(path.byte_at(i))) {
+            sep_idx = i;
+            break;
+        }
+    }
+    if (sep_idx < 0) {
+        return "";
+    }
+    if (sep_idx == 0) {
+        return path.slice(0, 1);
+    }
+    return path.slice(0, sep_idx);
+}
+
+fn filename(path: String) -> String r [] w [] {
+    let mut end = path.len();
+    while (end > 0 && is_sep(path.byte_at(end - 1))) {
+        end -= 1;
+    }
+    if (end == 0) {
+        return "";
+    }
+    let mut sep_idx = -1;
+    let mut i = end;
+    while (i > 0) {
+        i -= 1;
+        if (is_sep(path.byte_at(i))) {
+            sep_idx = i;
+            break;
+        }
+    }
+    if (sep_idx < 0) {
+        return path.slice(0, end);
+    }
+    return path.slice(sep_idx + 1, end);
+}
+
+fn extension(path: String) -> String r [] w [] {
+    let name = filename(path);
+    let n = name.len();
+    let mut dot_idx = -1;
+    let mut i = n;
+    while (i > 0) {
+        i -= 1;
+        if (name.byte_at(i) == 46) {
+            dot_idx = i;
+            break;
+        }
+    }
+    if (dot_idx <= 0 || dot_idx + 1 >= n) {
+        return "";
+    }
+    return name.slice(dot_idx + 1, n);
+}
