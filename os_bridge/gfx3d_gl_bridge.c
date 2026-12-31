@@ -7,6 +7,7 @@
  *   - Fixed-capacity handle-based VAO/VBO/EBO mesh table with zero per-frame heap allocations
  */
 #include "gfx3d_gl_bridge.h"
+#include "gfx3d_hud2d.h"
 
 #include <SDL3/SDL.h>
 
@@ -45,6 +46,8 @@ typedef const GLubyte *(APIENTRYP AwarePFNGLGetString)(GLenum name);
 typedef GLenum (APIENTRYP AwarePFNGLGetError)(void);
 typedef void (APIENTRYP AwarePFNGLViewport)(GLint x, GLint y, GLsizei width, GLsizei height);
 typedef void (APIENTRYP AwarePFNGLEnable)(GLenum cap);
+typedef void (APIENTRYP AwarePFNGLDisable)(GLenum cap);
+typedef void (APIENTRYP AwarePFNGLBlendFunc)(GLenum sfactor, GLenum dfactor);
 typedef void (APIENTRYP AwarePFNGLDepthFunc)(GLenum func);
 typedef void (APIENTRYP AwarePFNGLCullFace)(GLenum mode);
 typedef void (APIENTRYP AwarePFNGLFrontFace)(GLenum mode);
@@ -74,9 +77,11 @@ typedef void (APIENTRYP AwarePFNGLDeleteVertexArrays)(GLsizei n, const GLuint *a
 typedef void (APIENTRYP AwarePFNGLGenBuffers)(GLsizei n, GLuint *buffers);
 typedef void (APIENTRYP AwarePFNGLBindBuffer)(GLenum target, GLuint buffer);
 typedef void (APIENTRYP AwarePFNGLBufferData)(GLenum target, GLsizeiptr size, const void *data, GLenum usage);
+typedef void (APIENTRYP AwarePFNGLBufferSubData)(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
 typedef void (APIENTRYP AwarePFNGLDeleteBuffers)(GLsizei n, const GLuint *buffers);
 typedef void (APIENTRYP AwarePFNGLEnableVertexAttribArray)(GLuint index);
 typedef void (APIENTRYP AwarePFNGLVertexAttribPointer)(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
+typedef void (APIENTRYP AwarePFNGLDrawArrays)(GLenum mode, GLint first, GLsizei count);
 typedef void (APIENTRYP AwarePFNGLDrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices);
 typedef void (APIENTRYP AwarePFNGLGenTextures)(GLsizei n, GLuint *textures);
 typedef void (APIENTRYP AwarePFNGLDeleteTextures)(GLsizei n, const GLuint *textures);
@@ -99,6 +104,8 @@ typedef struct {
     AwarePFNGLGetError GetError;
     AwarePFNGLViewport Viewport;
     AwarePFNGLEnable Enable;
+    AwarePFNGLDisable Disable;
+    AwarePFNGLBlendFunc BlendFunc;
     AwarePFNGLDepthFunc DepthFunc;
     AwarePFNGLCullFace CullFace;
     AwarePFNGLFrontFace FrontFace;
@@ -128,9 +135,11 @@ typedef struct {
     AwarePFNGLGenBuffers GenBuffers;
     AwarePFNGLBindBuffer BindBuffer;
     AwarePFNGLBufferData BufferData;
+    AwarePFNGLBufferSubData BufferSubData;
     AwarePFNGLDeleteBuffers DeleteBuffers;
     AwarePFNGLEnableVertexAttribArray EnableVertexAttribArray;
     AwarePFNGLVertexAttribPointer VertexAttribPointer;
+    AwarePFNGLDrawArrays DrawArrays;
     AwarePFNGLDrawElements DrawElements;
     AwarePFNGLGenTextures GenTextures;
     AwarePFNGLDeleteTextures DeleteTextures;
@@ -204,6 +213,12 @@ static GLint g_loc_shadow_mvp = -1;
 static GLuint g_shadow_fbo = 0u;
 static GLuint g_shadow_tex = 0u;
 
+static GLuint g_hud_program = 0u;
+static GLuint g_hud_vao = 0u;
+static GLuint g_hud_vbo = 0u;
+static size_t g_hud_vbo_cap = 0u;
+static AwareHud2dBuffer g_hud_buf = { NULL, 0u, 0u };
+
 static bool g_shadows_enabled = false;
 static bool g_shadow_cast_enabled = true;
 static float g_shadow_half_extent = 15.0f;
@@ -267,6 +282,24 @@ static const char *const k_shadow_vertex_shader_src =
 static const char *const k_shadow_fragment_shader_src =
     "#version 460 core\n"
     "void main() {\n"
+    "}\n";
+
+static const char *const k_hud_vertex_shader_src =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 a_pos;\n"
+    "layout(location = 1) in vec4 a_color;\n"
+    "out vec4 v_color;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_color = a_color;\n"
+    "}\n";
+
+static const char *const k_hud_fragment_shader_src =
+    "#version 460 core\n"
+    "in vec4 v_color;\n"
+    "out vec4 frag_color;\n"
+    "void main() {\n"
+    "    frag_color = v_color;\n"
     "}\n";
 
 static const char *const k_vertex_shader_src =
@@ -571,6 +604,8 @@ static bool load_gl46_procs(void) {
     AWARE_LOAD_GL(GetError, AwarePFNGLGetError, "glGetError");
     AWARE_LOAD_GL(Viewport, AwarePFNGLViewport, "glViewport");
     AWARE_LOAD_GL(Enable, AwarePFNGLEnable, "glEnable");
+    AWARE_LOAD_GL(Disable, AwarePFNGLDisable, "glDisable");
+    AWARE_LOAD_GL(BlendFunc, AwarePFNGLBlendFunc, "glBlendFunc");
     AWARE_LOAD_GL(DepthFunc, AwarePFNGLDepthFunc, "glDepthFunc");
     AWARE_LOAD_GL(CullFace, AwarePFNGLCullFace, "glCullFace");
     AWARE_LOAD_GL(FrontFace, AwarePFNGLFrontFace, "glFrontFace");
@@ -600,9 +635,11 @@ static bool load_gl46_procs(void) {
     AWARE_LOAD_GL(GenBuffers, AwarePFNGLGenBuffers, "glGenBuffers");
     AWARE_LOAD_GL(BindBuffer, AwarePFNGLBindBuffer, "glBindBuffer");
     AWARE_LOAD_GL(BufferData, AwarePFNGLBufferData, "glBufferData");
+    AWARE_LOAD_GL(BufferSubData, AwarePFNGLBufferSubData, "glBufferSubData");
     AWARE_LOAD_GL(DeleteBuffers, AwarePFNGLDeleteBuffers, "glDeleteBuffers");
     AWARE_LOAD_GL(EnableVertexAttribArray, AwarePFNGLEnableVertexAttribArray, "glEnableVertexAttribArray");
     AWARE_LOAD_GL(VertexAttribPointer, AwarePFNGLVertexAttribPointer, "glVertexAttribPointer");
+    AWARE_LOAD_GL(DrawArrays, AwarePFNGLDrawArrays, "glDrawArrays");
     AWARE_LOAD_GL(DrawElements, AwarePFNGLDrawElements, "glDrawElements");
     AWARE_LOAD_GL(GenTextures, AwarePFNGLGenTextures, "glGenTextures");
     AWARE_LOAD_GL(DeleteTextures, AwarePFNGLDeleteTextures, "glDeleteTextures");
@@ -824,6 +861,119 @@ static bool build_shadow_resources(void) {
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
     g_gl.ActiveTexture(GL_TEXTURE0);
     return true;
+}
+
+static bool build_hud2d_resources(void) {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, k_hud_vertex_shader_src, "hud2d_vertex");
+    if (vs == 0u) {
+        return false;
+    }
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, k_hud_fragment_shader_src, "hud2d_fragment");
+    if (fs == 0u) {
+        g_gl.DeleteShader(vs);
+        return false;
+    }
+    GLuint prog = g_gl.CreateProgram();
+    if (prog == 0u) {
+        g_gl.DeleteShader(vs);
+        g_gl.DeleteShader(fs);
+        return false;
+    }
+    g_gl.AttachShader(prog, vs);
+    g_gl.AttachShader(prog, fs);
+    g_gl.LinkProgram(prog);
+    g_gl.DeleteShader(vs);
+    g_gl.DeleteShader(fs);
+
+    GLint linked = 0;
+    g_gl.GetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (linked == 0) {
+        char log_buf[1024];
+        GLsizei log_len = 0;
+        g_gl.GetProgramInfoLog(prog, (GLsizei)sizeof(log_buf), &log_len, log_buf);
+        log_buf[(log_len < (GLsizei)sizeof(log_buf)) ? log_len : ((GLsizei)sizeof(log_buf) - 1)] = '\0';
+        fprintf(
+            stderr,
+            "aware gfx3d (%s:%d): GLSL 4.60 hud2d program link failed:\n%s\n",
+            __FILE__,
+            __LINE__,
+            log_buf
+        );
+        fflush(stderr);
+        g_gl.DeleteProgram(prog);
+        return false;
+    }
+
+    g_hud_program = prog;
+    g_gl.GenVertexArrays(1, &g_hud_vao);
+    g_gl.GenBuffers(1, &g_hud_vbo);
+    if (g_hud_vao == 0u || g_hud_vbo == 0u) {
+        return false;
+    }
+
+    g_gl.BindVertexArray(g_hud_vao);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, g_hud_vbo);
+    g_hud_vbo_cap = 0u;
+
+    const GLsizei stride = (GLsizei)sizeof(AwareHud2dVert);
+    g_gl.EnableVertexAttribArray(0u);
+    g_gl.VertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, stride, (const void *)0);
+    g_gl.EnableVertexAttribArray(1u);
+    g_gl.VertexAttribPointer(
+        1u,
+        4,
+        GL_FLOAT,
+        GL_FALSE,
+        stride,
+        (const void *)(2u * sizeof(float))
+    );
+    g_gl.BindVertexArray(0u);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, 0u);
+    return true;
+}
+
+static void flush_gl_hud2d(void) {
+    if (!g_gl_loaded || g_hud_program == 0u || g_hud_vao == 0u || g_hud_vbo == 0u) {
+        aware_hud2d_clear(&g_hud_buf);
+        return;
+    }
+    if (g_hud_buf.count == 0u) {
+        return;
+    }
+
+    g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
+    g_gl.Viewport(0, 0, g_fb_width, g_fb_height);
+    g_gl.Disable(GL_DEPTH_TEST);
+    g_gl.Disable(GL_CULL_FACE);
+    g_gl.Enable(GL_BLEND);
+    g_gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    g_gl.UseProgram(g_hud_program);
+    g_gl.BindVertexArray(g_hud_vao);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, g_hud_vbo);
+
+    GLsizeiptr byte_size = (GLsizeiptr)(g_hud_buf.count * sizeof(AwareHud2dVert));
+    if (g_hud_buf.count > g_hud_vbo_cap) {
+        size_t new_cap = (g_hud_vbo_cap == 0u) ? 4096u : g_hud_vbo_cap;
+        while (new_cap < g_hud_buf.count) {
+            new_cap *= 2u;
+        }
+        g_gl.BufferData(
+            GL_ARRAY_BUFFER,
+            (GLsizeiptr)(new_cap * sizeof(AwareHud2dVert)),
+            NULL,
+            GL_STREAM_DRAW
+        );
+        g_hud_vbo_cap = new_cap;
+    }
+    g_gl.BufferSubData(GL_ARRAY_BUFFER, 0, byte_size, g_hud_buf.verts);
+    g_gl.DrawArrays(GL_TRIANGLES, 0, (GLsizei)g_hud_buf.count);
+
+    g_gl.BindVertexArray(0u);
+    g_gl.Disable(GL_BLEND);
+    g_gl.Enable(GL_CULL_FACE);
+    g_gl.Enable(GL_DEPTH_TEST);
+    aware_hud2d_clear(&g_hud_buf);
 }
 
 static void flush_gl_deferred_deletes(void) {
@@ -1057,6 +1207,10 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
         aware_gfx3d_close();
         return 0;
     }
+    if (!build_hud2d_resources()) {
+        aware_gfx3d_close();
+        return 0;
+    }
 
     static const uint8_t k_white_pixel[4] = { 255u, 255u, 255u, 255u };
     GLuint white_tex = 0u;
@@ -1161,7 +1315,21 @@ void aware_gfx3d_close(void) {
 
     destroy_all_meshes();
     destroy_all_textures();
+    aware_hud2d_free(&g_hud_buf);
+    g_hud_vbo_cap = 0u;
     if (g_gl_loaded) {
+        if (g_hud_vbo != 0u) {
+            g_gl.DeleteBuffers(1, &g_hud_vbo);
+            g_hud_vbo = 0u;
+        }
+        if (g_hud_vao != 0u) {
+            g_gl.DeleteVertexArrays(1, &g_hud_vao);
+            g_hud_vao = 0u;
+        }
+        if (g_hud_program != 0u) {
+            g_gl.DeleteProgram(g_hud_program);
+            g_hud_program = 0u;
+        }
         if (g_shadow_fbo != 0u) {
             g_gl.DeleteFramebuffers(1, &g_shadow_fbo);
             g_shadow_fbo = 0u;
@@ -1277,6 +1445,7 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
         return;
     }
     sync_viewport_if_needed();
+    aware_hud2d_clear(&g_hud_buf);
     if (g_shadows_enabled) {
         g_gl_clear_color[0] = (float)r;
         g_gl_clear_color[1] = (float)g;
@@ -1367,6 +1536,7 @@ void aware_gfx3d_end_frame(void) {
         g_gl_recording = false;
         flush_gl_deferred_deletes();
     }
+    flush_gl_hud2d();
     SDL_GL_SwapWindow(g_gfx_window);
     if (!g_has_delta_stamp) {
         g_last_delta_ns = SDL_GetTicksNS();
@@ -2056,6 +2226,77 @@ void aware_gfx3d_draw_mesh_trs(
     m[15] = 1.0f;
 
     draw_mesh_with_mat4(handle, m);
+}
+
+/* === 2D Screen-Space HUD / Overlay Pass (w [Display]) === */
+
+static void get_gl_hud_size(float *out_w, float *out_h) {
+    int lw = 0;
+    int lh = 0;
+    if (g_gfx_window != NULL && SDL_GetWindowSize(g_gfx_window, &lw, &lh) && lw > 0 && lh > 0) {
+        *out_w = (float)lw;
+        *out_h = (float)lh;
+    } else {
+        *out_w = (g_fb_width > 0) ? (float)g_fb_width : 800.0f;
+        *out_h = (g_fb_height > 0) ? (float)g_fb_height : 600.0f;
+    }
+}
+
+void aware_gfx3d_draw_rect(
+    double x,
+    double y,
+    double w,
+    double h,
+    double r,
+    double g,
+    double b,
+    double a
+) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    float hud_w = 0.0f;
+    float hud_h = 0.0f;
+    get_gl_hud_size(&hud_w, &hud_h);
+    aware_hud2d_push_rect(&g_hud_buf, hud_w, hud_h, x, y, w, h, r, g, b, a);
+}
+
+void aware_gfx3d_draw_line(
+    double x1,
+    double y1,
+    double x2,
+    double y2,
+    double r,
+    double g,
+    double b,
+    double a
+) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    float hud_w = 0.0f;
+    float hud_h = 0.0f;
+    get_gl_hud_size(&hud_w, &hud_h);
+    aware_hud2d_push_line(&g_hud_buf, hud_w, hud_h, x1, y1, x2, y2, r, g, b, a);
+}
+
+void aware_gfx3d_draw_text(
+    AwareString text,
+    double x,
+    double y,
+    double scale,
+    double r,
+    double g,
+    double b,
+    double a
+) {
+    if (g_gfx_window == NULL || !g_gl_loaded) {
+        return;
+    }
+    float hud_w = 0.0f;
+    float hud_h = 0.0f;
+    get_gl_hud_size(&hud_w, &hud_h);
+    aware_hud2d_push_text(&g_hud_buf, hud_w, hud_h, text.ptr, text.len, x, y, scale, r, g, b, a);
 }
 
 AwareString aware_gfx3d_backend_name(void) {

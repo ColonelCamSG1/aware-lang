@@ -107,6 +107,38 @@ void aware_gfx3d_draw_mesh_trs(
     double sz
 );
 
+/* 2D Screen-Space HUD / Overlay Pass (w [Display]) */
+void aware_gfx3d_draw_rect(
+    double x,
+    double y,
+    double w,
+    double h,
+    double r,
+    double g,
+    double b,
+    double a
+);
+void aware_gfx3d_draw_line(
+    double x1,
+    double y1,
+    double x2,
+    double y2,
+    double r,
+    double g,
+    double b,
+    double a
+);
+void aware_gfx3d_draw_text(
+    AwareString text,
+    double x,
+    double y,
+    double scale,
+    double r,
+    double g,
+    double b,
+    double a
+);
+
 /* Backend Introspection (r [Display]) */
 AwareString aware_gfx3d_backend_name(void);
 AwareString aware_gfx3d_version_string(void);

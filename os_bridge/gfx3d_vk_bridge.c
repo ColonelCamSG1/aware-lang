@@ -14,6 +14,7 @@
  *     and clean swapchain resize + deterministic `vkDeviceWaitIdle` teardown
  */
 #include "gfx3d_vk_bridge.h"
+#include "gfx3d_hud2d.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -474,8 +475,58 @@ static VkBuffer g_vk_light_ubos[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
 static VkDeviceMemory g_vk_light_ubo_mems[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
 static void *g_vk_light_ubo_mapped[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
 static VkDescriptorSet g_vk_light_desc_sets[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+/* Precompiled SPIR-V 1.3 bytecode for 2D HUD overlay pass (vec2 NDC pos + vec4 RGBA color). */
+static const uint32_t k_aware_vk_hud_vert_spv[133] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x00000017u, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000000u,
+    0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00000005u,
+    0x00000006u, 0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u, 0x00040047u,
+    0x00000004u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x00000005u, 0x0000000bu,
+    0x00000000u, 0x00040047u, 0x00000006u, 0x0000001eu, 0x00000000u, 0x00020013u,
+    0x00000007u, 0x00030021u, 0x00000008u, 0x00000007u, 0x00030016u, 0x00000009u,
+    0x00000020u, 0x00040017u, 0x0000000au, 0x00000009u, 0x00000002u, 0x00040017u,
+    0x0000000bu, 0x00000009u, 0x00000004u, 0x00040020u, 0x0000000cu, 0x00000001u,
+    0x0000000au, 0x00040020u, 0x0000000du, 0x00000001u, 0x0000000bu, 0x00040020u,
+    0x0000000eu, 0x00000003u, 0x0000000bu, 0x0004002bu, 0x00000009u, 0x0000000fu,
+    0x00000000u, 0x0004002bu, 0x00000009u, 0x00000010u, 0x3f800000u, 0x0004003bu,
+    0x0000000cu, 0x00000003u, 0x00000001u, 0x0004003bu, 0x0000000du, 0x00000004u,
+    0x00000001u, 0x0004003bu, 0x0000000eu, 0x00000005u, 0x00000003u, 0x0004003bu,
+    0x0000000eu, 0x00000006u, 0x00000003u, 0x00050036u, 0x00000007u, 0x00000002u,
+    0x00000000u, 0x00000008u, 0x000200f8u, 0x00000011u, 0x0004003du, 0x0000000au,
+    0x00000012u, 0x00000003u, 0x00050051u, 0x00000009u, 0x00000013u, 0x00000012u,
+    0x00000000u, 0x00050051u, 0x00000009u, 0x00000014u, 0x00000012u, 0x00000001u,
+    0x00070050u, 0x0000000bu, 0x00000015u, 0x00000013u, 0x00000014u, 0x0000000fu,
+    0x00000010u, 0x0003003eu, 0x00000005u, 0x00000015u, 0x0004003du, 0x0000000bu,
+    0x00000016u, 0x00000004u, 0x0003003eu, 0x00000006u, 0x00000016u, 0x000100fdu,
+    0x00010038u
+};
+
+static const uint32_t k_aware_vk_hud_frag_spv[78] = {
+    0x07230203u, 0x00010300u, 0x00000000u, 0x0000000du, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u,
+    0x00000002u, 0x6e69616du, 0x00000000u, 0x00000003u, 0x00000004u, 0x00030010u,
+    0x00000002u, 0x00000007u, 0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u,
+    0x00040047u, 0x00000004u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000005u,
+    0x00030021u, 0x00000006u, 0x00000005u, 0x00030016u, 0x00000007u, 0x00000020u,
+    0x00040017u, 0x00000008u, 0x00000007u, 0x00000004u, 0x00040020u, 0x00000009u,
+    0x00000001u, 0x00000008u, 0x00040020u, 0x0000000au, 0x00000003u, 0x00000008u,
+    0x0004003bu, 0x00000009u, 0x00000003u, 0x00000001u, 0x0004003bu, 0x0000000au,
+    0x00000004u, 0x00000003u, 0x00050036u, 0x00000005u, 0x00000002u, 0x00000000u,
+    0x00000006u, 0x000200f8u, 0x0000000bu, 0x0004003du, 0x00000008u, 0x0000000cu,
+    0x00000003u, 0x0003003eu, 0x00000004u, 0x0000000cu, 0x000100fdu, 0x00010038u
+};
+
 static VkPipelineLayout g_vk_pipeline_layout = VK_NULL_HANDLE;
 static VkPipeline g_vk_pipeline = VK_NULL_HANDLE;
+static VkPipelineLayout g_vk_hud_pipeline_layout = VK_NULL_HANDLE;
+static VkPipeline g_vk_hud_pipeline = VK_NULL_HANDLE;
+static VkBuffer g_vk_hud_vbufs[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+static VkDeviceMemory g_vk_hud_vmems[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+static void *g_vk_hud_vmapped[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+static size_t g_vk_hud_vcaps[AWARE_VK_MAX_FRAMES_IN_FLIGHT];
+static AwareHud2dBuffer g_hud_buf = { NULL, 0u, 0u };
 static VkCommandPool g_vk_cmd_pool = VK_NULL_HANDLE;
 
 /* 2048x2048 directional shadow map resources */
@@ -2527,6 +2578,312 @@ static bool create_graphics_pipeline(void) {
     return true;
 }
 
+static bool create_hud2d_pipeline(void) {
+    VkShaderModuleCreateInfo vs_info;
+    memset(&vs_info, 0, sizeof(vs_info));
+    vs_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vs_info.codeSize = sizeof(k_aware_vk_hud_vert_spv);
+    vs_info.pCode = k_aware_vk_hud_vert_spv;
+
+    VkShaderModule vs_mod = VK_NULL_HANDLE;
+    VkResult vr = vkCreateShaderModule(g_vk_device, &vs_info, NULL, &vs_mod);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateShaderModule(hud2d_vert) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkShaderModuleCreateInfo fs_info;
+    memset(&fs_info, 0, sizeof(fs_info));
+    fs_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fs_info.codeSize = sizeof(k_aware_vk_hud_frag_spv);
+    fs_info.pCode = k_aware_vk_hud_frag_spv;
+
+    VkShaderModule fs_mod = VK_NULL_HANDLE;
+    vr = vkCreateShaderModule(g_vk_device, &fs_info, NULL, &fs_mod);
+    if (vr != VK_SUCCESS) {
+        vkDestroyShaderModule(g_vk_device, vs_mod, NULL);
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateShaderModule(hud2d_frag) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding;
+    binding.binding = 0u;
+    binding.stride = (uint32_t)sizeof(AwareHud2dVert);
+    binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+    VkVertexInputAttributeDescription attrs[2];
+    attrs[0].location = 0u;
+    attrs[0].binding = 0u;
+    attrs[0].format = VK_FORMAT_R32G32_SFLOAT;
+    attrs[0].offset = 0u;
+    attrs[1].location = 1u;
+    attrs[1].binding = 0u;
+    attrs[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    attrs[1].offset = (uint32_t)(2u * sizeof(float));
+
+    VkPipelineVertexInputStateCreateInfo vi_info;
+    memset(&vi_info, 0, sizeof(vi_info));
+    vi_info.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi_info.vertexBindingDescriptionCount = 1u;
+    vi_info.pVertexBindingDescriptions = &binding;
+    vi_info.vertexAttributeDescriptionCount = 2u;
+    vi_info.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ia_info;
+    memset(&ia_info, 0, sizeof(ia_info));
+    ia_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia_info.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ia_info.primitiveRestartEnable = VK_FALSE;
+
+    VkPipelineViewportStateCreateInfo vp_info;
+    memset(&vp_info, 0, sizeof(vp_info));
+    vp_info.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp_info.viewportCount = 1u;
+    vp_info.scissorCount = 1u;
+
+    VkPipelineRasterizationStateCreateInfo rs_info;
+    memset(&rs_info, 0, sizeof(rs_info));
+    rs_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs_info.depthClampEnable = VK_FALSE;
+    rs_info.rasterizerDiscardEnable = VK_FALSE;
+    rs_info.polygonMode = VK_POLYGON_MODE_FILL;
+    rs_info.lineWidth = 1.0f;
+    rs_info.cullMode = VK_CULL_MODE_NONE;
+    rs_info.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs_info.depthBiasEnable = VK_FALSE;
+
+    VkPipelineMultisampleStateCreateInfo ms_info;
+    memset(&ms_info, 0, sizeof(ms_info));
+    ms_info.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms_info.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms_info.sampleShadingEnable = VK_FALSE;
+
+    VkPipelineDepthStencilStateCreateInfo ds_info;
+    memset(&ds_info, 0, sizeof(ds_info));
+    ds_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds_info.depthTestEnable = VK_FALSE;
+    ds_info.depthWriteEnable = VK_FALSE;
+    ds_info.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    ds_info.depthBoundsTestEnable = VK_FALSE;
+    ds_info.stencilTestEnable = VK_FALSE;
+
+    VkPipelineColorBlendAttachmentState cb_att;
+    memset(&cb_att, 0, sizeof(cb_att));
+    cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    cb_att.blendEnable = VK_TRUE;
+    cb_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cb_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cb_att.colorBlendOp = VK_BLEND_OP_ADD;
+    cb_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cb_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cb_att.alphaBlendOp = VK_BLEND_OP_ADD;
+
+    VkPipelineColorBlendStateCreateInfo cb_info;
+    memset(&cb_info, 0, sizeof(cb_info));
+    cb_info.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb_info.logicOpEnable = VK_FALSE;
+    cb_info.attachmentCount = 1u;
+    cb_info.pAttachments = &cb_att;
+
+    VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn_info;
+    memset(&dyn_info, 0, sizeof(dyn_info));
+    dyn_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn_info.dynamicStateCount = 2u;
+    dyn_info.pDynamicStates = dyn_states;
+
+    VkPipelineLayoutCreateInfo pl_info;
+    memset(&pl_info, 0, sizeof(pl_info));
+    pl_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_info.setLayoutCount = 0u;
+    pl_info.pushConstantRangeCount = 0u;
+
+    vr = vkCreatePipelineLayout(g_vk_device, &pl_info, NULL, &g_vk_hud_pipeline_layout);
+    if (vr != VK_SUCCESS) {
+        vkDestroyShaderModule(g_vk_device, vs_mod, NULL);
+        vkDestroyShaderModule(g_vk_device, fs_mod, NULL);
+        return false;
+    }
+
+    VkGraphicsPipelineCreateInfo gp_info;
+    memset(&gp_info, 0, sizeof(gp_info));
+    gp_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_info.stageCount = 2u;
+    gp_info.pStages = stages;
+    gp_info.pVertexInputState = &vi_info;
+    gp_info.pInputAssemblyState = &ia_info;
+    gp_info.pViewportState = &vp_info;
+    gp_info.pRasterizationState = &rs_info;
+    gp_info.pMultisampleState = &ms_info;
+    gp_info.pDepthStencilState = &ds_info;
+    gp_info.pColorBlendState = &cb_info;
+    gp_info.pDynamicState = &dyn_info;
+    gp_info.layout = g_vk_hud_pipeline_layout;
+    gp_info.renderPass = g_vk_render_pass;
+    gp_info.subpass = 0u;
+
+    vr = vkCreateGraphicsPipelines(
+        g_vk_device,
+        VK_NULL_HANDLE,
+        1u,
+        &gp_info,
+        NULL,
+        &g_vk_hud_pipeline
+    );
+    vkDestroyShaderModule(g_vk_device, vs_mod, NULL);
+    vkDestroyShaderModule(g_vk_device, fs_mod, NULL);
+    if (vr != VK_SUCCESS) {
+        fprintf(
+            stderr,
+            "aware gfx3d_vk (%s:%d): vkCreateGraphicsPipelines(hud2d) failed (VkResult=%d)\n",
+            __FILE__,
+            __LINE__,
+            (int)vr
+        );
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_vk_hud_vbuf(uint32_t frame_idx, size_t need_verts) {
+    if (frame_idx >= AWARE_VK_MAX_FRAMES_IN_FLIGHT) {
+        return false;
+    }
+    if (need_verts <= g_vk_hud_vcaps[frame_idx] &&
+        g_vk_hud_vbufs[frame_idx] != VK_NULL_HANDLE &&
+        g_vk_hud_vmapped[frame_idx] != NULL) {
+        return true;
+    }
+
+    /* Frame fence for `frame_idx` was already waited on in `aware_gfx3d_begin_frame()`. */
+    if (g_vk_hud_vmapped[frame_idx] != NULL && g_vk_hud_vmems[frame_idx] != VK_NULL_HANDLE) {
+        vkUnmapMemory(g_vk_device, g_vk_hud_vmems[frame_idx]);
+        g_vk_hud_vmapped[frame_idx] = NULL;
+    }
+    if (g_vk_hud_vbufs[frame_idx] != VK_NULL_HANDLE) {
+        vkDestroyBuffer(g_vk_device, g_vk_hud_vbufs[frame_idx], NULL);
+        g_vk_hud_vbufs[frame_idx] = VK_NULL_HANDLE;
+    }
+    if (g_vk_hud_vmems[frame_idx] != VK_NULL_HANDLE) {
+        vkFreeMemory(g_vk_device, g_vk_hud_vmems[frame_idx], NULL);
+        g_vk_hud_vmems[frame_idx] = VK_NULL_HANDLE;
+    }
+    g_vk_hud_vcaps[frame_idx] = 0u;
+
+    size_t new_cap = 4096u;
+    while (new_cap < need_verts) {
+        new_cap *= 2u;
+    }
+    VkDeviceSize byte_size = (VkDeviceSize)(new_cap * sizeof(AwareHud2dVert));
+
+    VkBufferCreateInfo b_info;
+    memset(&b_info, 0, sizeof(b_info));
+    b_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    b_info.size = byte_size;
+    b_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (vkCreateBuffer(g_vk_device, &b_info, NULL, &g_vk_hud_vbufs[frame_idx]) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(g_vk_device, g_vk_hud_vbufs[frame_idx], &req);
+    uint32_t m_idx = find_memory_type(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    );
+    if (m_idx == UINT32_MAX) {
+        vkDestroyBuffer(g_vk_device, g_vk_hud_vbufs[frame_idx], NULL);
+        g_vk_hud_vbufs[frame_idx] = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkMemoryAllocateInfo a_info;
+    memset(&a_info, 0, sizeof(a_info));
+    a_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    a_info.allocationSize = req.size;
+    a_info.memoryTypeIndex = m_idx;
+
+    if (vkAllocateMemory(g_vk_device, &a_info, NULL, &g_vk_hud_vmems[frame_idx]) != VK_SUCCESS) {
+        vkDestroyBuffer(g_vk_device, g_vk_hud_vbufs[frame_idx], NULL);
+        g_vk_hud_vbufs[frame_idx] = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(g_vk_device, g_vk_hud_vbufs[frame_idx], g_vk_hud_vmems[frame_idx], 0u) != VK_SUCCESS) {
+        vkFreeMemory(g_vk_device, g_vk_hud_vmems[frame_idx], NULL);
+        vkDestroyBuffer(g_vk_device, g_vk_hud_vbufs[frame_idx], NULL);
+        g_vk_hud_vmems[frame_idx] = VK_NULL_HANDLE;
+        g_vk_hud_vbufs[frame_idx] = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkMapMemory(
+            g_vk_device,
+            g_vk_hud_vmems[frame_idx],
+            0u,
+            byte_size,
+            0u,
+            &g_vk_hud_vmapped[frame_idx]
+        ) != VK_SUCCESS || g_vk_hud_vmapped[frame_idx] == NULL) {
+        vkFreeMemory(g_vk_device, g_vk_hud_vmems[frame_idx], NULL);
+        vkDestroyBuffer(g_vk_device, g_vk_hud_vbufs[frame_idx], NULL);
+        g_vk_hud_vmems[frame_idx] = VK_NULL_HANDLE;
+        g_vk_hud_vbufs[frame_idx] = VK_NULL_HANDLE;
+        g_vk_hud_vmapped[frame_idx] = NULL;
+        return false;
+    }
+    g_vk_hud_vcaps[frame_idx] = new_cap;
+    return true;
+}
+
+static void flush_vk_hud2d(VkCommandBuffer cmd, uint32_t frame_idx) {
+    if (g_hud_buf.count == 0u || g_vk_hud_pipeline == VK_NULL_HANDLE) {
+        aware_hud2d_clear(&g_hud_buf);
+        return;
+    }
+    if (!ensure_vk_hud_vbuf(frame_idx, g_hud_buf.count)) {
+        aware_hud2d_clear(&g_hud_buf);
+        return;
+    }
+    memcpy(
+        g_vk_hud_vmapped[frame_idx],
+        g_hud_buf.verts,
+        g_hud_buf.count * sizeof(AwareHud2dVert)
+    );
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk_hud_pipeline);
+    VkDeviceSize voff = 0u;
+    vkCmdBindVertexBuffers(cmd, 0u, 1u, &g_vk_hud_vbufs[frame_idx], &voff);
+    vkCmdDraw(cmd, (uint32_t)g_hud_buf.count, 1u, 0u, 0u);
+    aware_hud2d_clear(&g_hud_buf);
+}
+
 static bool create_buffer_and_upload(
     VkDeviceSize size,
     VkBufferUsageFlags usage,
@@ -3229,6 +3586,10 @@ int64_t aware_gfx3d_open(AwareString title, int64_t width, int64_t height) {
         aware_gfx3d_close();
         return 0;
     }
+    if (!create_hud2d_pipeline()) {
+        aware_gfx3d_close();
+        return 0;
+    }
 
     VkCommandPoolCreateInfo cp_info;
     memset(&cp_info, 0, sizeof(cp_info));
@@ -3402,6 +3763,30 @@ void aware_gfx3d_close(void) {
             vkDestroyPipelineLayout(g_vk_device, g_vk_pipeline_layout, NULL);
             g_vk_pipeline_layout = VK_NULL_HANDLE;
         }
+        if (g_vk_hud_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(g_vk_device, g_vk_hud_pipeline, NULL);
+            g_vk_hud_pipeline = VK_NULL_HANDLE;
+        }
+        if (g_vk_hud_pipeline_layout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(g_vk_device, g_vk_hud_pipeline_layout, NULL);
+            g_vk_hud_pipeline_layout = VK_NULL_HANDLE;
+        }
+        for (uint32_t i = 0u; i < AWARE_VK_MAX_FRAMES_IN_FLIGHT; ++i) {
+            if (g_vk_hud_vmapped[i] != NULL && g_vk_hud_vmems[i] != VK_NULL_HANDLE) {
+                vkUnmapMemory(g_vk_device, g_vk_hud_vmems[i]);
+                g_vk_hud_vmapped[i] = NULL;
+            }
+            if (g_vk_hud_vbufs[i] != VK_NULL_HANDLE) {
+                vkDestroyBuffer(g_vk_device, g_vk_hud_vbufs[i], NULL);
+                g_vk_hud_vbufs[i] = VK_NULL_HANDLE;
+            }
+            if (g_vk_hud_vmems[i] != VK_NULL_HANDLE) {
+                vkFreeMemory(g_vk_device, g_vk_hud_vmems[i], NULL);
+                g_vk_hud_vmems[i] = VK_NULL_HANDLE;
+            }
+            g_vk_hud_vcaps[i] = 0u;
+        }
+        aware_hud2d_free(&g_hud_buf);
         if (g_vk_shadow_pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(g_vk_device, g_vk_shadow_pipeline, NULL);
             g_vk_shadow_pipeline = VK_NULL_HANDLE;
@@ -3524,6 +3909,7 @@ void aware_gfx3d_begin_frame(double r, double g, double b) {
             return;
         }
     }
+    aware_hud2d_clear(&g_hud_buf);
 
     VkFence fence = g_vk_in_flight[g_vk_cur_frame];
     vkWaitForFences(g_vk_device, 1u, &fence, VK_TRUE, UINT64_MAX);
@@ -3820,10 +4206,12 @@ void aware_gfx3d_end_frame(void) {
             vkCmdBindIndexBuffer(cmd, dc->ibuf, 0u, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, dc->index_count, 1u, 0u, 0, 0u);
         }
+        flush_vk_hud2d(cmd, g_vk_cur_frame);
         vkCmdEndRenderPass(cmd);
         g_vk_draw_cmd_count = 0u;
         g_vk_recording_shadow_frame = false;
     } else {
+        flush_vk_hud2d(cmd, g_vk_cur_frame);
         vkCmdEndRenderPass(cmd);
     }
     VkResult vr = vkEndCommandBuffer(cmd);
@@ -4566,6 +4954,81 @@ void aware_gfx3d_draw_mesh_trs(
     m[15] = 1.0f;
 
     draw_mesh_with_mat4(handle, m);
+}
+
+/* === 2D Screen-Space HUD / Overlay Pass (w [Display]) === */
+
+static void get_vk_hud_size(float *out_w, float *out_h) {
+    int lw = 0;
+    int lh = 0;
+    if (!g_vk_headless && g_vk_window != NULL &&
+        SDL_GetWindowSize(g_vk_window, &lw, &lh) && lw > 0 && lh > 0) {
+        *out_w = (float)lw;
+        *out_h = (float)lh;
+    } else if (g_vk_extent.width > 0u && g_vk_extent.height > 0u) {
+        *out_w = (float)g_vk_extent.width;
+        *out_h = (float)g_vk_extent.height;
+    } else {
+        *out_w = (g_fb_width > 0) ? (float)g_fb_width : 800.0f;
+        *out_h = (g_fb_height > 0) ? (float)g_fb_height : 600.0f;
+    }
+}
+
+void aware_gfx3d_draw_rect(
+    double x,
+    double y,
+    double w,
+    double h,
+    double r,
+    double g,
+    double b,
+    double a
+) {
+    if (!g_vk_initialized) {
+        return;
+    }
+    float hud_w = 0.0f;
+    float hud_h = 0.0f;
+    get_vk_hud_size(&hud_w, &hud_h);
+    aware_hud2d_push_rect(&g_hud_buf, hud_w, hud_h, x, y, w, h, r, g, b, a);
+}
+
+void aware_gfx3d_draw_line(
+    double x1,
+    double y1,
+    double x2,
+    double y2,
+    double r,
+    double g,
+    double b,
+    double a
+) {
+    if (!g_vk_initialized) {
+        return;
+    }
+    float hud_w = 0.0f;
+    float hud_h = 0.0f;
+    get_vk_hud_size(&hud_w, &hud_h);
+    aware_hud2d_push_line(&g_hud_buf, hud_w, hud_h, x1, y1, x2, y2, r, g, b, a);
+}
+
+void aware_gfx3d_draw_text(
+    AwareString text,
+    double x,
+    double y,
+    double scale,
+    double r,
+    double g,
+    double b,
+    double a
+) {
+    if (!g_vk_initialized) {
+        return;
+    }
+    float hud_w = 0.0f;
+    float hud_h = 0.0f;
+    get_vk_hud_size(&hud_w, &hud_h);
+    aware_hud2d_push_text(&g_hud_buf, hud_w, hud_h, text.ptr, text.len, x, y, scale, r, g, b, a);
 }
 
 AwareString aware_gfx3d_backend_name(void) {

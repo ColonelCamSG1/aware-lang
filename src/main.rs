@@ -29,6 +29,7 @@ const EMBED_GFX3D_GL_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_gl_bridge
 const EMBED_GFX3D_GL_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_gl_bridge.c");
 const EMBED_GFX3D_VK_BRIDGE_H: &str = include_str!("../os_bridge/gfx3d_vk_bridge.h");
 const EMBED_GFX3D_VK_BRIDGE_C: &str = include_str!("../os_bridge/gfx3d_vk_bridge.c");
+const EMBED_GFX3D_HUD2D_H: &str = include_str!("../os_bridge/gfx3d_hud2d.h");
 const EMBED_GFX3D_GLB_LOADER_H: &str = include_str!("../os_bridge/gfx3d_glb_loader.h");
 const EMBED_GFX3D_GLB_LOADER_C: &str = include_str!("../os_bridge/gfx3d_glb_loader.c");
 const EMBED_CGLTF_H: &str = include_str!("../os_bridge/cgltf.h");
@@ -271,6 +272,7 @@ fn scaffold_project(dir: &Path, force: bool) -> Result<ScaffoldReport, String> {
         ("os_bridge/gfx3d_gl_bridge.c", EMBED_GFX3D_GL_BRIDGE_C),
         ("os_bridge/gfx3d_vk_bridge.h", EMBED_GFX3D_VK_BRIDGE_H),
         ("os_bridge/gfx3d_vk_bridge.c", EMBED_GFX3D_VK_BRIDGE_C),
+        ("os_bridge/gfx3d_hud2d.h", EMBED_GFX3D_HUD2D_H),
         ("os_bridge/gfx3d_glb_loader.h", EMBED_GFX3D_GLB_LOADER_H),
         ("os_bridge/gfx3d_glb_loader.c", EMBED_GFX3D_GLB_LOADER_C),
         ("os_bridge/cgltf.h", EMBED_CGLTF_H),
@@ -909,8 +911,12 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
                     ),
                 };
                 let h_path = tmp_dir.join(h_name);
+                let hud_h_path = tmp_dir.join("gfx3d_hud2d.h");
                 let c_path = tmp_dir.join(bridge_file);
-                if let Err(err) = fs::write(&h_path, h_src).and_then(|_| fs::write(&c_path, c_src)) {
+                if let Err(err) = fs::write(&h_path, h_src)
+                    .and_then(|_| fs::write(&hud_h_path, EMBED_GFX3D_HUD2D_H))
+                    .and_then(|_| fs::write(&c_path, c_src))
+                {
                     let _ = fs::remove_dir_all(&tmp_dir);
                     eprintln!("awarec: failed to write embedded {bridge_file}: {err}");
                     return 1;
@@ -1092,7 +1098,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let report = scaffold_project(&dir, false).expect("scaffold_project should succeed");
-        assert_eq!(report.written.len(), 22);
+        assert_eq!(report.written.len(), 23);
         assert!(report.skipped.is_empty());
         assert!(report.win32_written > 0, "expected os_bridge/win32/ files to be scaffolded");
         assert_eq!(report.win32_skipped, 0);
@@ -1109,6 +1115,7 @@ mod tests {
             "os_bridge/gfx3d_gl_bridge.c",
             "os_bridge/gfx3d_vk_bridge.h",
             "os_bridge/gfx3d_vk_bridge.c",
+            "os_bridge/gfx3d_hud2d.h",
             "os_bridge/gfx3d_glb_loader.h",
             "os_bridge/gfx3d_glb_loader.c",
             "os_bridge/cgltf.h",
@@ -1133,12 +1140,12 @@ mod tests {
         fs::write(&main_path, custom_marker).unwrap();
         let second = scaffold_project(&dir, false).expect("second scaffold should succeed");
         assert!(second.written.is_empty());
-        assert_eq!(second.skipped.len(), 22);
+        assert_eq!(second.skipped.len(), 23);
         assert_eq!(fs::read_to_string(&main_path).unwrap(), custom_marker);
 
         // Verify --force overwrites existing files
         let forced = scaffold_project(&dir, true).expect("forced scaffold should succeed");
-        assert_eq!(forced.written.len(), 22);
+        assert_eq!(forced.written.len(), 23);
         assert!(forced.skipped.is_empty());
 
         // Parse and audit the scaffolded main.aware against the embedded bridge.lock

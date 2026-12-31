@@ -12793,6 +12793,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            dir.join("os_bridge/gfx3d_hud2d.h"),
+            include_str!("../os_bridge/gfx3d_hud2d.h"),
+        )
+        .unwrap();
+        fs::write(
             dir.join("os_bridge/gfx3d_glb_loader.h"),
             include_str!("../os_bridge/gfx3d_glb_loader.h"),
         )
@@ -12936,6 +12941,10 @@ mod tests {
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
                         gfx3d_texture_destroy(ct_mid);
+                        gfx3d_draw_rect(12.0, 12.0, 120.0, 18.0, 0.1, 0.8, 0.3, 0.85);
+                        gfx3d_draw_line(152.0, 120.0, 168.0, 120.0, 1.0, 1.0, 1.0, 0.9);
+                        gfx3d_draw_line(160.0, 112.0, 160.0, 128.0, 1.0, 1.0, 1.0, 0.9);
+                        gfx3d_draw_text("HP: 100\nAMMO: 24", 16.0, 36.0, 2.0, 1.0, 0.95, 0.8, 1.0);
                         gfx3d_end_frame();
                     }}
                     gfx3d_shadows_set_enabled(0);
@@ -13158,6 +13167,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            dir.join("os_bridge/gfx3d_hud2d.h"),
+            include_str!("../os_bridge/gfx3d_hud2d.h"),
+        )
+        .unwrap();
+        fs::write(
             dir.join("os_bridge/gfx3d_glb_loader.h"),
             include_str!("../os_bridge/gfx3d_glb_loader.h"),
         )
@@ -13303,6 +13317,10 @@ mod tests {
                         gfx3d_mesh_destroy(cm);
                         gfx3d_texture_destroy(ct);
                         gfx3d_texture_destroy(ct_mid);
+                        gfx3d_draw_rect(12.0, 12.0, 120.0, 18.0, 0.1, 0.8, 0.3, 0.85);
+                        gfx3d_draw_line(152.0, 120.0, 168.0, 120.0, 1.0, 1.0, 1.0, 0.9);
+                        gfx3d_draw_line(160.0, 112.0, 160.0, 128.0, 1.0, 1.0, 1.0, 0.9);
+                        gfx3d_draw_text("HP: 100\nAMMO: 24", 16.0, 36.0, 2.0, 1.0, 0.95, 0.8, 1.0);
                         gfx3d_end_frame();
                     }}
                     gfx3d_shadows_set_enabled(0);

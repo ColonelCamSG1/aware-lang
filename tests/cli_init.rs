@@ -30,6 +30,7 @@ fn cli_init_scaffolds_sdl3_project_and_compiles_main_out_of_the_box() {
         "os_bridge/gfx3d_gl_bridge.c",
         "os_bridge/gfx3d_vk_bridge.h",
         "os_bridge/gfx3d_vk_bridge.c",
+        "os_bridge/gfx3d_hud2d.h",
         "os_bridge/gfx3d_glb_loader.h",
         "os_bridge/gfx3d_glb_loader.c",
         "os_bridge/cgltf.h",
