@@ -8,6 +8,7 @@ file os_bridge/audio.aware sha256=de607a5795a7e1e48570ae095c01faa3608928e84c4d75
 file os_bridge/fs.aware sha256=f9120564e6b7e4522a3e99b68a2c41cbd4c31c228414877e7e572bd86ffd1945
 file os_bridge/gfx3d.aware sha256=e25b53cc9e0b8c13c4bf40f9e54e054b9cf6b1e1757f49ffdb3b0c1e9767d224
 file os_bridge/io.aware sha256=1768d2a28cebc058aaae8304ae693826fdca2bfd514c1435909f1c04113974f0
+file os_bridge/net.aware sha256=f8a9847eeeb411ede5eb2323de3625d90d3ba989650d91721576f94c3b063a6c
 file os_bridge/proc.aware sha256=d5110c61b20ba0b3766e40f837a3912ea22865b24e1a128f4227e94347917fd7
 file os_bridge/sdl3.aware sha256=77e450cedde1cc6f68275b7346ab8ac6b040a20406d64cdbb00290bb50196640
 
@@ -107,6 +108,16 @@ export input_mouse_x from os_bridge/sdl3.aware r=[Input] w=[]
 export input_mouse_y from os_bridge/sdl3.aware r=[Input] w=[]
 export input_poll from os_bridge/sdl3.aware r=[Input] w=[]
 export input_set_relative_mouse from os_bridge/sdl3.aware r=[] w=[Input]
+export net_broadcast from os_bridge/net.aware r=[] w=[Net]
+export net_client_create from os_bridge/net.aware r=[] w=[Net]
+export net_connect from os_bridge/net.aware r=[] w=[Net]
+export net_disconnect from os_bridge/net.aware r=[] w=[Net]
+export net_host_create from os_bridge/net.aware r=[] w=[Net]
+export net_host_destroy from os_bridge/net.aware r=[] w=[Net]
+export net_init from os_bridge/net.aware r=[] w=[Net]
+export net_poll from os_bridge/net.aware r=[] w=[Net]
+export net_send from os_bridge/net.aware r=[] w=[Net]
+export net_shutdown from os_bridge/net.aware r=[] w=[Net]
 export os_log from os_bridge/io.aware r=[] w=[OsConsole]
 export os_println from os_bridge/io.aware r=[] w=[OsConsole]
 export proc_exec from os_bridge/proc.aware r=[] w=[OsProc]

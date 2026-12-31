@@ -180,6 +180,7 @@ pub struct BuildOptions {
     pub extra_link_flags: Vec<String>,
     pub requires_sdl3: bool,
     pub requires_gfx3d: bool,
+    pub requires_net: bool,
     pub gfx3d_backend: Gfx3dBackend,
     pub sdl3_dll_path: Option<PathBuf>,
 }
@@ -350,6 +351,46 @@ pub fn program_uses_audio(
     for item in &program.items {
         if let Item::Fn(f) = item {
             if block_calls_any(&f.body, &audio_symbols) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a program requires the standalone UDP networking bridge (`os_bridge/net.aware`).
+pub fn program_uses_net(
+    program: &Program,
+    imported_files: &[String],
+    bridge_modules: &[(String, Program)],
+) -> bool {
+    if imported_files.iter().any(|p| p == "os_bridge/net.aware") {
+        return true;
+    }
+
+    let mut net_symbols: HashSet<String> = HashSet::new();
+    for (bpath, bprog) in bridge_modules {
+        if bpath == "os_bridge/net.aware" {
+            for item in &bprog.items {
+                match item {
+                    Item::Fn(f) => {
+                        net_symbols.insert(f.name.clone());
+                    }
+                    Item::ExternFn(e) => {
+                        net_symbols.insert(e.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if net_symbols.is_empty() {
+        return false;
+    }
+
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            if block_calls_any(&f.body, &net_symbols) {
                 return true;
             }
         }
@@ -628,6 +669,14 @@ pub fn compile_c_to_binary_with_options(
         && !post_flags.iter().any(|f| f == "-mwindows")
     {
         post_flags.push("-mwindows".to_string());
+    }
+    if options.requires_net
+        && target == TargetPlatform::WindowsX86_64
+        && !post_flags
+            .iter()
+            .any(|f| f == "-lws2_32" || f.eq_ignore_ascii_case("-lws2_32"))
+    {
+        post_flags.push("-lws2_32".to_string());
     }
 
     let needs_pthread = c_source.contains("AWARE_USES_PTHREAD");
@@ -11324,6 +11373,11 @@ mod tests {
             include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -11453,6 +11507,11 @@ mod tests {
             include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -11551,6 +11610,11 @@ mod tests {
         fs::write(
             dir.join("os_bridge/audio.aware"),
             include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
         )
         .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
@@ -11994,6 +12058,11 @@ mod tests {
             include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         let main_path = dir.join("main.aware");
@@ -12341,6 +12410,11 @@ mod tests {
         fs::write(
             dir.join("os_bridge/audio.aware"),
             include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
         )
         .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
@@ -12937,6 +13011,11 @@ mod tests {
             include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
         let fixture_path = dir.join("fixture.glb");
         fs::write(&fixture_path, build_test_glb_fixture()).unwrap();
@@ -13353,6 +13432,11 @@ mod tests {
             include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
         let fixture_path = dir.join("fixture.glb");
         fs::write(&fixture_path, build_test_glb_fixture()).unwrap();
@@ -13686,6 +13770,11 @@ mod tests {
             include_str!("../os_bridge/audio.aware"),
         )
         .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
+        )
+        .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();
 
         // 1. Production build without `mock`: verify zero `aware_mock_` indirection in C11.
@@ -13886,6 +13975,11 @@ mod tests {
         fs::write(
             dir.join("os_bridge/audio.aware"),
             include_str!("../os_bridge/audio.aware"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("os_bridge/net.aware"),
+            include_str!("../os_bridge/net.aware"),
         )
         .unwrap();
         fs::write(dir.join("bridge.lock"), include_str!("../bridge.lock")).unwrap();

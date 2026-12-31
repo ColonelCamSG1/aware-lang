@@ -300,6 +300,7 @@ pub fn is_internal_bridge_extern(name: &str) -> bool {
         || name.starts_with("aware_sdl_")
         || name.starts_with("aware_gfx3d_")
         || name.starts_with("aware_audio_")
+        || name.starts_with("aware_net_")
 }
 
 /// Returns true if `path` resides inside an `os_bridge/` directory (flat Zone 1 exports).

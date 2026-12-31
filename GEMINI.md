@@ -484,6 +484,17 @@ Backed by `os_bridge/audio_bridge.h` and `os_bridge/audio_bridge.c` over SDL3's 
 | **`r [OsFs] w [Audio]`** | `audio_load_wav(path: String) -> Int` | Loads a `.wav` file via `SDL_LoadWAV` and resamples to 48 kHz stereo float32; returns clip handle `>= 0` or `-1` on missing/invalid file. |
 | **`r [Audio]`** | `audio_is_playing(voice_handle: Int) -> Bool` | Queries whether the generation-matched voice handle is currently active. |
 
+### 4.2d Standalone Reliable/Unreliable UDP Networking Bridge (`os_bridge/net.aware`)
+Backed by `os_bridge/net_bridge.h` and `os_bridge/net_bridge.c` (self-contained C11 POSIX UDP sockets on Linux with zero external libraries; Winsock2 + auto-linked `-lws2_32` on Windows). Importing `"os_bridge/net.aware"` **automatically compiles `os_bridge/net_bridge.c`** with zero symbol collisions alongside `gfx3d.aware`, `sdl3.aware`, and `audio.aware`. Uses fixed-capacity host (16) and peer (64/host) tables, generation-tagged ABA-safe handles (`-1` on invalid/exhausted slots), up to 8 channels, bounded 1200-byte payloads with malformed/oversized packet rejection, and reliable ACK/retransmission with duplicate suppression:
+
+- **Event Constants & Struct:** `NET_EVENT_NONE = 0`, `NET_EVENT_CONNECT = 1`, `NET_EVENT_DISCONNECT = 2`, `NET_EVENT_RECEIVE = 3`, and value struct `NetEvent { kind: Int, peer_handle: Int, channel: Int, payload: String }`.
+
+| Contract | Bridge Functions | Description |
+| :--- | :--- | :--- |
+| **`w [Net]`** | `net_init() -> Bool`, `net_shutdown()` | Idempotent networking subsystem init/shutdown (closes and frees all open hosts on shutdown). |
+| **`w [Net]`** | `net_host_create(bind_ip, port, max_clients, channels) -> Int`, `net_client_create(channels) -> Int`, `net_connect(client_handle, address, port, channels) -> Int`, `net_disconnect(host_handle, peer_handle)`, `net_host_destroy(host_handle)` | Server/client UDP host creation, non-blocking connection initiation (returns peer handle `>= 0` or `-1`), graceful disconnect (`FIN`), and host teardown. |
+| **`w [Net]`** | `net_send(host_handle, peer_handle, channel, reliable, payload) -> Bool`, `net_broadcast(host_handle, channel, reliable, payload)`, `net_poll(host_handle, timeout_ms) -> NetEvent` | Reliable (ACK + retry + dedup) or unreliable per-channel messaging, server/host broadcast to all connected peers, and bounded-timeout event polling. |
+
 ### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.
 - **Mandatory `r [...] w [...]` Contracts (Contextual Keywords):** Every function outside `/os_bridge/` must explicitly declare both `r [...]` (components/resources read) and `w [...]` (components/resources written). `r` and `w` are **contextual keywords**: they are parsed as contract clauses only in function signatures, `extern fn` signatures, and `import` ceilings, and remain ordinary identifiers everywhere else (`struct Rgb { r: Int, g: Int, b: Int }`, `col.r`, `rect.w`, `let r = 10`, `let w = 640`, and function parameters):

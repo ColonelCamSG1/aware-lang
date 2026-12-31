@@ -1,0 +1,92 @@
+// Zone 1: Standalone reliable/unreliable multi-channel UDP networking OS bridge.
+// Backed by os_bridge/net_bridge.c (dependency-free C11 POSIX sockets on Linux,
+// Winsock2 + -lws2_32 on Windows). Zero symbol collisions with gfx3d, sdl3, or audio.
+
+// --- Event Kind Constants (returned in NetEvent.kind) ---
+const NET_EVENT_NONE: Int = 0;
+const NET_EVENT_CONNECT: Int = 1;
+const NET_EVENT_DISCONNECT: Int = 2;
+const NET_EVENT_RECEIVE: Int = 3;
+
+// --- Polled Network Event Value Struct ---
+struct NetEvent {
+    kind: Int,
+    peer_handle: Int,
+    channel: Int,
+    payload: String,
+}
+
+// --- Raw C-FFI bindings (implemented in os_bridge/net_bridge.c) ---
+extern fn aware_net_init() -> Bool r [] w [Net];
+extern fn aware_net_shutdown() -> Void r [] w [Net];
+extern fn aware_net_host_create(bind_ip: String, port: Int, max_clients: Int, channels: Int) -> Int r [] w [Net];
+extern fn aware_net_client_create(channels: Int) -> Int r [] w [Net];
+extern fn aware_net_connect(client_handle: Int, address: String, port: Int, channels: Int) -> Int r [] w [Net];
+extern fn aware_net_disconnect(host_handle: Int, peer_handle: Int) -> Void r [] w [Net];
+extern fn aware_net_host_destroy(host_handle: Int) -> Void r [] w [Net];
+extern fn aware_net_send(host_handle: Int, peer_handle: Int, channel: Int, reliable: Bool, payload: String) -> Bool r [] w [Net];
+extern fn aware_net_broadcast(host_handle: Int, channel: Int, reliable: Bool, payload: String) -> Void r [] w [Net];
+extern fn aware_net_poll(host_handle: Int, timeout_ms: Int) -> Int r [] w [Net];
+extern fn aware_net_event_peer() -> Int r [] w [Net];
+extern fn aware_net_event_channel() -> Int r [] w [Net];
+extern fn aware_net_event_payload() -> String r [] w [Net];
+
+// --- Lifecycle ---
+
+fn net_init() -> Bool r [] w [Net] {
+    let ok: Bool = aware_net_init();
+    return ok;
+}
+
+fn net_shutdown() -> Void r [] w [Net] {
+    aware_net_shutdown();
+}
+
+// --- Host & Connection Management ---
+
+fn net_host_create(bind_ip: String, port: Int, max_clients: Int, channels: Int) -> Int r [] w [Net] {
+    let handle: Int = aware_net_host_create(bind_ip, port, max_clients, channels);
+    return handle;
+}
+
+fn net_client_create(channels: Int) -> Int r [] w [Net] {
+    let handle: Int = aware_net_client_create(channels);
+    return handle;
+}
+
+fn net_connect(client_handle: Int, address: String, port: Int, channels: Int) -> Int r [] w [Net] {
+    let peer: Int = aware_net_connect(client_handle, address, port, channels);
+    return peer;
+}
+
+fn net_disconnect(host_handle: Int, peer_handle: Int) -> Void r [] w [Net] {
+    aware_net_disconnect(host_handle, peer_handle);
+}
+
+fn net_host_destroy(host_handle: Int) -> Void r [] w [Net] {
+    aware_net_host_destroy(host_handle);
+}
+
+// --- Messaging & Event Polling ---
+
+fn net_send(host_handle: Int, peer_handle: Int, channel: Int, reliable: Bool, payload: String) -> Bool r [] w [Net] {
+    let sent: Bool = aware_net_send(host_handle, peer_handle, channel, reliable, payload);
+    return sent;
+}
+
+fn net_broadcast(host_handle: Int, channel: Int, reliable: Bool, payload: String) -> Void r [] w [Net] {
+    aware_net_broadcast(host_handle, channel, reliable, payload);
+}
+
+fn net_poll(host_handle: Int, timeout_ms: Int) -> NetEvent r [] w [Net] {
+    let ev_kind: Int = aware_net_poll(host_handle, timeout_ms);
+    let peer: Int = aware_net_event_peer();
+    let ch: Int = aware_net_event_channel();
+    let data: String = aware_net_event_payload();
+    return NetEvent {
+        kind: ev_kind,
+        peer_handle: peer,
+        channel: ch,
+        payload: data,
+    };
+}
