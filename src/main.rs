@@ -13,9 +13,9 @@ use std::process;
 
 use audit::{audit_project_file_with_options, find_project_root_for, generate_bridge_lock};
 use codegen::{
-    compile_c_to_binary_with_options, configure_windows_sdl3_options, default_output_path,
-    generate_c_with_options, program_uses_audio, program_uses_gfx3d, program_uses_net,
-    program_uses_sdl3, BuildOptions, Gfx3dBackend, TargetPlatform,
+    collect_imported_extensions, compile_c_to_binary_with_options, configure_windows_sdl3_options,
+    default_output_path, generate_c_with_options, program_uses_audio, program_uses_gfx3d,
+    program_uses_net, program_uses_sdl3, BuildOptions, Gfx3dBackend, TargetPlatform,
 };
 use lexer::Lexer;
 use parser::{Item, Parser};
@@ -541,7 +541,7 @@ fn api_command(args: &[String]) {
         }
     }
 
-    let paths = match symbols::collect_aware_files(&raw_paths, false) {
+    let paths = match symbols::collect_aware_files_with_options(&raw_paths, false, true) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("awarec api: {err}");
@@ -597,13 +597,24 @@ fn rename_command(args: &[String]) {
     let new_name = &positionals[1];
     let raw_paths = &positionals[2..];
 
-    let paths = match symbols::collect_aware_files(raw_paths, false) {
+    let raw_collected = match symbols::collect_aware_files_with_options(raw_paths, false, false) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("awarec rename: {err}");
             process::exit(1);
         }
     };
+
+    // Never touch or rename files living inside `ext/`.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for p in raw_collected {
+        let abs = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let root = find_project_root_for(&abs);
+        if symbols::is_ext_path(&abs, root.as_deref()) {
+            continue;
+        }
+        paths.push(p);
+    }
 
     if paths.is_empty() {
         eprintln!("awarec rename: no '.aware' source files found");
@@ -1019,7 +1030,7 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
     let gfx3d_backend = cfg.gfx3d_backend;
     let gfx3d_explicit = cfg.gfx3d_explicit;
     let output_path = cfg.output_path.clone();
-    let extra_link_flags = cfg.extra_link_flags.clone();
+    let mut extra_link_flags = cfg.extra_link_flags.clone();
     let mut extra_include_dirs = cfg.extra_include_dirs.clone();
     let mut extra_c_sources = cfg.extra_c_sources.clone();
     let program_args = &cfg.program_args;
@@ -1418,6 +1429,38 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
         }
     }
 
+    let imported_extensions = match collect_imported_extensions(
+        audited.project_root.as_deref(),
+        &audited.imported_files,
+    ) {
+        Ok(exts) => exts,
+        Err(err) => {
+            eprintln!("awarec: {err}");
+            return 1;
+        }
+    };
+    for ext in &imported_extensions {
+        if !extra_include_dirs.contains(&ext.dir) {
+            extra_include_dirs.push(ext.dir.clone());
+        }
+        for c_src in &ext.c_sources {
+            if !extra_c_sources.contains(c_src) {
+                extra_c_sources.push(c_src.clone());
+            }
+        }
+        for lib in &ext.static_libs {
+            let lib_str = lib.to_string_lossy().into_owned();
+            if !extra_link_flags.contains(&lib_str) {
+                extra_link_flags.push(lib_str);
+            }
+        }
+        for flag in &ext.extra_flags {
+            if !extra_link_flags.contains(flag) {
+                extra_link_flags.push(flag.clone());
+            }
+        }
+    }
+
     let mut build_opts = BuildOptions {
         extra_c_sources,
         extra_include_dirs,
@@ -1462,6 +1505,17 @@ fn compile_single_file(path: &str, mode: CompileMode, cfg: &CompileConfig) -> i3
         let notice = format!(
             "awarec: auto-selected 3D backend {} (pass --gfx3d=vulkan for Vulkan 1.4)",
             gfx3d_backend.label()
+        );
+        if matches!(mode, CompileMode::Run | CompileMode::Test) {
+            eprintln!("{notice}");
+        } else {
+            println!("{notice}");
+        }
+    }
+    for ext in &imported_extensions {
+        let notice = format!(
+            "note: linking user extension ext/{} (unaudited native code)",
+            ext.name
         );
         if matches!(mode, CompileMode::Run | CompileMode::Test) {
             eprintln!("{notice}");
@@ -1570,6 +1624,7 @@ fn usage_text() -> &'static str {
         "  Importing \"os_bridge/sdl3.aware\" automatically compiles os_bridge/sdl3_bridge.c and links -lSDL3 (no manual --c-src or -lSDL3 flag needed).\n",
         "  Importing \"os_bridge/audio.aware\" automatically compiles os_bridge/audio_bridge.c and links -lSDL3 for 32-voice WAV mixing and looping tracks.\n",
         "  Importing \"os_bridge/net.aware\" automatically compiles os_bridge/net_bridge.c (POSIX UDP sockets on Linux; Winsock2 + -lws2_32 on Windows) for reliable/unreliable multi-channel networking.\n",
+        "  Importing \"ext/<name>/<name>.aware\" automatically compiles ext/<name>/*.c (with -I ext/<name>), links any ext/<name>/lib*.a or *.lib, and applies flags from ext/<name>/flags.txt.\n",
         "  Importing \"os_bridge/gfx3d.aware\" selects the 3D backend via --gfx3d=opengl (default: os_bridge/gfx3d_gl_bridge.c + -lGL/-lopengl32 + -lSDL3) or --gfx3d=vulkan (os_bridge/gfx3d_vk_bridge.c + -lvulkan/-lvulkan-1 + -lSDL3, with async staging uploads and deferred GPU resource retirement) with 11-float UV meshes, RGBA textures, ambient + directional + 8 point lights, automatic 2048x2048 3x3 PCF directional shadow mapping, cached/multi-primitive .glb loading (os_bridge/gfx3d_glb_loader.c), named KEY_* scancodes, and microsecond timing.\n",
         "  Using `parallel_for` automatically links -pthread on Linux (no manual linker flags needed)."
     )

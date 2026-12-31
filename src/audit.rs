@@ -152,9 +152,9 @@ impl BridgeLock {
                     ));
                 }
                 let path = normalize_rel_path(parts[0]);
-                if !is_under_os_bridge(&path) {
+                if !is_under_os_bridge(&path) && ext_name_from_aware_path(&path).is_none() {
                     return Err(format!(
-                        "bridge.lock:{line_no}: locked file '{path}' must live under 'os_bridge/'"
+                        "bridge.lock:{line_no}: locked file '{path}' must live under 'os_bridge/' or 'ext/<name>/<name>.aware'"
                     ));
                 }
                 let Some(hash) = parts[1].strip_prefix("sha256=") else {
@@ -195,7 +195,8 @@ impl BridgeLock {
 
     pub fn is_locked_file(&self, rel_path: &str) -> bool {
         let norm = normalize_rel_path(rel_path);
-        is_under_os_bridge(&norm) && self.files.iter().any(|f| f.path == norm)
+        (is_under_os_bridge(&norm) || ext_name_from_aware_path(&norm).is_some())
+            && self.files.iter().any(|f| f.path == norm)
     }
 
     pub fn exports_for_file(&self, rel_path: &str) -> Vec<String> {
@@ -225,9 +226,9 @@ fn parse_export_line(rest: &str, line_no: usize) -> Result<BridgeExport, String>
         ));
     };
     let source_file = normalize_rel_path(path_part.trim());
-    if !is_under_os_bridge(&source_file) {
+    if !is_under_os_bridge(&source_file) && ext_name_from_aware_path(&source_file).is_none() {
         return Err(format!(
-            "bridge.lock:{line_no}: export '{name}' file '{source_file}' must live under 'os_bridge/'"
+            "bridge.lock:{line_no}: export '{name}' file '{source_file}' must live under 'os_bridge/' or 'ext/<name>/<name>.aware'"
         ));
     }
 
@@ -308,6 +309,34 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
             aware_files.push((format!("os_bridge/{file_name}"), path));
         }
     }
+
+    // Also scan drop-in user extensions under `<project_dir>/ext/<name>/<name>.aware`.
+    let ext_root = project_dir.join("ext");
+    if ext_root.is_dir() {
+        let ext_entries = fs::read_dir(&ext_root).map_err(|err| {
+            format!(
+                "failed to read extensions directory '{}': {err}",
+                ext_root.display()
+            )
+        })?;
+        for entry in ext_entries {
+            let entry = entry.map_err(|err| format!("failed to read ext directory entry: {err}"))?;
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            let Some(ext_name) = sub.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_valid_module_prefix(ext_name) {
+                continue;
+            }
+            let aware_path = sub.join(format!("{ext_name}.aware"));
+            if aware_path.is_file() {
+                aware_files.push((format!("ext/{ext_name}/{ext_name}.aware"), aware_path));
+            }
+        }
+    }
     aware_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut locked_files = Vec::new();
@@ -332,56 +361,19 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
             sha256: digest,
         });
 
-        let mut fn_names_in_file: HashSet<String> = HashSet::new();
-        for item in &program.items {
-            if let Item::Fn(f) = item {
-                fn_names_in_file.insert(f.name.clone());
-                let (reads, writes) = if f.has_reads_clause || f.has_writes_clause {
-                    (f.reads.clone(), f.writes.clone())
-                } else if let Some(prev) = existing_exports.get(&f.name) {
-                    (prev.reads.clone(), prev.writes.clone())
-                } else {
-                    default_bridge_permissions(&f.name, f)
-                };
-                export_entries.push(BridgeExport {
-                    name: f.name.clone(),
-                    source_file: rel_path.clone(),
-                    reads,
-                    writes,
-                });
-            }
-        }
-        // Also export contract-annotated `extern fn` declarations that act as direct C-FFI entrypoints.
-        for item in &program.items {
-            if let Item::ExternFn(ext) = item {
-                if ext.has_reads_clause
-                    && ext.has_writes_clause
-                    && !fn_names_in_file.contains(&ext.name)
-                    && !ext.name.starts_with("aware_rt_")
-                    && !ext.name.starts_with("aware_sdl_")
-                    && !ext.name.starts_with("aware_gfx3d_")
-                    && !ext.name.starts_with("aware_audio_")
-                    && !ext.name.starts_with("aware_net_")
-                {
-                    export_entries.push(BridgeExport {
-                        name: ext.name.clone(),
-                        source_file: rel_path.clone(),
-                        reads: ext.reads.clone(),
-                        writes: ext.writes.clone(),
-                    });
-                }
-            }
-        }
+        let is_ext = ext_name_from_aware_path(&rel_path).is_some();
+        let file_exports = extract_boundary_exports(&rel_path, &program, is_ext, &existing_exports)?;
+        export_entries.extend(file_exports);
     }
 
     export_entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut content = String::new();
     content.push_str("# Aware OS Bridge Manifest (bridge.lock)\n");
-    content.push_str("# Generated by `awarec lock` — recompute with `awarec lock` after editing os_bridge/.\n");
+    content.push_str("# Generated by `awarec lock` — recompute with `awarec lock` after editing os_bridge/ or ext/.\n");
     content.push_str("# Format:\n");
-    content.push_str("#   file <os_bridge/path.aware> sha256=<64-hex-sha256>\n");
-    content.push_str("#   export <symbol> from <os_bridge/path.aware> r=[...] w=[...]\n\n");
+    content.push_str("#   file <os_bridge/path.aware | ext/<name>/<name>.aware> sha256=<64-hex-sha256>\n");
+    content.push_str("#   export <symbol> from <path> r=[...] w=[...]\n\n");
 
     for lf in &locked_files {
         content.push_str(&format!("file {} sha256={}\n", lf.path, lf.sha256));
@@ -403,6 +395,192 @@ pub fn generate_bridge_lock(project_dir: &Path) -> Result<BridgeLock, String> {
     fs::write(&lock_path, content)
         .map_err(|err| format!("failed to write '{}': {err}", lock_path.display()))?;
     Ok(lock)
+}
+
+fn collect_called_names_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                out.insert(name.clone());
+            }
+            collect_called_names_in_expr(callee, out);
+            for a in args {
+                collect_called_names_in_expr(a, out);
+            }
+        }
+        Expr::FieldAccess { object, .. } | Expr::Unary { operand: object, .. }
+        | Expr::Cast { expr: object, .. } | Expr::Alive { target: object, .. } => {
+            collect_called_names_in_expr(object, out);
+        }
+        Expr::Index { object, index, .. } => {
+            collect_called_names_in_expr(object, out);
+            collect_called_names_in_expr(index, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_called_names_in_expr(left, out);
+            collect_called_names_in_expr(right, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v, _) in fields {
+                collect_called_names_in_expr(v, out);
+            }
+        }
+        Expr::ArrayLit { elements, .. } => {
+            for e in elements {
+                collect_called_names_in_expr(e, out);
+            }
+        }
+        Expr::ArrayRepeat { value, .. } | Expr::StrFrom { value, .. } => {
+            collect_called_names_in_expr(value, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_called_names_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::Expr { expr: value, .. } => {
+            collect_called_names_in_expr(value, out);
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_called_names_in_expr(target, out);
+            collect_called_names_in_expr(value, out);
+        }
+        Stmt::IfAlive {
+            target,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_called_names_in_expr(target, out);
+            collect_called_names_in_block(then_branch, out);
+            collect_called_names_in_block(else_branch, out);
+        }
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_called_names_in_expr(condition, out);
+            collect_called_names_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => collect_called_names_in_block(b, out),
+                    ElseBranch::If(nested) => collect_called_names_in_stmt(nested, out),
+                }
+            }
+        }
+        Stmt::While { condition, body, .. } => {
+            collect_called_names_in_expr(condition, out);
+            collect_called_names_in_block(body, out);
+        }
+        Stmt::ForRange {
+            start, end, body, ..
+        }
+        | Stmt::ParallelFor {
+            start, end, body, ..
+        } => {
+            collect_called_names_in_expr(start, out);
+            collect_called_names_in_expr(end, out);
+            collect_called_names_in_block(body, out);
+        }
+        Stmt::Match { scrutinee, arms, .. } => {
+            collect_called_names_in_expr(scrutinee, out);
+            for arm in arms {
+                collect_called_names_in_block(&arm.body, out);
+            }
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_called_names_in_block(try_block, out);
+            if let Some(cb) = catch_block {
+                collect_called_names_in_block(cb, out);
+            }
+        }
+        Stmt::Brief { body, .. }
+        | Stmt::Loan { body, .. }
+        | Stmt::Mock { body, .. }
+        | Stmt::Forall { body, .. } => collect_called_names_in_block(body, out),
+        Stmt::Return { value: Some(v), .. } | Stmt::Fail { message: Some(v), .. } => {
+            collect_called_names_in_expr(v, out);
+        }
+        Stmt::Return { value: None, .. }
+        | Stmt::Fail { message: None, .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. } => {}
+    }
+}
+
+fn collect_called_names_in_block(block: &Block, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        collect_called_names_in_stmt(stmt, out);
+    }
+}
+
+fn extract_boundary_exports(
+    rel_path: &str,
+    program: &Program,
+    is_ext: bool,
+    existing_exports: &HashMap<String, BridgeExport>,
+) -> Result<Vec<BridgeExport>, String> {
+    let mut exports = Vec::new();
+    let mut fn_names_in_file: HashSet<String> = HashSet::new();
+    let mut called_by_wrappers: HashSet<String> = HashSet::new();
+
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            fn_names_in_file.insert(f.name.clone());
+            collect_called_names_in_block(&f.body, &mut called_by_wrappers);
+            if is_ext && (!f.has_reads_clause || !f.has_writes_clause) {
+                return Err(format!(
+                    "extension '{}' function '{}' must declare explicit r [...] w [...] effects",
+                    rel_path, f.name
+                ));
+            }
+            let (reads, writes) = if f.has_reads_clause || f.has_writes_clause {
+                (f.reads.clone(), f.writes.clone())
+            } else if let Some(prev) = existing_exports.get(&f.name) {
+                (prev.reads.clone(), prev.writes.clone())
+            } else {
+                default_bridge_permissions(&f.name, f)
+            };
+            exports.push(BridgeExport {
+                name: f.name.clone(),
+                source_file: rel_path.to_string(),
+                reads,
+                writes,
+            });
+        }
+    }
+
+    // Export unwrapped contract-annotated `extern fn`s (filtering internal raw bindings called by wrappers).
+    for item in &program.items {
+        if let Item::ExternFn(ext) = item {
+            if ext.has_reads_clause
+                && ext.has_writes_clause
+                && !fn_names_in_file.contains(&ext.name)
+                && !called_by_wrappers.contains(&ext.name)
+                && !ext.name.starts_with("aware_rt_")
+                && !ext.name.starts_with("aware_sdl_")
+                && !ext.name.starts_with("aware_gfx3d_")
+                && !ext.name.starts_with("aware_audio_")
+                && !ext.name.starts_with("aware_net_")
+            {
+                exports.push(BridgeExport {
+                    name: ext.name.clone(),
+                    source_file: rel_path.to_string(),
+                    reads: ext.reads.clone(),
+                    writes: ext.writes.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(exports)
 }
 
 fn default_bridge_permissions(name: &str, f: &FnDecl) -> (Vec<String>, Vec<String>) {
@@ -457,7 +635,7 @@ pub fn audit_project_file_with_options(
     let abs_source = normalize_abs_path(&resolve_abs_path(source_path));
     let project_root = find_project_root(&abs_source);
 
-    let (rel_source, bridge_lock, bridge_modules) = if let Some(ref root) = project_root {
+    let (rel_source, mut bridge_lock, mut bridge_modules) = if let Some(ref root) = project_root {
         let rel = abs_source
             .strip_prefix(root)
             .map(|p| normalize_rel_path(&p.to_string_lossy()))
@@ -584,23 +762,31 @@ pub fn audit_project_file_with_options(
         )
     };
 
-    // Enforce Rule 4 outward-import isolation on all locked /os_bridge/ modules.
+    // Enforce Rule 4 outward-import isolation on all locked /os_bridge/ and /ext/ modules.
     if let Some(ref root) = project_root {
         let mut bridge_import_errors = Vec::new();
         for (bpath, bprog) in &bridge_modules {
+            let b_is_ext = ext_name_from_aware_path(bpath).is_some();
             let b_abs = normalize_abs_path(&root.join(bpath));
             let b_dir = b_abs.parent().unwrap_or(root.as_path());
             for item in &bprog.items {
                 if let Item::Import(imp) = item {
                     let target_abs = normalize_abs_path(&b_dir.join(&imp.path));
                     let target_rel = display_rel_path(&target_abs, Some(root.as_path()));
-                    if !is_under_os_bridge(&target_rel) {
+                    let allowed_zone = if b_is_ext {
+                        is_under_os_bridge(&target_rel)
+                            || ext_name_from_aware_path(&target_rel).is_some()
+                    } else {
+                        is_under_os_bridge(&target_rel)
+                    };
+                    if !allowed_zone {
+                        let zone_label = if b_is_ext { "extension" } else { "/os_bridge/" };
                         bridge_import_errors.push(AuditError {
                             rule: AuditRule::OsBridge,
                             file: bpath.clone(),
                             span: Some(imp.span),
                             message: format!(
-                                "/os_bridge/ file '{bpath}' cannot import '{}' outside /os_bridge/ (inward-only rule)",
+                                "{zone_label} file '{bpath}' cannot import '{}' outside boundary (inward-only rule)",
                                 imp.path
                             ),
                             help: None,
@@ -614,7 +800,7 @@ pub fn audit_project_file_with_options(
                             file: bpath.clone(),
                             span: Some(imp.span),
                             message: format!(
-                                "/os_bridge/ file '{bpath}' cannot import unlocked bridge file '{}'",
+                                "boundary file '{bpath}' cannot import unlocked bridge file '{}'",
                                 imp.path
                             ),
                             help: Some(
@@ -640,6 +826,7 @@ pub fn audit_project_file_with_options(
         load_order: Vec::new(),
         next_mod_id: 1,
         imported_files: Vec::new(),
+        dropin_ext_modules: Vec::new(),
         errors: Vec::new(),
     };
     loader.discover_file(&abs_source, program, true);
@@ -650,6 +837,22 @@ pub fn audit_project_file_with_options(
     let (merged_items, imported_fn_meta, std_struct_names) = loader.rewrite_and_merge();
     if !loader.errors.is_empty() {
         return Err(loader.errors);
+    }
+    let imported_files = loader.imported_files;
+    let dropin_ext_modules = loader.dropin_ext_modules;
+
+    // Merge any drop-in `ext/<name>/<name>.aware` modules not yet listed in bridge.lock
+    // into `bridge_modules` and the effective `BridgeLock` so Stage 3 enforces their r/w contracts.
+    if !dropin_ext_modules.is_empty() {
+        let eff_lock = bridge_lock.get_or_insert_with(BridgeLock::default);
+        for (ext_rel, ext_prog, ext_exports) in dropin_ext_modules {
+            if !bridge_modules.iter().any(|(p, _)| p == &ext_rel) {
+                bridge_modules.push((ext_rel.clone(), ext_prog));
+            }
+            for exp in ext_exports {
+                eff_lock.exports.entry(exp.name.clone()).or_insert(exp);
+            }
+        }
     }
 
     let mut merged_program = Program {
@@ -691,7 +894,7 @@ pub fn audit_project_file_with_options(
     Ok(AuditedProject {
         merged_program,
         bridge_modules,
-        imported_files: loader.imported_files,
+        imported_files,
         fn_source_files,
         warnings,
         project_root,
@@ -741,6 +944,7 @@ struct ModuleLoader<'a> {
     load_order: Vec<PathBuf>,
     next_mod_id: usize,
     imported_files: Vec<String>,
+    dropin_ext_modules: Vec<(String, Program, Vec<BridgeExport>)>,
     errors: Vec<AuditError>,
 }
 
@@ -795,13 +999,16 @@ impl<'a> ModuleLoader<'a> {
             let norm_imp = normalize_rel_path(&imp.path);
             let rel_candidate = normalize_abs_path(&current_dir.join(&imp.path));
             let target_abs = if !rel_candidate.is_file()
-                && (is_under_os_bridge(&norm_imp) || is_under_std(&norm_imp))
+                && (is_under_os_bridge(&norm_imp)
+                    || is_under_std(&norm_imp)
+                    || is_under_ext(&norm_imp))
             {
                 if let Some(root) = self.project_root {
                     let root_candidate = normalize_abs_path(&root.join(&imp.path));
                     let root_rel = display_rel_path(&root_candidate, self.project_root);
                     if root_candidate.is_file()
-                        || (is_under_os_bridge(&norm_imp)
+                        || ((is_under_os_bridge(&norm_imp)
+                            || ext_name_from_aware_path(&norm_imp).is_some())
                             && self
                                 .bridge_lock
                                 .is_some_and(|lock| lock.is_locked_file(&root_rel)))
@@ -818,8 +1025,9 @@ impl<'a> ModuleLoader<'a> {
             };
             let target_rel = display_rel_path(&target_abs, self.project_root);
             let target_in_bridge = is_under_os_bridge(&target_rel);
+            let target_is_ext = ext_name_from_aware_path(&target_rel).is_some();
 
-            // Rule 4: Two-Zone OS Bridge import isolation.
+            // Rule 4: Two-Zone OS Bridge import isolation (`os_bridge/` stays strictly isolated from core and `ext/`).
             if current_in_bridge && !target_in_bridge {
                 self.errors.push(AuditError {
                     rule: AuditRule::OsBridge,
@@ -858,6 +1066,119 @@ impl<'a> ModuleLoader<'a> {
                     if !self.imported_files.contains(&target_rel) {
                         self.imported_files.push(target_rel);
                     }
+                }
+                continue;
+            }
+
+            // Explicit user extension boundary (`ext/<name>/<name>.aware`):
+            // verified via `bridge.lock` when pinned, or loaded drop-in with explicit r/w contracts.
+            if target_is_ext {
+                let already_locked = self
+                    .bridge_lock
+                    .is_some_and(|lock| lock.is_locked_file(&target_rel));
+                if !already_locked
+                    && !self
+                        .dropin_ext_modules
+                        .iter()
+                        .any(|(p, _, _)| p == &target_rel)
+                {
+                    let src = match fs::read_to_string(&target_abs) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.errors.push(AuditError {
+                                rule: AuditRule::OsBridge,
+                                file: current_rel.clone(),
+                                span: Some(imp.span),
+                                message: format!(
+                                    "failed to load user extension '{}': {err}",
+                                    imp.path
+                                ),
+                                help: Some(format!(
+                                    "ensure '{target_rel}' exists under ext/<name>/<name>.aware"
+                                )),
+                            });
+                            continue;
+                        }
+                    };
+                    let tokens = match Lexer::new(&src).tokenize() {
+                        Ok(t) => t,
+                        Err(err) => {
+                            self.errors.push(AuditError {
+                                rule: AuditRule::TypeSafety,
+                                file: target_rel.clone(),
+                                span: Some(err.span),
+                                message: format!("failed to lex extension: {}", err.message),
+                                help: None,
+                            });
+                            continue;
+                        }
+                    };
+                    let ext_prog = match Parser::new(tokens).parse_program() {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.errors.push(AuditError {
+                                rule: AuditRule::TypeSafety,
+                                file: target_rel.clone(),
+                                span: Some(err.span),
+                                message: format!("failed to parse extension: {}", err.message),
+                                help: None,
+                            });
+                            continue;
+                        }
+                    };
+                    // Enforce inward-only imports on drop-in extensions.
+                    let ext_dir = target_abs.parent().unwrap_or(Path::new("."));
+                    let mut bad_imp = false;
+                    for eitem in &ext_prog.items {
+                        if let Item::Import(eimp) = eitem {
+                            let child_abs = normalize_abs_path(&ext_dir.join(&eimp.path));
+                            let child_rel = display_rel_path(&child_abs, self.project_root);
+                            if !is_under_os_bridge(&child_rel)
+                                && ext_name_from_aware_path(&child_rel).is_none()
+                            {
+                                self.errors.push(AuditError {
+                                    rule: AuditRule::OsBridge,
+                                    file: target_rel.clone(),
+                                    span: Some(eimp.span),
+                                    message: format!(
+                                        "extension file '{target_rel}' cannot import '{}' outside boundary (inward-only rule)",
+                                        eimp.path
+                                    ),
+                                    help: None,
+                                });
+                                bad_imp = true;
+                            }
+                        }
+                    }
+                    if bad_imp {
+                        continue;
+                    }
+                    let empty_existing = HashMap::new();
+                    match extract_boundary_exports(&target_rel, &ext_prog, true, &empty_existing) {
+                        Ok(exports) => {
+                            self.dropin_ext_modules.push((
+                                target_rel.clone(),
+                                ext_prog,
+                                exports,
+                            ));
+                        }
+                        Err(msg) => {
+                            self.errors.push(AuditError {
+                                rule: AuditRule::ReadsWritesContract,
+                                file: target_rel.clone(),
+                                span: Some(imp.span),
+                                message: msg,
+                                help: Some(
+                                    "declare explicit `r [...] w [...]` clauses on every `fn` inside ext/<name>/<name>.aware"
+                                        .to_string(),
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if !self.imported_files.contains(&target_rel) {
+                    self.imported_files.push(target_rel);
                 }
                 continue;
             }
@@ -1065,10 +1386,15 @@ impl<'a> ModuleLoader<'a> {
         for m in self.modules.values() {
             global_comps.extend(m.own_comps.iter().cloned());
         }
-        let bridge_exports: HashSet<String> = self
+        let mut bridge_exports: HashSet<String> = self
             .bridge_lock
             .map(|l| l.exports.keys().cloned().collect())
             .unwrap_or_default();
+        for (_, _, exts) in &self.dropin_ext_modules {
+            for e in exts {
+                bridge_exports.insert(e.name.clone());
+            }
+        }
 
         let order = self.load_order.clone();
         for mod_path in order {
@@ -2038,6 +2364,30 @@ fn is_under_std(norm_path: &str) -> bool {
     norm_path.starts_with("std/") && !norm_path.split('/').any(|seg| seg == "..")
 }
 
+fn is_under_ext(norm_path: &str) -> bool {
+    norm_path.starts_with("ext/") && !norm_path.split('/').any(|seg| seg == "..")
+}
+
+/// If `norm_path` matches the strict drop-in extension convention `ext/<name>/<name>.aware`,
+/// returns `Some("<name>")`. Rejects traversal segments and non-matching filenames.
+pub fn ext_name_from_aware_path(norm_path: &str) -> Option<&str> {
+    let trimmed = norm_path.trim_start_matches("./");
+    let mut parts = trimmed.split('/');
+    if parts.next()? != "ext" {
+        return None;
+    }
+    let name = parts.next()?;
+    let file = parts.next()?;
+    if parts.next().is_some() || !is_valid_module_prefix(name) {
+        return None;
+    }
+    if file.strip_suffix(".aware") == Some(name) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
 // ============================================================================
 // Core Stage 3 Auditor
 // ============================================================================
@@ -2107,7 +2457,8 @@ impl<'a> Auditor<'a> {
     ) -> Self {
         let is_approved_bridge_file = bridge_lock
             .map(|lock| lock.is_locked_file(&source_path))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || ext_name_from_aware_path(&source_path).is_some();
 
         let mut components = HashSet::new();
         let mut lease_components = HashSet::new();
@@ -3113,6 +3464,9 @@ impl<'a> Auditor<'a> {
         if self.is_approved_bridge_file {
             if let Some(lock) = self.bridge_lock {
                 roots = lock.exports_for_file(&self.source_path);
+            }
+            if roots.is_empty() && ext_name_from_aware_path(&self.source_path).is_some() {
+                roots = self.fn_decls.keys().cloned().collect();
             }
         } else if self.fn_decls.contains_key("main") {
             roots.push("main".to_string());

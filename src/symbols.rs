@@ -314,6 +314,31 @@ pub fn is_bridge_path(path: &Path, project_root: Option<&Path>) -> bool {
     norm.starts_with("os_bridge/") || norm.contains("/os_bridge/")
 }
 
+/// Returns true if `path` resides inside an `ext/` user extension directory.
+pub fn is_ext_path(path: &Path, project_root: Option<&Path>) -> bool {
+    let rel = if let Some(root) = project_root {
+        path.strip_prefix(root).unwrap_or(path)
+    } else {
+        path
+    };
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    norm.starts_with("ext/") || norm.contains("/ext/")
+}
+
+/// Returns true if `path` is a flat-exported boundary module (`os_bridge/` or `ext/<name>/<name>.aware`).
+pub fn is_flat_boundary_path(path: &Path, project_root: Option<&Path>) -> bool {
+    if is_bridge_path(path, project_root) {
+        return true;
+    }
+    let rel = if let Some(root) = project_root {
+        path.strip_prefix(root).unwrap_or(path)
+    } else {
+        path
+    };
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    crate::audit::ext_name_from_aware_path(&norm).is_some()
+}
+
 fn path_module_stem(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -330,8 +355,10 @@ fn is_std_or_bridge_path(path: &Path, project_root: Option<&Path>) -> bool {
     let norm = rel.to_string_lossy().replace('\\', "/");
     norm.starts_with("std/")
         || norm.starts_with("os_bridge/")
+        || norm.starts_with("ext/")
         || norm.contains("/std/")
         || norm.contains("/os_bridge/")
+        || norm.contains("/ext/")
 }
 
 fn resolve_import_path(
@@ -1414,12 +1441,27 @@ impl FileIndex {
             .find(|r| r.span.start <= byte_offset && byte_offset <= r.span.end)
     }
 
+    /// Returns true if `func` is an internal raw C-FFI extern binding that should be hidden
+    /// from public API dumps and LSP suggestions (built-in `aware_*` prefixes or any `extern fn`
+    /// wrapped/called by a `fn` in the same bridge/extension file).
+    pub fn is_hidden_internal_extern(&self, func: &FnSig) -> bool {
+        if !func.is_extern {
+            return false;
+        }
+        if is_internal_bridge_extern(&func.name) {
+            return true;
+        }
+        self.refs
+            .iter()
+            .any(|r| !r.is_decl && r.module_qualifier.is_none() && r.name == func.name)
+    }
+
     /// Formats a compact hover signature for a top-level declaration in this file matching `name`.
     pub fn format_top_level_signature(&self, name: &str) -> Option<String> {
         if let Some(f) = self
             .functions
             .iter()
-            .find(|f| f.name == name && !(f.is_extern && is_internal_bridge_extern(&f.name)))
+            .find(|f| f.name == name && !self.is_hidden_internal_extern(f))
         {
             return Some(f.format_compact());
         }
@@ -1527,10 +1569,24 @@ pub fn collect_aware_files(
     raw_paths: &[String],
     include_std_and_bridge_by_default: bool,
 ) -> Result<Vec<PathBuf>, String> {
+    collect_aware_files_with_options(raw_paths, include_std_and_bridge_by_default, false)
+}
+
+/// Collects `.aware` files with explicit control over whether `ext/` is included during directory scans.
+pub fn collect_aware_files_with_options(
+    raw_paths: &[String],
+    include_std_and_bridge_by_default: bool,
+    include_ext_by_default: bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     if raw_paths.is_empty() {
         let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
-        collect_dir_recursive(&cwd, include_std_and_bridge_by_default, &mut out)?;
+        collect_dir_recursive(
+            &cwd,
+            include_std_and_bridge_by_default,
+            include_ext_by_default,
+            &mut out,
+        )?;
         out.sort();
         return Ok(out);
     }
@@ -1540,7 +1596,7 @@ pub fn collect_aware_files(
         if p.is_file() {
             out.push(p);
         } else if p.is_dir() {
-            collect_dir_recursive(&p, true, &mut out)?;
+            collect_dir_recursive(&p, true, include_ext_by_default || raw != ".", &mut out)?;
         } else {
             return Err(format!("path '{}' does not exist", raw));
         }
@@ -1553,6 +1609,7 @@ pub fn collect_aware_files(
 fn collect_dir_recursive(
     dir: &Path,
     include_std_and_bridge: bool,
+    include_ext: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir)
@@ -1570,7 +1627,10 @@ fn collect_dir_recursive(
             if !include_std_and_bridge && (name == "std" || name == "os_bridge") {
                 continue;
             }
-            collect_dir_recursive(&path, include_std_and_bridge, out)?;
+            if !include_ext && name == "ext" {
+                continue;
+            }
+            collect_dir_recursive(&path, include_std_and_bridge, include_ext, out)?;
         } else if path.is_file() && name.ends_with(".aware") {
             out.push(path);
         }
@@ -1727,12 +1787,12 @@ impl WorkspaceIndex {
         } else if sym_ref.kind == SymbolKind::Field {
             self.lookup_field_signature(doc, sym_ref)
         } else {
-            // Check current document first, then flat-exported Zone 1 `os_bridge/` imports.
+            // Check current document first, then flat-exported `os_bridge/` and `ext/` imports.
             doc.format_top_level_signature(&sym_ref.name).or_else(|| {
                 let root = find_project_root_for(&doc.abs_path);
                 for imp in &doc.imports {
                     if let Some(target_abs) = &imp.resolved_path {
-                        if is_bridge_path(target_abs, root.as_deref()) {
+                        if is_flat_boundary_path(target_abs, root.as_deref()) {
                             if let Some(tf) = self.find_file(target_abs) {
                                 if let Some(sig) = tf.format_top_level_signature(&sym_ref.name) {
                                     return Some(sig);
@@ -1815,7 +1875,7 @@ impl WorkspaceIndex {
                 let _ = writeln!(out, "{}", e.format_compact());
             }
             for func in &f.functions {
-                if func.is_extern && is_internal_bridge_extern(&func.name) {
+                if f.is_hidden_internal_extern(func) {
                     continue;
                 }
                 let _ = writeln!(out, "{}", func.format_compact());
@@ -1925,7 +1985,7 @@ impl WorkspaceIndex {
                 ));
             }
             for func in &f.functions {
-                if func.is_extern && is_internal_bridge_extern(&func.name) {
+                if f.is_hidden_internal_extern(func) {
                     continue;
                 }
                 let (l, col, el, ecol) =

@@ -18,7 +18,7 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
   - `awarec lsp` — starts a stdio JSON-RPC 2.0 Language Server (`Content-Length` framing, full sync `textDocumentSync: 1`, `initialize`/`initialized`/`shutdown`/`exit`, `textDocument/didOpen`/`didChange`/`didSave`/`didClose`) publishing live Stage 1–3 `textDocument/publishDiagnostics` plus `textDocument/hover`, `textDocument/completion` (trigger characters `.` and `:`), and `textDocument/rename` backed by `src/symbols.rs` (with `stdout` strictly reserved for LSP frames).
   - `awarec <file.aware> [options...]` — direct compilation syntax (equivalent to `awarec build <file.aware> [options...]`).
   - `awarec init [dir] [--force]` — scaffolds a complete project (`os_bridge/`, `std/`, `bridge.lock`, `GEMINI.md`, starter `main.aware`, `.gitignore`).
-  - `awarec lock [dir]` — regenerates `bridge.lock` with SHA-256 checksums and verified `r`/`w` exports for `os_bridge/*.aware`.
+  - `awarec lock [dir]` — regenerates `bridge.lock` with SHA-256 checksums and verified `r`/`w` exports for `os_bridge/*.aware` and `ext/<name>/<name>.aware`.
 - **Target Platforms:** `x86_64` Linux (`--target linux`, default) and `x86_64` Windows (`--target windows`)
 - **Backend Strategy:** C code generation (emitting deterministic portable C11) compiled and linked into a native ELF or Windows PE32+ binary via `gcc`/`clang` or `x86_64-w64-mingw32-gcc`.
 
@@ -494,6 +494,23 @@ Backed by `os_bridge/net_bridge.h` and `os_bridge/net_bridge.c` (self-contained 
 | **`w [Net]`** | `net_init() -> Bool`, `net_shutdown()` | Idempotent networking subsystem init/shutdown (closes and frees all open hosts on shutdown). |
 | **`w [Net]`** | `net_host_create(bind_ip, port, max_clients, channels) -> Int`, `net_client_create(channels) -> Int`, `net_connect(client_handle, address, port, channels) -> Int`, `net_disconnect(host_handle, peer_handle)`, `net_host_destroy(host_handle)` | Server/client UDP host creation, non-blocking connection initiation (returns peer handle `>= 0` or `-1`), graceful disconnect (`FIN`), and host teardown. |
 | **`w [Net]`** | `net_send(host_handle, peer_handle, channel, reliable, payload) -> Bool`, `net_broadcast(host_handle, channel, reliable, payload)`, `net_poll(host_handle, timeout_ms) -> NetEvent` | Reliable (ACK + retry + dedup) or unreliable per-channel messaging, server/host broadcast to all connected peers, and bounded-timeout event polling. |
+
+### 4.2e Drop-in Native Extensions (`ext/<name>/`)
+User-supplied native C/Zig/Rust/C++ extensions live in self-contained mod folders under `ext/<name>/`, kept strictly separate from built-in Zone 1 `os_bridge/` modules:
+
+```text
+ext/
+  greeter/
+    greeter.aware   # Aware-visible fn signatures with explicit r [...] w [...] + internal extern bindings
+    greeter.c       # Auto-compiled with -I ext/greeter on Linux & Windows MinGW
+    greeter.h       # Optional C header (use AwareString { const char *ptr; size_t len; } for String)
+    libgreeter.a    # Optional prebuilt static library (lib*.a or *.lib), auto-linked if present
+    flags.txt       # Optional extra compiler/linker flags (blank lines and # comments ignored)
+```
+
+- **Explicit Boundary & Audit Rules:** Only `ext/<name>/<name>.aware` may declare `extern fn` bindings outside `os_bridge/`; every `fn` inside `ext/<name>/<name>.aware` must declare explicit `r [...] w [...]` effects, and regular Aware code remains under all 6 AI-Audit rules. `os_bridge/` modules stay strictly isolated and cannot import `ext/`.
+- **Auto-Compile & Link:** Importing `"ext/<name>/<name>.aware"` automatically compiles `ext/<name>/*.c` (with `-I ext/<name>`), links any `ext/<name>/lib*.a` or `*.lib`, applies `ext/<name>/flags.txt`, and prints `note: linking user extension ext/<name> (unaudited native code)`.
+- **Locking & Tooling:** `awarec lock` records `ext/<name>/<name>.aware` SHA-256 hashes and `r`/`w` exports in `bridge.lock`. `awarec api` and `awarec lsp` expose its Aware-visible signatures (filtering raw internal `extern fn` bindings), while `awarec rename` never touches `ext/` files.
 
 ### 4.3 Core / `/game/` Zone
 - **No Raw Externs:** `extern` declarations are strictly prohibited outside `/os_bridge/`.

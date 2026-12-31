@@ -398,6 +398,114 @@ pub fn program_uses_net(
     false
 }
 
+/// Discovered native assets for an imported drop-in user extension (`ext/<name>/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserExtensionSpec {
+    pub name: String,
+    pub dir: PathBuf,
+    pub c_sources: Vec<PathBuf>,
+    pub static_libs: Vec<PathBuf>,
+    pub extra_flags: Vec<String>,
+}
+
+/// Parses an extension's optional `flags.txt`, stripping `#` comments and blank lines.
+pub fn parse_ext_flags_txt(content: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    for raw_line in content.lines() {
+        let stripped = raw_line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        for tok in stripped.split_whitespace() {
+            flags.push(tok.to_string());
+        }
+    }
+    flags
+}
+
+/// Inspects `imported_files` for any `ext/<name>/<name>.aware` user extensions and collects
+/// their C11 sources (`*.c`), optional prebuilt static libraries (`lib*.a`, `*.lib`),
+/// and optional `flags.txt` arguments in deterministic sorted order.
+pub fn collect_imported_extensions(
+    project_root: Option<&Path>,
+    imported_files: &[String],
+) -> Result<Vec<UserExtensionSpec>, CodegenError> {
+    let mut ext_names: BTreeSet<String> = BTreeSet::new();
+    for rel in imported_files {
+        if let Some(name) = crate::audit::ext_name_from_aware_path(rel) {
+            ext_names.insert(name.to_string());
+        }
+    }
+    if ext_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base_root = project_root.unwrap_or_else(|| Path::new("."));
+    let mut specs = Vec::new();
+
+    for name in ext_names {
+        let dir = base_root.join("ext").join(&name);
+        if !dir.is_dir() {
+            return Err(CodegenError {
+                message: format!(
+                    "imported user extension directory '{}' does not exist",
+                    dir.display()
+                ),
+            });
+        }
+
+        let entries = fs::read_dir(&dir).map_err(|err| CodegenError {
+            message: format!(
+                "failed to read user extension directory '{}': {err}",
+                dir.display()
+            ),
+        })?;
+
+        let mut c_sources = Vec::new();
+        let mut static_libs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.ends_with(".c") {
+                c_sources.push(path);
+            } else if (fname.starts_with("lib") && fname.ends_with(".a")) || fname.ends_with(".lib")
+            {
+                static_libs.push(path);
+            }
+        }
+        c_sources.sort();
+        static_libs.sort();
+
+        let flags_path = dir.join("flags.txt");
+        let extra_flags = if flags_path.is_file() {
+            let txt = fs::read_to_string(&flags_path).map_err(|err| CodegenError {
+                message: format!(
+                    "failed to read extension flags '{}': {err}",
+                    flags_path.display()
+                ),
+            })?;
+            parse_ext_flags_txt(&txt)
+        } else {
+            Vec::new()
+        };
+
+        specs.push(UserExtensionSpec {
+            name,
+            dir,
+            c_sources,
+            static_libs,
+            extra_flags,
+        });
+    }
+
+    Ok(specs)
+}
+
 fn block_calls_any(block: &Block, symbols: &HashSet<String>) -> bool {
     block.stmts.iter().any(|s| stmt_calls_any(s, symbols))
 }

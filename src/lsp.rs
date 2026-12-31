@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::audit::find_project_root_for;
 use crate::diag::{check_source_in_memory, escape_json_string, StructuredDiagnostic};
 use crate::symbols::{
-    collect_aware_files, is_bridge_path, is_internal_bridge_extern, FileIndex, WorkspaceIndex,
+    collect_aware_files, is_ext_path, is_flat_boundary_path, FileIndex, WorkspaceIndex,
 };
 
 /// Minimal JSON value representation (zero external dependencies) for JSON-RPC 2.0 / LSP.
@@ -559,7 +559,7 @@ fn push_file_symbol_completions(
         None => name.to_string(),
     };
     for f in &file.functions {
-        if f.is_extern && is_internal_bridge_extern(&f.name) {
+        if file.is_hidden_internal_extern(f) {
             continue;
         }
         let label = qual(&f.name);
@@ -770,7 +770,7 @@ fn handle_completion(
             let Some(tf) = ws.find_file(target_abs) else {
                 continue;
             };
-            if is_bridge_path(target_abs, project_root.as_deref()) {
+            if is_flat_boundary_path(target_abs, project_root.as_deref()) {
                 push_file_symbol_completions(tf, None, true, &mut entries);
             } else {
                 push_file_symbol_completions(tf, Some(&imp.module_stem), true, &mut entries);
@@ -822,30 +822,43 @@ fn handle_rename(
     let mut overrides = build_open_doc_overrides(open_docs);
     overrides.insert(doc_abs.clone(), source);
 
+    // Refuse to rename files living inside `ext/`.
+    let doc_root = find_project_root_for(&doc_abs);
+    if is_ext_path(&doc_abs, doc_root.as_deref()) {
+        return Err("renaming files under 'ext/' is not permitted".to_string());
+    }
+
     // Gather the active document, all other open local documents, and local workspace `.aware` files
-    // so cross-file renames update both open and unopened local project files.
+    // so cross-file renames update both open and unopened local project files (never `ext/`, `std/`, `os_bridge/`).
     let mut entry_paths: Vec<PathBuf> = vec![doc_abs.clone()];
     for open_uri in open_docs.keys() {
         let p = uri_to_path(open_uri);
         let canon = fs::canonicalize(&p).unwrap_or(p);
+        if is_ext_path(&canon, doc_root.as_deref()) {
+            continue;
+        }
         if !entry_paths.contains(&canon) {
             entry_paths.push(canon);
         }
     }
-    let scan_root = find_project_root_for(&doc_abs)
-        .or_else(|| doc_abs.parent().map(Path::to_path_buf));
+    let scan_root = doc_root.or_else(|| doc_abs.parent().map(Path::to_path_buf));
     if let Some(root) = scan_root {
         if let Ok(local_files) = collect_aware_files(&[root.to_string_lossy().into_owned()], false) {
             let root_ref = Some(root.as_path());
             for lf in local_files {
                 let canon = fs::canonicalize(&lf).unwrap_or(lf);
-                // Keep `std/` and `os_bridge/` out of workspace rename unless active doc is inside them.
+                // Keep `std/`, `os_bridge/`, and `ext/` out of workspace rename.
                 let rel = canon.strip_prefix(&root).unwrap_or(&canon);
                 let rel_s = rel.to_string_lossy().replace('\\', "/");
-                if (rel_s.starts_with("std/") || rel_s.starts_with("os_bridge/"))
-                    && !is_bridge_path(&doc_abs, root_ref)
+                if (rel_s.starts_with("std/")
+                    || rel_s.starts_with("os_bridge/")
+                    || rel_s.starts_with("ext/"))
+                    && !is_flat_boundary_path(&doc_abs, root_ref)
                     && canon != doc_abs
                 {
+                    continue;
+                }
+                if is_ext_path(&canon, root_ref) {
                     continue;
                 }
                 if !entry_paths.contains(&canon) {
