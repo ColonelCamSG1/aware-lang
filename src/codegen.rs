@@ -1126,6 +1126,7 @@ struct CGenerator<'a> {
     uses_forall: bool,
     parallel_helpers: String,
     prop_helpers: String,
+    last_line_directive: Option<(String, usize)>,
 }
 
 impl<'a> CGenerator<'a> {
@@ -1398,6 +1399,7 @@ impl<'a> CGenerator<'a> {
             uses_forall: program_uses_forall(program),
             parallel_helpers: String::new(),
             prop_helpers: String::new(),
+            last_line_directive: None,
         };
         cg.collect_all_array_types(program, bridge_modules);
         cg
@@ -1431,6 +1433,10 @@ impl<'a> CGenerator<'a> {
         }
         self.emit_fn_prototypes();
         self.emit_mock_dispatch_slots();
+
+        // Bind user-code `aware_fail` to the `#line`-aware location trap helper.
+        self.out
+            .push_str("#define aware_fail(msg) aware_fail_at((msg), __FILE__, __LINE__)\n\n");
 
         // Emit bridge module functions first (as `static inline` so unused exports
         // never trigger `-Wunused-function`), then core functions (with any outlined
@@ -1505,16 +1511,20 @@ impl<'a> CGenerator<'a> {
         let _ = writeln!(
             self.out,
             "#define AWARE_SOURCE_FILE \"{}\"\n",
-            escape_c_string(&self.source_file)
+            escape_c_string(&self.source_file.replace('\\', "/"))
         );
         self.out.push_str(
-            r#"static inline _Noreturn void aware_unreachable(void) {
-#if defined(__GNUC__) || defined(__clang__)
-    __builtin_unreachable();
-#else
-    abort();
-#endif
+            r#"static inline _Noreturn void aware_unreachable_at(const char *file, int line) {
+    fprintf(
+        stderr,
+        "aware runtime trap [unreachable] at %s:%d: reached unexpected control-flow path\n",
+        file,
+        line
+    );
+    fflush(stderr);
+    exit(1);
 }
+#define aware_unreachable() aware_unreachable_at(__FILE__, __LINE__)
 
 "#,
         );
@@ -1989,20 +1999,45 @@ typedef struct AwareTryFrame {
 
 static AwareTryFrame *aware_try_top = NULL;
 
-static _Noreturn void aware_fail(AwareString msg) {
+static inline _Noreturn void aware_fail(AwareString msg) {
     if (aware_try_top != NULL) {
         aware_try_top->error_msg = msg;
         longjmp(aware_try_top->env, 1);
     }
     fprintf(stderr, "aware fatal fail: %.*s\n", (int)msg.len, msg.ptr);
+    fflush(stderr);
     exit(1);
 }
 
-static inline void aware_assert(bool cond, AwareString msg) {
+static inline _Noreturn void aware_fail_at(AwareString msg, const char *file, int line) {
+    if (aware_try_top != NULL) {
+        aware_try_top->error_msg = msg;
+        longjmp(aware_try_top->env, 1);
+    }
+    fprintf(stderr, "aware fatal fail at %s:%d: %.*s\n", file, line, (int)msg.len, msg.ptr);
+    fflush(stderr);
+    exit(1);
+}
+
+static inline void aware_assert_at(bool cond, AwareString msg, const char *file, int line) {
     if (!cond) {
-        aware_fail(msg);
+        if (aware_try_top != NULL) {
+            aware_try_top->error_msg = msg;
+            longjmp(aware_try_top->env, 1);
+        }
+        fprintf(
+            stderr,
+            "aware runtime trap [assert] at %s:%d: %.*s\n",
+            file,
+            line,
+            (int)msg.len,
+            msg.ptr
+        );
+        fflush(stderr);
+        exit(1);
     }
 }
+#define aware_assert(cond, msg) aware_assert_at((cond), (msg), __FILE__, __LINE__)
 
 static inline int64_t aware_clamp_i64(int64_t v) {
     return (v < 0LL) ? 0LL : v;
@@ -2022,14 +2057,15 @@ static inline size_t aware_clamp_soa_idx(int64_t idx) {
     return (size_t)idx;
 }
 
-static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, int line) {
+static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, const char *file, int line) {
     if (idx < 0LL || (uint64_t)idx >= (uint64_t)AWARE_SOA_CAPACITY) {
-        static char err_buf[160];
+        static char err_buf[320];
         snprintf(
             err_buf,
             sizeof(err_buf),
-            "%s index out of bounds at line %d (index=%" PRId64 ", cap=%u)",
+            "%s SoA index out of bounds at %s:%d (index=%" PRId64 ", cap=%u)",
             comp,
+            file,
             line,
             idx,
             AWARE_SOA_CAPACITY
@@ -2039,13 +2075,14 @@ static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, int line
     return (size_t)idx;
 }
 
-static inline size_t aware_arr_idx(int64_t idx, size_t len, int line) {
+static inline size_t aware_arr_idx(int64_t idx, size_t len, const char *file, int line) {
     if (idx < 0LL || (uint64_t)idx >= (uint64_t)len) {
-        static char err_buf[160];
+        static char err_buf[320];
         snprintf(
             err_buf,
             sizeof(err_buf),
-            "array index out of bounds at line %d (index=%" PRId64 ", len=%" PRIu64 ")",
+            "array index out of bounds at %s:%d (index=%" PRId64 ", len=%" PRIu64 ")",
+            file,
             line,
             idx,
             (uint64_t)len
@@ -2057,7 +2094,7 @@ static inline size_t aware_arr_idx(int64_t idx, size_t len, int line) {
 
 static inline size_t aware_slice_idx(int64_t idx, int64_t len, const char *file, int line) {
     if (idx < 0LL || idx >= len) {
-        static char err_buf[256];
+        static char err_buf[320];
         snprintf(
             err_buf,
             sizeof(err_buf),
@@ -2346,10 +2383,10 @@ static inline AwareString aware_float_to_str_fixed(double x, int64_t decimals, c
     return res;
 }
 
-static inline int64_t aware_str_to_int(AwareString s, int line) {
+static inline int64_t aware_str_to_int(AwareString s, const char *file, int line) {
     if (s.len == 0u) {
-        static char err_buf[160];
-        snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: empty string", line);
+        static char err_buf[320];
+        snprintf(err_buf, sizeof(err_buf), "str_to_int failed at %s:%d: empty string", file, line);
         aware_fail(aware_str(err_buf));
     }
     size_t pos = 0u;
@@ -2361,8 +2398,8 @@ static inline int64_t aware_str_to_int(AwareString s, int line) {
         pos += 1u;
     }
     if (pos >= s.len) {
-        static char err_buf[160];
-        snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: no digits", line);
+        static char err_buf[320];
+        snprintf(err_buf, sizeof(err_buf), "str_to_int failed at %s:%d: no digits", file, line);
         aware_fail(aware_str(err_buf));
     }
     uint64_t acc = 0u;
@@ -2370,14 +2407,14 @@ static inline int64_t aware_str_to_int(AwareString s, int line) {
     for (; pos < s.len; ++pos) {
         char c = s.ptr[pos];
         if (c < '0' || c > '9') {
-            static char err_buf[160];
-            snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: invalid integer", line);
+            static char err_buf[320];
+            snprintf(err_buf, sizeof(err_buf), "str_to_int failed at %s:%d: invalid integer", file, line);
             aware_fail(aware_str(err_buf));
         }
         uint64_t digit = (uint64_t)(c - '0');
         if (acc > (limit - digit) / 10u) {
-            static char err_buf[160];
-            snprintf(err_buf, sizeof(err_buf), "str_to_int failed at line %d: integer overflow", line);
+            static char err_buf[320];
+            snprintf(err_buf, sizeof(err_buf), "str_to_int failed at %s:%d: integer overflow", file, line);
             aware_fail(aware_str(err_buf));
         }
         acc = acc * 10u + digit;
@@ -2741,13 +2778,15 @@ static inline void aware_file_write_bytes(
         }
         self.out.push_str(
             r#"/* === Stage 4.3b: Typed Dynamic List<T> Runtime (Bounds-Checked) === */
-static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, size_t len, int line) {
-    static char buf[160];
+static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, size_t len, const char *file, int line) {
+    static char buf[320];
     snprintf(
         buf,
         sizeof(buf),
-        "%s index out of bounds at line %d (index=%" PRId64 ", len=%" PRIu64 ")",
+        "%s index out of bounds at line %d (%s:%d, index=%" PRId64 ", len=%" PRIu64 ")",
         op,
+        line,
+        file,
         line,
         index,
         (uint64_t)len
@@ -2757,6 +2796,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         longjmp(aware_try_top->env, 1);
     }
     fprintf(stderr, "aware fatal bounds error: %s\n", buf);
+    fflush(stderr);
     exit(1);
 }
 
@@ -3530,7 +3570,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
         let _ = writeln!(
             self.out,
-            "static inline {c_elem} aware_list_{suffix}_get(const AwareList_{suffix} *list, int64_t index, int line) {{"
+            "static inline {c_elem} aware_list_{suffix}_get(const AwareList_{suffix} *list, int64_t index, const char *file, int line) {{"
         );
         let _ = writeln!(
             self.out,
@@ -3538,7 +3578,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         );
         let _ = writeln!(
             self.out,
-            "        aware_bounds_fail(\"List<{display_ty}>.get\", index, list->len, line);"
+            "        aware_bounds_fail(\"List<{display_ty}>.get\", index, list->len, file, line);"
         );
         let _ = writeln!(self.out, "    }}");
         let _ = writeln!(self.out, "    return list->data[(size_t)index];");
@@ -3546,7 +3586,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
 
         let _ = writeln!(
             self.out,
-            "static inline void aware_list_{suffix}_set(AwareList_{suffix} *list, int64_t index, {c_elem} val, int line) {{"
+            "static inline void aware_list_{suffix}_set(AwareList_{suffix} *list, int64_t index, {c_elem} val, const char *file, int line) {{"
         );
         let _ = writeln!(
             self.out,
@@ -3554,7 +3594,7 @@ static inline _Noreturn void aware_bounds_fail(const char *op, int64_t index, si
         );
         let _ = writeln!(
             self.out,
-            "        aware_bounds_fail(\"List<{display_ty}>.set\", index, list->len, line);"
+            "        aware_bounds_fail(\"List<{display_ty}>.set\", index, list->len, file, line);"
         );
         let _ = writeln!(self.out, "    }}");
         let _ = writeln!(self.out, "    list->data[(size_t)index] = val;");
@@ -4340,21 +4380,47 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
         if self.current_source_file == self.source_file {
             "AWARE_SOURCE_FILE".to_string()
         } else {
-            format!("\"{}\"", escape_c_string(&self.current_source_file))
+            format!(
+                "\"{}\"",
+                escape_c_string(&self.current_source_file.replace('\\', "/"))
+            )
         }
     }
 
-    fn emit_fn_def(&mut self, f: &FnDecl, is_bridge: bool) -> Result<(), CodegenError> {
-        let ret = self.c_type(&f.return_type);
-        let params = self.format_c_params(&f.params);
-        let qual = if is_bridge { "static inline" } else { "static" };
-        let _ = writeln!(self.out, "{qual} {ret} aware_fn_{}({params}) {{", f.name);
+    fn emit_line_directive(&mut self, line: usize) {
+        if line == 0 {
+            return;
+        }
+        let norm_file = self.current_source_file.replace('\\', "/");
+        if self
+            .last_line_directive
+            .as_ref()
+            .is_some_and(|(f, l)| *l == line && f == &norm_file)
+        {
+            return;
+        }
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+        let escaped = escape_c_string(&norm_file);
+        let _ = writeln!(self.out, "#line {line} \"{escaped}\"");
+        self.last_line_directive = Some((norm_file, line));
+    }
 
+    fn emit_fn_def(&mut self, f: &FnDecl, is_bridge: bool) -> Result<(), CodegenError> {
         self.current_source_file = self
             .fn_source_files
             .get(&f.name)
             .cloned()
             .unwrap_or_else(|| self.source_file.clone());
+        self.last_line_directive = None;
+        self.emit_line_directive(f.span.line);
+
+        let ret = self.c_type(&f.return_type);
+        let params = self.format_c_params(&f.params);
+        let qual = if is_bridge { "static inline" } else { "static" };
+        let _ = writeln!(self.out, "{qual} {ret} aware_fn_{}({params}) {{", f.name);
+
         self.var_scopes.clear();
         self.ref_params.clear();
         self.slice_params.clear();
@@ -4429,6 +4495,13 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
             });
         }
 
+        self.current_source_file = self
+            .fn_source_files
+            .get("main")
+            .cloned()
+            .unwrap_or_else(|| self.source_file.clone());
+        self.last_line_directive = None;
+        self.emit_line_directive(main_fn.span.line);
         self.out.push_str("int main(int argc, char **argv) {\n");
         self.out.push_str("    aware_g_argc = argc;\n");
         self.out.push_str("    aware_g_argv = argv;\n");
@@ -4465,6 +4538,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), CodegenError> {
+        self.emit_line_directive(stmt_span(stmt).line);
         match stmt {
             Stmt::Let {
                 name,
@@ -4823,7 +4897,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                 try_block,
                 catch_binding,
                 catch_block,
-                ..
+                span,
             } => {
                 let comps_display = components.join(", ");
 
@@ -4985,10 +5059,12 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                 }
 
                 if *policy == TryPolicy::Halt {
+                    let src_file_c = self.current_source_file_c();
                     self.write_indent();
                     let _ = writeln!(
                         self.out,
-                        "fprintf(stderr, \"aware halt ({comps_display}): %.*s\\n\", (int){frame_var}.error_msg.len, {frame_var}.error_msg.ptr);"
+                        "fprintf(stderr, \"aware halt ({comps_display}): %.*s (at %s:%d)\\n\", (int){frame_var}.error_msg.len, {frame_var}.error_msg.ptr, {src_file_c}, {});",
+                        span.line
                     );
                     self.write_indent();
                     self.out.push_str("fflush(stderr);\n");
@@ -5507,16 +5583,18 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                             }
                             "get" => {
                                 let idx = self.emit_expr(&args[0])?;
+                                let src_file_c = self.current_source_file_c();
                                 Ok(format!(
-                                    "aware_list_{suffix}_get(&{recv}, {idx}, {})",
+                                    "aware_list_{suffix}_get(&{recv}, {idx}, {src_file_c}, {})",
                                     span.line
                                 ))
                             }
                             "set" => {
                                 let idx = self.emit_expr(&args[0])?;
                                 let val = self.emit_expr(&args[1])?;
+                                let src_file_c = self.current_source_file_c();
                                 Ok(format!(
-                                    "aware_list_{suffix}_set(&{recv}, {idx}, {val}, {})",
+                                    "aware_list_{suffix}_set(&{recv}, {idx}, {val}, {src_file_c}, {})",
                                     span.line
                                 ))
                             }
@@ -5641,7 +5719,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                     }
                     if name == "str_to_int" {
                         let a0 = self.emit_expr_as_aware_string(&args[0])?;
-                        return Ok(format!("aware_str_to_int({a0}, {})", span.line));
+                        return Ok(format!("aware_str_to_int({a0}, {src_file_c}, {})", span.line));
                     }
                     if name == "assert" {
                         let cond = self.emit_expr(&args[0])?;
@@ -5936,7 +6014,11 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                             let idx_expr = if self.in_clamp_for(comp) {
                                 format!("aware_clamp_soa_idx({idx_code})")
                             } else if self.in_checked_soa_for(comp) {
-                                format!("aware_check_soa_idx(\"{comp}\", {idx_code}, {})", span.line)
+                                let src_file_c = self.current_source_file_c();
+                                format!(
+                                    "aware_check_soa_idx(\"{comp}\", {idx_code}, {src_file_c}, {})",
+                                    span.line
+                                )
                             } else {
                                 format!("(size_t)({idx_code})")
                             };
@@ -6010,8 +6092,9 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                 let idx = self.emit_expr(index)?;
                 if let Some(Type::Array(_, len)) = self.infer_expr_type(object) {
                     let n = self.resolve_array_len(&len);
+                    let src_file_c = self.current_source_file_c();
                     Ok(format!(
-                        "({obj}).data[aware_arr_idx({idx}, {n}u, {})]",
+                        "({obj}).data[aware_arr_idx({idx}, {n}u, {src_file_c}, {})]",
                         span.line
                     ))
                 } else if matches!(self.infer_expr_type(object), Some(Type::Slice(_))) {
@@ -6655,6 +6738,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
         let saved_loop_loan = std::mem::take(&mut self.loop_loan_depth_stack);
         let saved_mock = std::mem::take(&mut self.active_mock_frames);
         let saved_loop_mock = std::mem::take(&mut self.loop_mock_depth_stack);
+        let saved_line_dir = self.last_line_directive.take();
 
         let _ = writeln!(self.out, "typedef struct {{");
         if struct_fields.is_empty() {
@@ -6718,6 +6802,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
         self.loop_loan_depth_stack = saved_loop_loan;
         self.active_mock_frames = saved_mock;
         self.loop_mock_depth_stack = saved_loop_mock;
+        self.last_line_directive = saved_line_dir;
 
         emit_res?;
         self.parallel_helpers.push_str(&helper_code);
@@ -6894,6 +6979,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
         let saved_loop_loan = std::mem::take(&mut self.loop_loan_depth_stack);
         let saved_mock = std::mem::take(&mut self.active_mock_frames);
         let saved_loop_mock = std::mem::take(&mut self.loop_mock_depth_stack);
+        let saved_line_dir = self.last_line_directive.take();
 
         let _ = writeln!(self.out, "typedef struct {{");
         if struct_fields.is_empty() {
@@ -7027,6 +7113,7 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
         self.loop_loan_depth_stack = saved_loop_loan;
         self.active_mock_frames = saved_mock;
         self.loop_mock_depth_stack = saved_loop_mock;
+        self.last_line_directive = saved_line_dir;
 
         emit_res?;
         self.prop_helpers.push_str(&helper_code);
@@ -9006,6 +9093,29 @@ fn expr_target_label(expr: &Expr) -> String {
         }
         Expr::Index { object, .. } => format!("{}[...]", expr_target_label(object)),
         _ => "Str".to_string(),
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> crate::lexer::Span {
+    match stmt {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::IfAlive { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::ForRange { span, .. }
+        | Stmt::ParallelFor { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::Match { span, .. }
+        | Stmt::TryCatch { span, .. }
+        | Stmt::Brief { span, .. }
+        | Stmt::Loan { span, .. }
+        | Stmt::Mock { span, .. }
+        | Stmt::Forall { span, .. }
+        | Stmt::Return { span, .. }
+        | Stmt::Fail { span, .. }
+        | Stmt::Expr { span, .. } => *span,
     }
 }
 
@@ -14287,5 +14397,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emits_normalized_line_directives_for_windows_style_paths() {
+        let src = "fn main() -> Int r [] w [] {\n    let x = 7;\n    return x;\n}\n";
+        let prog = Parser::new(Lexer::new(src).tokenize().unwrap())
+            .parse_program()
+            .unwrap();
+        let c = generate_c_with_file(
+            "game\\player.aware",
+            &prog,
+            &[],
+            TargetPlatform::WindowsX86_64,
+        )
+        .unwrap();
+        assert!(
+            c.contains("#define AWARE_SOURCE_FILE \"game/player.aware\""),
+            "expected normalized AWARE_SOURCE_FILE macro"
+        );
+        assert!(
+            c.contains("#line 1 \"game/player.aware\"")
+                && c.contains("#line 2 \"game/player.aware\"")
+                && c.contains("#line 3 \"game/player.aware\""),
+            "expected normalized #line directives in C11 output:\n{}",
+            c.lines()
+                .filter(|l| l.starts_with("#line "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 }
