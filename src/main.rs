@@ -47,7 +47,16 @@ const EMBED_STD_STR_AWARE: &str = include_str!("../std/str.aware");
 const EMBED_STD_VEC_AWARE: &str = include_str!("../std/vec.aware");
 const EMBED_STD_FS_AWARE: &str = include_str!("../std/fs.aware");
 const EMBED_STD_RNG_AWARE: &str = include_str!("../std/rng.aware");
+const EMBED_LIB_POOL_AWARE: &str = include_str!("../lib/pool/pool.aware");
+const EMBED_LIB_ARENA_AWARE: &str = include_str!("../lib/arena/arena.aware");
+const EMBED_LIB_REDUCE_AWARE: &str = include_str!("../lib/reduce/reduce.aware");
 const EMBED_BRIDGE_LOCK: &str = include_str!("../bridge.lock");
+
+const EMBEDDED_LIB_MODULES: &[(&str, &str)] = &[
+    ("pool", EMBED_LIB_POOL_AWARE),
+    ("arena", EMBED_LIB_ARENA_AWARE),
+    ("reduce", EMBED_LIB_REDUCE_AWARE),
+];
 
 include!(concat!(env!("OUT_DIR"), "/win32_assets.rs"));
 
@@ -63,6 +72,7 @@ awarec api [path...] [--json]      # Dump compact one-line signatures (r/w effec
 awarec check --json [file.aware]   # Fast Stages 1-3 audit (no gcc) with JSON diagnostics + actionable fix hints
 awarec run [file.aware]            # Compile & run (default: ./main.aware; use --gfx3d=vulkan for Vulkan 1.4)
 awarec test [file.aware]           # Run *_test.aware (enables mock (...) and forall (...) property tests)
+awarec add pool|arena|reduce|all   # Scaffold embedded pure-Aware lib/<name>/<name>.aware packs (--force to overwrite)
 awarec lock                        # Recompute bridge.lock SHA-256 hashes & exports after editing os_bridge/ or ext/
 ```
 
@@ -628,12 +638,19 @@ fn main() {
                             report.win32_skipped
                         );
                     }
+                    println!(
+                        "  tip: add optional pure-Aware lib/ packs anytime with `awarec add pool|arena|reduce|all`"
+                    );
                 }
                 Err(err) => {
                     eprintln!("awarec init: {err}");
                     process::exit(1);
                 }
             }
+            return;
+        }
+        "add" => {
+            add_command(&args[1..]);
             return;
         }
         "lock" => {
@@ -791,6 +808,82 @@ fn scaffold_project_with_template(
     }
 
     Ok(report)
+}
+
+fn add_command(args: &[String]) {
+    let mut force = false;
+    let mut requested: Vec<&str> = Vec::new();
+
+    for arg in args {
+        if arg == "--force" || arg == "-f" {
+            force = true;
+        } else if arg.starts_with('-') {
+            eprintln!("awarec add: unknown option '{arg}'");
+            print_usage();
+            process::exit(1);
+        } else if arg == "all" {
+            for &(name, _) in EMBEDDED_LIB_MODULES {
+                if !requested.contains(&name) {
+                    requested.push(name);
+                }
+            }
+        } else if let Some(&(name, _)) = EMBEDDED_LIB_MODULES.iter().find(|&&(n, _)| n == arg.as_str()) {
+            if !requested.contains(&name) {
+                requested.push(name);
+            }
+        } else {
+            eprintln!(
+                "awarec add: unknown module '{arg}' (available: pool, arena, reduce, all)"
+            );
+            process::exit(1);
+        }
+    }
+
+    if requested.is_empty() {
+        eprintln!(
+            "awarec add: expected at least one module name (available: pool, arena, reduce, all)"
+        );
+        print_usage();
+        process::exit(1);
+    }
+
+    let mut written = 0usize;
+    let mut skipped = 0usize;
+
+    for name in requested {
+        let Some(&(_, content)) = EMBEDDED_LIB_MODULES.iter().find(|&&(n, _)| n == name) else {
+            continue;
+        };
+        let rel = format!("lib/{name}/{name}.aware");
+        let dest = Path::new(&rel);
+        let existed = dest.exists();
+        if existed && !force {
+            println!("  skipped: {rel} (already exists; pass --force to overwrite)");
+            skipped += 1;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!(
+                    "awarec add: failed to create directory '{}': {err}",
+                    parent.display()
+                );
+                process::exit(1);
+            }
+        }
+        if let Err(err) = fs::write(dest, content) {
+            eprintln!("awarec add: failed to write '{rel}': {err}");
+            process::exit(1);
+        }
+        if existed {
+            println!("  overwrote: {rel}");
+        } else {
+            println!("  created: {rel}");
+        }
+        written += 1;
+    }
+
+    println!("awarec add: {written} written, {skipped} skipped");
 }
 
 struct CompileConfig {
@@ -2035,6 +2128,7 @@ fn usage_text() -> &'static str {
         "  awarec lsp\n",
         "  awarec <file.aware> [options...]\n",
         "  awarec init [dir] [--template cli|app2d|game3d] [--force]\n",
+        "  awarec add <pool|arena|reduce|all>... [--force]\n",
         "  awarec doctor\n",
         "  awarec lock [dir]\n",
         "  awarec --version | -V\n",

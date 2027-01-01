@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.42.0 Alpha ]
+                       [ v0.43.0 Alpha ]
 
 ---
 
@@ -170,6 +170,10 @@ awarec init my_cli --template cli        # Pure Aware CLI + std/rng.aware unit t
 awarec init my_2d --template app2d       # 2D window + HUD + input + audio starter
 awarec init my_3d --template game3d      # 3D gfx3d + audio + fixed-timestep loop starter
 cd my_app
+
+# Scaffold optional pure-Aware lib/ packs directly from the awarec binary
+awarec add pool arena reduce
+awarec add all --force
 
 # Compile and run ./main.aware immediately
 awarec run

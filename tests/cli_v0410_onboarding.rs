@@ -63,7 +63,7 @@ fn cli_doctor_runs_cleanly_in_project_and_empty_dir() {
     );
     let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
     assert!(
-        empty_stdout.contains("awarec doctor (v0.42.0)")
+        empty_stdout.contains("awarec doctor (v0.43.0)")
             && empty_stdout.contains("[PASS] C compiler")
             && empty_stdout.contains("[PASS] SDL3")
             && empty_stdout.contains("[INFO] workspace"),

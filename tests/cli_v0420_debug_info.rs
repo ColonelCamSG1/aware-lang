@@ -14,13 +14,16 @@ fn cli_v0420_line_directives_and_runtime_trap_messages() {
         .expect("failed to run awarec init");
     assert!(init_out.status.success());
 
-    // 0. Verify version is bumped to 0.42.0
+    // 0. Verify version matches Cargo.toml (0.43.0)
     let ver_out = Command::new(bin)
         .arg("--version")
         .output()
         .expect("failed to run awarec --version");
     assert!(ver_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&ver_out.stdout), "awarec 0.42.0\n");
+    assert_eq!(
+        String::from_utf8_lossy(&ver_out.stdout),
+        format!("awarec {}\n", env!("CARGO_PKG_VERSION"))
+    );
 
     // 1. Multi-file project: verify `#line <line> "<file>"` directives in emitted C11
     let sub_dir = dir.join("mods");
