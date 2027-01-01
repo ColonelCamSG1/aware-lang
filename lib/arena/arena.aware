@@ -1,0 +1,118 @@
+// Pure Aware Baseline Pack — Checkpoint Scratch Arena (`lib/arena/arena.aware`)
+// Zero externs, zero heap allocations, pure `r [] w []` contracts.
+// Supports nested `save`/`restore` checkpoints matching Aware's `brief`/`loan` mental model.
+// Use `push`/`get`/`set` for `Int` scratch values or `alloc_range` to reserve contiguous
+// index ranges into caller-owned typed arrays (`[T; N]` / parallel SoA buffers).
+
+const ARENA_MAX_CAP: Int = 256;
+const ARENA_INVALID: Int = -1;
+
+struct PushResult {
+    ok: Bool,
+    index: Int,
+}
+
+struct GetResult {
+    ok: Bool,
+    value: Int,
+}
+
+struct RangeResult {
+    ok: Bool,
+    start: Int,
+    count: Int,
+}
+
+struct Arena {
+    cap: Int,
+    len: Int,
+    data: [Int; ARENA_MAX_CAP],
+}
+
+fn new(capacity: Int) -> Arena r [] w [] {
+    let clamped_cap = clamp(capacity, 1, ARENA_MAX_CAP);
+    return Arena {
+        cap: clamped_cap,
+        len: 0,
+        data: [0; ARENA_MAX_CAP],
+    };
+}
+
+fn save(in a: Arena) -> Int r [] w [] {
+    return a.len;
+}
+
+fn restore(inout a: Arena, mark: Int) -> Bool r [] w [] {
+    if (mark < 0 || mark > a.len) {
+        return false;
+    }
+    a.len = mark;
+    return true;
+}
+
+fn clear(inout a: Arena) -> Void r [] w [] {
+    if (!restore(a, 0)) {
+        a.len = 0;
+    }
+}
+
+fn remaining(in a: Arena) -> Int r [] w [] {
+    return a.cap - a.len;
+}
+
+fn push(inout a: Arena, val: Int) -> PushResult r [] w [] {
+    if (a.len >= a.cap) {
+        return PushResult {
+            ok: false,
+            index: ARENA_INVALID,
+        };
+    }
+    let idx = a.len;
+    a.data[idx] = val;
+    a.len += 1;
+    return PushResult {
+        ok: true,
+        index: idx,
+    };
+}
+
+fn get(in a: Arena, index: Int) -> GetResult r [] w [] {
+    if (index < 0 || index >= a.len) {
+        return GetResult {
+            ok: false,
+            value: 0,
+        };
+    }
+    return GetResult {
+        ok: true,
+        value: a.data[index],
+    };
+}
+
+fn set(inout a: Arena, index: Int, val: Int) -> Bool r [] w [] {
+    if (index < 0 || index >= a.len) {
+        return false;
+    }
+    a.data[index] = val;
+    return true;
+}
+
+fn alloc_range(inout a: Arena, count: Int) -> RangeResult r [] w [] {
+    if (count < 0 || a.len + count > a.cap) {
+        return RangeResult {
+            ok: false,
+            start: ARENA_INVALID,
+            count: 0,
+        };
+    }
+    let start = a.len;
+    for i in 0..count {
+        a.data[start + i] = 0;
+    }
+    a.len += count;
+    return RangeResult {
+        ok: true,
+        start: start,
+        count: count,
+    };
+}

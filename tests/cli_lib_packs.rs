@@ -5,7 +5,7 @@ use std::process::{self, Command};
 
 fn copy_lib_packs_into(project_dir: &Path) {
     let repo_lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib");
-    for pack in ["math", "config", "ui", "log", "time", "str", "path", "json"] {
+    for pack in ["math", "config", "ui", "log", "time", "str", "path", "json", "pool", "arena", "reduce"] {
         let src = repo_lib.join(pack).join(format!("{pack}.aware"));
         let dst_dir = project_dir.join("lib").join(pack);
         fs::create_dir_all(&dst_dir).unwrap();
@@ -45,7 +45,10 @@ fn cli_baseline_lib_packs_audit_math_config_roundtrip_and_ui_cleanly() {
             && !lock_txt.contains("lib/time")
             && !lock_txt.contains("lib/str")
             && !lock_txt.contains("lib/path")
-            && !lock_txt.contains("lib/json"),
+            && !lock_txt.contains("lib/json")
+            && !lock_txt.contains("lib/pool")
+            && !lock_txt.contains("lib/arena")
+            && !lock_txt.contains("lib/reduce"),
         "bridge.lock must never contain lib/ modules:\n{lock_txt}"
     );
 
@@ -758,7 +761,338 @@ fn main() -> Int r [] w [OsConsole] {
     );
     assert!(!String::from_utf8_lossy(&json_run.stderr).contains("unaudited"));
 
-    // 7. Verify all eight baseline packs appear in `awarec api`
+    // 7. Verify `lib/pool/pool.aware`: spawn/kill, stale handles, swap-remove SoA sync, capacity limit
+    fs::write(
+        dir.join("test_pool.aware"),
+        r#"import "lib/pool/pool.aware";
+
+fn main() -> Int r [] w [OsConsole] {
+    let mut p = pool::new(3);
+    let mut hp: [Int; 3] = [0; 3];
+    let mut tag: [Int; 3] = [0; 3];
+
+    // 1. Spawn up to capacity (3) and populate caller-owned parallel SoA arrays
+    let s0 = pool::spawn(p);
+    let s1 = pool::spawn(p);
+    let s2 = pool::spawn(p);
+    if (!s0.ok || !s1.ok || !s2.ok) {
+        return 1;
+    }
+    if (s0.dense_idx != 0 || s1.dense_idx != 1 || s2.dense_idx != 2 || p.live_count != 3) {
+        return 2;
+    }
+    hp[s0.dense_idx] = 100;
+    tag[s0.dense_idx] = 10;
+    hp[s1.dense_idx] = 200;
+    tag[s1.dense_idx] = 20;
+    hp[s2.dense_idx] = 300;
+    tag[s2.dense_idx] = 30;
+
+    // 2. Hitting capacity fails cleanly without mutating live_count
+    let full = pool::spawn(p);
+    if (full.ok || full.dense_idx != pool::POOL_INVALID || pool::is_alive(p, full.handle) || p.live_count != 3) {
+        return 3;
+    }
+
+    // 3. Kill first slot (dense 0) -> swap-removes last live slot (dense 2 -> dense 0)
+    let k0 = pool::kill(p, s0.handle);
+    if (!k0.ok || k0.dst_idx != 0 || k0.src_idx != 2 || p.live_count != 2) {
+        return 4;
+    }
+    if (k0.dst_idx != k0.src_idx) {
+        hp[k0.dst_idx] = hp[k0.src_idx];
+        tag[k0.dst_idx] = tag[k0.src_idx];
+    }
+
+    // Dead handle is immediately rejected (including double-kill)
+    if (pool::is_alive(p, s0.handle)
+        || pool::get_dense_idx(p, s0.handle) != pool::POOL_INVALID
+        || pool::kill(p, s0.handle).ok)
+    {
+        return 5;
+    }
+
+    // Swapped handle s2 now points to dense index 0 with its synced SoA data; s1 stays at dense index 1
+    let idx2 = pool::get_dense_idx(p, s2.handle);
+    let idx1 = pool::get_dense_idx(p, s1.handle);
+    if (idx2 != 0 || idx1 != 1 || hp[idx2] != 300 || tag[idx2] != 30 || hp[idx1] != 200 || tag[idx1] != 20) {
+        return 6;
+    }
+    let h_at_0 = pool::handle_at(p, 0);
+    if (h_at_0.id != s2.handle.id || h_at_0.gen != s2.handle.gen) {
+        return 7;
+    }
+
+    // 4. Spawn again -> recycles slot ID 0 with incremented generation; old handle s0 stays stale
+    let s3 = pool::spawn(p);
+    if (!s3.ok || s3.handle.id != s0.handle.id || s3.handle.gen <= s0.handle.gen || s3.dense_idx != 2) {
+        return 8;
+    }
+    hp[s3.dense_idx] = 400;
+    tag[s3.dense_idx] = 40;
+    if (pool::is_alive(p, s0.handle) || pool::get_dense_idx(p, s0.handle) != pool::POOL_INVALID) {
+        return 9;
+    }
+    if (!pool::is_alive(p, s3.handle) || pool::get_dense_idx(p, s3.handle) != 2 || hp[2] != 400 || tag[2] != 40) {
+        return 10;
+    }
+
+    // 5. Killing the last live element reports dst_idx == src_idx (no swap copy needed)
+    let k3 = pool::kill(p, s3.handle);
+    if (!k3.ok || k3.dst_idx != 2 || k3.src_idx != 2 || p.live_count != 2) {
+        return 11;
+    }
+
+    // Invalid / out-of-range handles are safely rejected
+    let bogus = pool::Handle { id: 99, gen: 1 };
+    if (pool::is_alive(p, bogus) || pool::get_dense_idx(p, bogus) != pool::POOL_INVALID) {
+        return 12;
+    }
+
+    os_println("PASS: lib/pool");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let pool_check = Command::new(bin)
+        .args(["check", "--json", "test_pool.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to check test_pool.aware");
+    assert!(
+        pool_check.status.success(),
+        "test_pool check --json failed:\n{}",
+        String::from_utf8_lossy(&pool_check.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&pool_check.stdout), "[]\n");
+
+    let pool_run = Command::new(bin)
+        .args(["run", "test_pool.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run test_pool.aware");
+    assert!(
+        pool_run.status.success()
+            && String::from_utf8_lossy(&pool_run.stdout).contains("PASS: lib/pool"),
+        "test_pool run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pool_run.stdout),
+        String::from_utf8_lossy(&pool_run.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&pool_run.stderr).contains("unaudited"));
+
+    // 8. Verify `lib/arena/arena.aware`: nested save/restore, clear, invalid restore, bounds, capacity
+    fs::write(
+        dir.join("test_arena.aware"),
+        r#"import "lib/arena/arena.aware";
+
+fn main() -> Int r [] w [OsConsole] {
+    let mut a = arena::new(4);
+    let mut floats: [Float; 4] = [0.0; 4];
+
+    // 1. Push and read/write with bounds checks
+    let p0 = arena::push(a, 11);
+    if (!p0.ok || p0.index != 0 || a.len != 1 || arena::remaining(a) != 3) {
+        return 1;
+    }
+    let g0 = arena::get(a, 0);
+    if (!g0.ok || g0.value != 11) {
+        return 2;
+    }
+    if (!arena::set(a, 0, 22) || arena::get(a, 0).value != 22) {
+        return 3;
+    }
+    // Out-of-bounds get/set fail cleanly
+    if (arena::get(a, -1).ok || arena::get(a, 1).ok || arena::set(a, -1, 0) || arena::set(a, 1, 0)) {
+        return 4;
+    }
+
+    // 2. Nested save/restore scopes + caller-owned typed array slice via alloc_range
+    let outer_mark = arena::save(a);
+    let r = arena::alloc_range(a, 2);
+    if (!r.ok || r.start != 1 || r.count != 2 || a.len != 3) {
+        return 5;
+    }
+    floats[r.start] = 1.5;
+    floats[r.start + 1] = 2.5;
+    if (abs(floats[1] + floats[2] - 4.0) > 0.001) {
+        return 6;
+    }
+
+    let inner_mark = arena::save(a);
+    let p3 = arena::push(a, 99);
+    if (!p3.ok || p3.index != 3 || a.len != 4 || arena::remaining(a) != 0) {
+        return 7;
+    }
+
+    // 3. Hitting capacity fails cleanly for both push and alloc_range
+    let overflow_push = arena::push(a, 123);
+    let overflow_range = arena::alloc_range(a, 1);
+    let neg_range = arena::alloc_range(a, -1);
+    if (overflow_push.ok
+        || overflow_push.index != arena::ARENA_INVALID
+        || overflow_range.ok
+        || overflow_range.start != arena::ARENA_INVALID
+        || overflow_range.count != 0
+        || neg_range.ok)
+    {
+        return 8;
+    }
+
+    // 4. Inner restore rewinds cleanly; rewound slot becomes out-of-bounds
+    if (!arena::restore(a, inner_mark) || a.len != 3 || arena::get(a, 3).ok) {
+        return 9;
+    }
+
+    // 5. Invalid / forward restore is rejected and never grows len forward
+    if (arena::restore(a, -1) || arena::restore(a, 4) || a.len != 3) {
+        return 10;
+    }
+
+    // 6. Outer restore rewinds back to outer_mark (preserving slot 0)
+    if (!arena::restore(a, outer_mark) || a.len != 1 || arena::get(a, 0).value != 22 || arena::get(a, 1).ok) {
+        return 11;
+    }
+
+    // 7. clear() resets len to 0
+    arena::clear(a);
+    if (a.len != 0 || arena::remaining(a) != 4 || arena::get(a, 0).ok) {
+        return 12;
+    }
+
+    os_println("PASS: lib/arena");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let arena_check = Command::new(bin)
+        .args(["check", "--json", "test_arena.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to check test_arena.aware");
+    assert!(
+        arena_check.status.success(),
+        "test_arena check --json failed:\n{}",
+        String::from_utf8_lossy(&arena_check.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&arena_check.stdout), "[]\n");
+
+    let arena_run = Command::new(bin)
+        .args(["run", "test_arena.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run test_arena.aware");
+    assert!(
+        arena_run.status.success()
+            && String::from_utf8_lossy(&arena_run.stdout).contains("PASS: lib/arena"),
+        "test_arena run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&arena_run.stdout),
+        String::from_utf8_lossy(&arena_run.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&arena_run.stderr).contains("unaudited"));
+
+    // 9. Verify `lib/reduce/reduce.aware`: reset, set/add, OOB rejection, deterministic merges + parallel_for
+    fs::write(
+        dir.join("test_reduce.aware"),
+        r#"import "lib/reduce/reduce.aware";
+
+fn main() -> Int r [] w [OsConsole] {
+    let mut r = reduce::new(4);
+    if (r.worker_count != 4 || reduce::sum(r) != 0) {
+        return 1;
+    }
+
+    // 1. reset sets all active worker slots
+    reduce::reset(r, 10);
+    let g3 = reduce::get(r, 3);
+    if (reduce::sum(r) != 40 || !g3.ok || g3.value != 10) {
+        return 2;
+    }
+
+    // 2. Per-worker set and add
+    if (!reduce::set(r, 0, 5)
+        || !reduce::add(r, 1, 15)
+        || !reduce::set(r, 2, -4)
+        || !reduce::add(r, 3, 2))
+    {
+        return 3;
+    }
+    // Slots: [5, 25, -4, 12] -> sum = 38, min = -4, max = 25
+    let mn = reduce::min_val(r);
+    let mx = reduce::max_val(r);
+    if (reduce::sum(r) != 38 || !mn.ok || mn.value != -4 || !mx.ok || mx.value != 25) {
+        return 4;
+    }
+
+    // 3. Out-of-range worker_id rejection
+    let g_lo = reduce::get(r, -1);
+    let g_hi = reduce::get(r, 4);
+    if (reduce::set(r, -1, 1)
+        || reduce::set(r, 4, 1)
+        || reduce::add(r, -1, 1)
+        || reduce::add(r, 4, 1)
+        || g_lo.ok
+        || g_hi.ok)
+    {
+        return 5;
+    }
+
+    // 4. Deterministic parallel_for worker-slot write + ordered merge
+    reduce::reset(r, 0);
+    parallel_for i in 0..4 {
+        r.slots[i] = (i + 1) * 10;
+    }
+    // Slots: [10, 20, 30, 40] -> sum = 100, min = 10, max = 40
+    let pmn = reduce::min_val(r);
+    let pmx = reduce::max_val(r);
+    if (reduce::sum(r) != 100 || !pmn.ok || pmn.value != 10 || !pmx.ok || pmx.value != 40) {
+        return 6;
+    }
+
+    // 5. Capacity clamping (0 -> 1, 999 -> REDUCE_MAX_WORKERS)
+    let r_lo = reduce::new(0);
+    let r_hi = reduce::new(999);
+    if (r_lo.worker_count != 1 || r_hi.worker_count != reduce::REDUCE_MAX_WORKERS) {
+        return 7;
+    }
+
+    os_println("PASS: lib/reduce");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let reduce_check = Command::new(bin)
+        .args(["check", "--json", "test_reduce.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to check test_reduce.aware");
+    assert!(
+        reduce_check.status.success(),
+        "test_reduce check --json failed:\n{}",
+        String::from_utf8_lossy(&reduce_check.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&reduce_check.stdout), "[]\n");
+
+    let reduce_run = Command::new(bin)
+        .args(["run", "test_reduce.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run test_reduce.aware");
+    assert!(
+        reduce_run.status.success()
+            && String::from_utf8_lossy(&reduce_run.stdout).contains("PASS: lib/reduce"),
+        "test_reduce run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&reduce_run.stdout),
+        String::from_utf8_lossy(&reduce_run.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&reduce_run.stderr).contains("unaudited"));
+
+    // 10. Verify all eleven baseline packs appear in `awarec api`
     let api_out = Command::new(bin)
         .arg("api")
         .current_dir(&dir)
@@ -774,8 +1108,11 @@ fn main() -> Int r [] w [OsConsole] {
             && api_txt.contains("lib/time/time.aware")
             && api_txt.contains("lib/str/str.aware")
             && api_txt.contains("lib/path/path.aware")
-            && api_txt.contains("lib/json/json.aware"),
-        "expected all eight lib packs in awarec api:\n{api_txt}"
+            && api_txt.contains("lib/json/json.aware")
+            && api_txt.contains("lib/pool/pool.aware")
+            && api_txt.contains("lib/arena/arena.aware")
+            && api_txt.contains("lib/reduce/reduce.aware"),
+        "expected all eleven lib packs in awarec api:\n{api_txt}"
     );
 
     let _ = fs::remove_dir_all(&dir);

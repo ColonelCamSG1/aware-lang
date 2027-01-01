@@ -1,0 +1,106 @@
+// Pure Aware Baseline Pack — Deterministic Worker-Local Reduction (`lib/reduce/reduce.aware`)
+// Zero externs, zero atomics, zero heap allocations, pure `r [] w []` contracts.
+// Each worker accumulates into its own slot (`r.slots[i]` inside `parallel_for i in 0..r.worker_count`
+// or via `set`/`add`), then merges deterministically in worker order (`0..worker_count`).
+// (Mirror `ReduceInt` with `[Float; REDUCE_MAX_WORKERS]` if floating-point reductions are needed.)
+
+const REDUCE_MAX_WORKERS: Int = 64;
+
+struct GetResult {
+    ok: Bool,
+    value: Int,
+}
+
+struct ReduceInt {
+    worker_count: Int,
+    slots: [Int; REDUCE_MAX_WORKERS],
+}
+
+fn new(worker_count: Int) -> ReduceInt r [] w [] {
+    let clamped = clamp(worker_count, 1, REDUCE_MAX_WORKERS);
+    return ReduceInt {
+        worker_count: clamped,
+        slots: [0; REDUCE_MAX_WORKERS],
+    };
+}
+
+fn reset(inout r: ReduceInt, init_val: Int) -> Void r [] w [] {
+    for i in 0..r.worker_count {
+        r.slots[i] = init_val;
+    }
+}
+
+fn set(inout r: ReduceInt, worker_id: Int, val: Int) -> Bool r [] w [] {
+    if (worker_id < 0 || worker_id >= r.worker_count) {
+        return false;
+    }
+    r.slots[worker_id] = val;
+    return true;
+}
+
+fn add(inout r: ReduceInt, worker_id: Int, delta: Int) -> Bool r [] w [] {
+    if (worker_id < 0 || worker_id >= r.worker_count) {
+        return false;
+    }
+    r.slots[worker_id] += delta;
+    return true;
+}
+
+fn get(in r: ReduceInt, worker_id: Int) -> GetResult r [] w [] {
+    if (worker_id < 0 || worker_id >= r.worker_count) {
+        return GetResult {
+            ok: false,
+            value: 0,
+        };
+    }
+    return GetResult {
+        ok: true,
+        value: r.slots[worker_id],
+    };
+}
+
+fn sum(in r: ReduceInt) -> Int r [] w [] {
+    let mut total = 0;
+    for i in 0..r.worker_count {
+        total += r.slots[i];
+    }
+    return total;
+}
+
+fn min_val(in r: ReduceInt) -> GetResult r [] w [] {
+    if (r.worker_count <= 0) {
+        return GetResult {
+            ok: false,
+            value: 0,
+        };
+    }
+    let mut best = r.slots[0];
+    for i in 1..r.worker_count {
+        if (r.slots[i] < best) {
+            best = r.slots[i];
+        }
+    }
+    return GetResult {
+        ok: true,
+        value: best,
+    };
+}
+
+fn max_val(in r: ReduceInt) -> GetResult r [] w [] {
+    if (r.worker_count <= 0) {
+        return GetResult {
+            ok: false,
+            value: 0,
+        };
+    }
+    let mut best = r.slots[0];
+    for i in 1..r.worker_count {
+        if (r.slots[i] > best) {
+            best = r.slots[i];
+        }
+    }
+    return GetResult {
+        ok: true,
+        value: best,
+    };
+}

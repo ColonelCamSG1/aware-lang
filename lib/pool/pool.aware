@@ -1,0 +1,152 @@
+// Pure Aware Baseline Pack — Sparse-Set Generational Handle Pool (`lib/pool/pool.aware`)
+// Zero externs, zero heap allocations, pure `r [] w []` contracts.
+// Keeps dense caller-owned arrays / SoA tables synchronized via swap-remove indices.
+
+const POOL_MAX_CAP: Int = 256;
+const POOL_INVALID: Int = -1;
+
+struct Handle {
+    id: Int,
+    gen: Int,
+}
+
+struct SpawnResult {
+    ok: Bool,
+    handle: Handle,
+    dense_idx: Int,
+}
+
+struct KillResult {
+    ok: Bool,
+    dst_idx: Int,
+    src_idx: Int,
+}
+
+struct Pool {
+    cap: Int,
+    live_count: Int,
+    next_fresh_id: Int,
+    free_count: Int,
+    sparse: [Int; POOL_MAX_CAP],
+    gen: [Int; POOL_MAX_CAP],
+    dense_to_id: [Int; POOL_MAX_CAP],
+    free_list: [Int; POOL_MAX_CAP],
+}
+
+fn new(capacity: Int) -> Pool r [] w [] {
+    let clamped_cap = clamp(capacity, 1, POOL_MAX_CAP);
+    return Pool {
+        cap: clamped_cap,
+        live_count: 0,
+        next_fresh_id: 0,
+        free_count: 0,
+        sparse: [POOL_INVALID; POOL_MAX_CAP],
+        gen: [1; POOL_MAX_CAP],
+        dense_to_id: [POOL_INVALID; POOL_MAX_CAP],
+        free_list: [POOL_INVALID; POOL_MAX_CAP],
+    };
+}
+
+fn is_alive(in p: Pool, h: Handle) -> Bool r [] w [] {
+    if (h.id < 0 || h.id >= p.cap || h.gen <= 0) {
+        return false;
+    }
+    let dense = p.sparse[h.id];
+    if (dense < 0 || dense >= p.live_count) {
+        return false;
+    }
+    return p.gen[h.id] == h.gen && p.dense_to_id[dense] == h.id;
+}
+
+fn get_dense_idx(in p: Pool, h: Handle) -> Int r [] w [] {
+    if (!is_alive(p, h)) {
+        return POOL_INVALID;
+    }
+    return p.sparse[h.id];
+}
+
+fn handle_at(in p: Pool, dense_idx: Int) -> Handle r [] w [] {
+    if (dense_idx < 0 || dense_idx >= p.live_count) {
+        return Handle {
+            id: POOL_INVALID,
+            gen: 0,
+        };
+    }
+    let slot_id = p.dense_to_id[dense_idx];
+    return Handle {
+        id: slot_id,
+        gen: p.gen[slot_id],
+    };
+}
+
+fn spawn(inout p: Pool) -> SpawnResult r [] w [] {
+    if (p.live_count >= p.cap) {
+        return SpawnResult {
+            ok: false,
+            handle: Handle {
+                id: POOL_INVALID,
+                gen: 0,
+            },
+            dense_idx: POOL_INVALID,
+        };
+    }
+
+    let mut slot_id = p.next_fresh_id;
+    if (p.free_count > 0) {
+        p.free_count -= 1;
+        slot_id = p.free_list[p.free_count];
+    } else {
+        p.next_fresh_id += 1;
+    }
+
+    let dense_idx = p.live_count;
+    p.live_count += 1;
+    p.sparse[slot_id] = dense_idx;
+    p.dense_to_id[dense_idx] = slot_id;
+
+    return SpawnResult {
+        ok: true,
+        handle: Handle {
+            id: slot_id,
+            gen: p.gen[slot_id],
+        },
+        dense_idx: dense_idx,
+    };
+}
+
+fn kill(inout p: Pool, h: Handle) -> KillResult r [] w [] {
+    if (!is_alive(p, h)) {
+        return KillResult {
+            ok: false,
+            dst_idx: POOL_INVALID,
+            src_idx: POOL_INVALID,
+        };
+    }
+
+    let dst = p.sparse[h.id];
+    let last = p.live_count - 1;
+
+    if (dst != last) {
+        let moved_id = p.dense_to_id[last];
+        p.dense_to_id[dst] = moved_id;
+        p.sparse[moved_id] = dst;
+    }
+
+    p.dense_to_id[last] = POOL_INVALID;
+    p.sparse[h.id] = POOL_INVALID;
+    p.live_count = last;
+
+    p.gen[h.id] += 1;
+    if (p.gen[h.id] <= 0) {
+        p.gen[h.id] = 1;
+    }
+
+    p.free_list[p.free_count] = h.id;
+    p.free_count += 1;
+
+    return KillResult {
+        ok: true,
+        dst_idx: dst,
+        src_idx: last,
+    };
+}
