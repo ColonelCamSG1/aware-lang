@@ -1083,6 +1083,7 @@ struct CGenerator<'a> {
     core_fns: Vec<&'a FnDecl>,
 
     soa_names: HashSet<String>,
+    soa_cap_exprs: HashMap<String, String>,
     lease_names: HashSet<String>,
     const_types: HashMap<String, Type>,
     const_int_values: HashMap<String, i64>,
@@ -1342,6 +1343,15 @@ impl<'a> CGenerator<'a> {
             &mut list_elem_types,
         );
 
+        let mut soa_cap_exprs = HashMap::new();
+        for comp in &soa_components {
+            let cap_expr = match &comp.capacity {
+                Some(cap) => format!("{}u", resolve_array_len_map(cap, &const_int_values)),
+                None => "AWARE_SOA_CAPACITY".to_string(),
+            };
+            soa_cap_exprs.insert(comp.name.clone(), cap_expr);
+        }
+
         let mut cg = Self {
             out: String::with_capacity(8192),
             indent: 0,
@@ -1358,6 +1368,7 @@ impl<'a> CGenerator<'a> {
             bridge_fns,
             core_fns,
             soa_names,
+            soa_cap_exprs,
             lease_names,
             const_types,
             const_int_values,
@@ -1634,6 +1645,11 @@ static char **aware_g_argv = NULL;
             .push_str("/* === Stage 4.1: Packed SoA Component Arrays === */\n");
         let comps = self.soa_components.clone();
         for comp in comps {
+            let cap_expr = self
+                .soa_cap_exprs
+                .get(&comp.name)
+                .cloned()
+                .unwrap_or_else(|| "AWARE_SOA_CAPACITY".to_string());
             let _ = writeln!(self.out, "typedef struct {{");
             let _ = writeln!(self.out, "    size_t count;");
             let _ = writeln!(self.out, "    size_t capacity;");
@@ -1641,14 +1657,14 @@ static char **aware_g_argv = NULL;
                 let c_ty = self.c_type(&field.ty);
                 let _ = writeln!(
                     self.out,
-                    "    {c_ty} f_{}[AWARE_SOA_CAPACITY];",
+                    "    {c_ty} f_{}[{cap_expr}];",
                     field.name
                 );
             }
             let _ = writeln!(self.out, "}} AwareSoA_{};", comp.name);
             let _ = writeln!(
                 self.out,
-                "static AwareSoA_{0} aware_soa_{0} = {{ .count = 0, .capacity = AWARE_SOA_CAPACITY }};\n",
+                "static AwareSoA_{0} aware_soa_{0} = {{ .count = 0, .capacity = {cap_expr} }};\n",
                 comp.name
             );
         }
@@ -1679,21 +1695,25 @@ static char **aware_g_argv = NULL;
         let leases = self.lease_components.clone();
         for lease in &leases {
             let name = &lease.name;
+            let cap_expr = match &lease.capacity {
+                Some(cap) => format!("{}u", self.resolve_array_len(cap)),
+                None => "AWARE_LEASE_CAPACITY".to_string(),
+            };
 
             let _ = writeln!(self.out, "typedef struct {{");
-            let _ = writeln!(self.out, "    uint32_t gen[AWARE_LEASE_CAPACITY];");
-            let _ = writeln!(self.out, "    bool occupied[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    uint32_t gen[{cap_expr}];");
+            let _ = writeln!(self.out, "    bool occupied[{cap_expr}];");
             let _ = writeln!(self.out, "    int32_t bucket_head[AWARE_WHEEL_BUCKETS];");
-            let _ = writeln!(self.out, "    int32_t next_in_bucket[AWARE_LEASE_CAPACITY];");
-            let _ = writeln!(self.out, "    uint32_t expire_tick[AWARE_LEASE_CAPACITY];");
-            let _ = writeln!(self.out, "    uint32_t free_stack[AWARE_LEASE_CAPACITY];");
+            let _ = writeln!(self.out, "    int32_t next_in_bucket[{cap_expr}];");
+            let _ = writeln!(self.out, "    uint32_t expire_tick[{cap_expr}];");
+            let _ = writeln!(self.out, "    uint32_t free_stack[{cap_expr}];");
             let _ = writeln!(self.out, "    uint32_t free_top;");
             let _ = writeln!(self.out, "    uint32_t current_tick;");
             for field in &lease.fields {
                 let c_ty = self.c_type(&field.ty);
                 let _ = writeln!(
                     self.out,
-                    "    {c_ty} f_{}[AWARE_LEASE_CAPACITY];",
+                    "    {c_ty} f_{}[{cap_expr}];",
                     field.name
                 );
             }
@@ -1714,7 +1734,7 @@ static char **aware_g_argv = NULL;
             let _ = writeln!(self.out, "    }}");
             let _ = writeln!(
                 self.out,
-                "    for (uint32_t s = 0u; s < AWARE_LEASE_CAPACITY; ++s) {{"
+                "    for (uint32_t s = 0u; s < {cap_expr}; ++s) {{"
             );
             let _ = writeln!(self.out, "        aware_lease_{name}.gen[s] = 1u;");
             let _ = writeln!(self.out, "        aware_lease_{name}.occupied[s] = false;");
@@ -1722,12 +1742,12 @@ static char **aware_g_argv = NULL;
             let _ = writeln!(self.out, "        aware_lease_{name}.expire_tick[s] = 0u;");
             let _ = writeln!(
                 self.out,
-                "        aware_lease_{name}.free_stack[s] = (AWARE_LEASE_CAPACITY - 1u) - s;"
+                "        aware_lease_{name}.free_stack[s] = ({cap_expr} - 1u) - s;"
             );
             let _ = writeln!(self.out, "    }}");
             let _ = writeln!(
                 self.out,
-                "    aware_lease_{name}.free_top = AWARE_LEASE_CAPACITY;"
+                "    aware_lease_{name}.free_top = {cap_expr};"
             );
             let _ = writeln!(self.out, "}}\n");
 
@@ -1738,7 +1758,7 @@ static char **aware_g_argv = NULL;
             );
             let _ = writeln!(
                 self.out,
-                "    return h.gen != 0u && h.slot < AWARE_LEASE_CAPACITY && aware_lease_{name}.occupied[h.slot] && aware_lease_{name}.gen[h.slot] == h.gen;"
+                "    return h.gen != 0u && h.slot < {cap_expr} && aware_lease_{name}.occupied[h.slot] && aware_lease_{name}.gen[h.slot] == h.gen;"
             );
             let _ = writeln!(self.out, "}}\n");
 
@@ -2048,28 +2068,28 @@ static inline double aware_clamp_f64(double v) {
     return (isnan(v) || isinf(v) || v < 0.0) ? 0.0 : v;
 }
 
-static inline size_t aware_clamp_soa_idx(int64_t idx) {
+static inline size_t aware_clamp_soa_idx(int64_t idx, size_t cap) {
     if (idx < 0LL) {
         return 0u;
     }
-    if ((uint64_t)idx >= (uint64_t)AWARE_SOA_CAPACITY) {
-        return (size_t)(AWARE_SOA_CAPACITY - 1u);
+    if ((uint64_t)idx >= (uint64_t)cap) {
+        return cap - 1u;
     }
     return (size_t)idx;
 }
 
-static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, const char *file, int line) {
-    if (idx < 0LL || (uint64_t)idx >= (uint64_t)AWARE_SOA_CAPACITY) {
+static inline size_t aware_check_soa_idx(const char *comp, int64_t idx, size_t cap, const char *file, int line) {
+    if (idx < 0LL || (uint64_t)idx >= (uint64_t)cap) {
         static char err_buf[320];
         snprintf(
             err_buf,
             sizeof(err_buf),
-            "%s SoA index out of bounds at %s:%d (index=%" PRId64 ", cap=%u)",
+            "%s SoA index out of bounds at %s:%d (index=%" PRId64 ", cap=%" PRIu64 ")",
             comp,
             file,
             line,
             idx,
-            AWARE_SOA_CAPACITY
+            (uint64_t)cap
         );
         aware_fail(aware_str(err_buf));
     }
@@ -6012,12 +6032,17 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                     if let Expr::Ident(comp, _) = arr.as_ref() {
                         if self.soa_names.contains(comp) {
                             let idx_code = self.emit_expr(index)?;
+                            let cap_expr = self
+                                .soa_cap_exprs
+                                .get(comp)
+                                .map(String::as_str)
+                                .unwrap_or("AWARE_SOA_CAPACITY");
                             let idx_expr = if self.in_clamp_for(comp) {
-                                format!("aware_clamp_soa_idx({idx_code})")
+                                format!("aware_clamp_soa_idx({idx_code}, {cap_expr})")
                             } else if self.in_checked_soa_for(comp) {
                                 let src_file_c = self.current_source_file_c();
                                 format!(
-                                    "aware_check_soa_idx(\"{comp}\", {idx_code}, {src_file_c}, {})",
+                                    "aware_check_soa_idx(\"{comp}\", {idx_code}, {cap_expr}, {src_file_c}, {})",
                                     span.line
                                 )
                             } else {

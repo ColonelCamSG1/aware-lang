@@ -1,6 +1,8 @@
 // Pure Aware Baseline Pack — Sparse-Set Generational Handle Pool (`lib/pool/pool.aware`)
 // Zero externs, zero heap allocations, pure `r [] w []` contracts.
 // Keeps dense caller-owned arrays / SoA tables synchronized via swap-remove indices.
+// Default capacity is `POOL_MAX_CAP = 1024`; override at compile time via:
+//   `import "lib/pool/pool.aware" with (POOL_MAX_CAP = 10000);`
 
 const POOL_MAX_CAP: Int = 1024;
 const POOL_INVALID: Int = -1;

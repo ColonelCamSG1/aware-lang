@@ -2,6 +2,8 @@
 
 Aware is a statically typed, data-oriented, AI-auditable programming language designed for deterministic games and real-time simulations on Linux and Windows (`x86_64`). Every source construct enforces explicit memory layout, strict OS-boundary isolation, policy-driven component fault handling, and zero-dead-code guarantees at compile time.
 
+> **AI Agent Startup Rule:** Run `awarec api` (or `awarec api lib/ std/ os_bridge/`) first to inspect module signatures, `r`/`w` effects, and compile-time capacity constants instead of reading full `lib/` and `std/` source files upfront. Only open a module's `.aware` source file when debugging or editing that specific module.
+
 ---
 
 ## 1. Toolchain & Compilation Model
@@ -148,23 +150,32 @@ Constants are strictly immutable (assigning to a `const` is a **hard compile err
 Aware rejects arbitrary heap-allocated object graphs in favor of three explicit, cache-friendly memory structures: packed SoA `comp` tables, timing-wheel `lease comp` pools, and stack-allocated value `struct`s.
 
 ### 3.1 `comp` Declarations (Packed SoA Arrays)
-Standard components store dense entity data in packed Structure-of-Arrays (SoA) tables for linear iteration and predictable cache locality. The keyword is strictly `comp`.
+Standard components store dense entity data in packed Structure-of-Arrays (SoA) tables for linear iteration and predictable cache locality. The keyword is strictly `comp`. Default capacity is `1024` (`AWARE_SOA_CAPACITY`); supply an optional compile-time `<N>` literal or `Int` `const` to scale a specific table with zero dynamic heap growth:
 
 ```aware
-comp Position {
+comp Position {                 // default capacity: 1024
     x: Float,
     y: Float,
     z: Float,
 }
+
+const MAX_ENTITIES: Int = 10000;
+comp Transform<MAX_ENTITIES> {  // compile-time capacity override: 10000
+    px: Float,
+    py: Float,
+}
 ```
 
-In C codegen, each field lowers to its own contiguous array (e.g., `aware_soa_Position.f_x[]`, `aware_soa_Position.f_y[]`, `aware_soa_Position.f_z[]`) alongside dense count/capacity metadata.
+In C codegen, each field lowers to its own contiguous array (e.g., `aware_soa_Position.f_x[]`, `aware_soa_Position.f_y[]`, `aware_soa_Position.f_z[]`) alongside dense count/capacity metadata. Pure library modules (such as `lib/pool/pool.aware`, which defaults to `POOL_MAX_CAP = 1024`) support compile-time `Int` constant overrides on `import`:
+```aware
+import "lib/pool/pool.aware" with (POOL_MAX_CAP = 10000);
+```
 
 ### 3.2 `lease comp` Declarations (Timing-Wheel Buckets)
-Ephemeral entities (projectiles, particles, temporary buffs, network sessions) are declared as `lease comp`. Instances live in fixed-overhead **timing-wheel buckets** with bounded lifetimes and automatic expiration.
+Ephemeral entities (projectiles, particles, temporary buffs, network sessions) are declared as `lease comp`. Instances live in fixed-overhead **timing-wheel buckets** with bounded lifetimes and automatic expiration (default capacity `256` via `AWARE_LEASE_CAPACITY`, optionally overridden at compile time with `lease comp Name<N>`):
 
 ```aware
-lease comp Projectile {
+lease comp Projectile<4096> {
     vx: Float,
     vy: Float,
     damage: Int,

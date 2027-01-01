@@ -910,6 +910,15 @@ struct ImportCeilingRecord {
 }
 
 #[derive(Debug, Clone)]
+struct ConstOverrideRecord {
+    const_name: String,
+    value: ArrayLen,
+    span: Span,
+    importer_abs: PathBuf,
+    importer_rel: String,
+}
+
+#[derive(Debug, Clone)]
 struct LoadedModule {
     id: usize,
     rel_path: String,
@@ -923,6 +932,7 @@ struct LoadedModule {
     own_enums: HashSet<String>,
     own_comps: HashSet<String>,
     ceilings: Vec<ImportCeilingRecord>,
+    const_overrides: Vec<ConstOverrideRecord>,
 }
 
 /// Per-imported-function ceiling and origin metadata carried from `ModuleLoader` into Stage 3.
@@ -994,6 +1004,7 @@ impl<'a> ModuleLoader<'a> {
         let mut direct_imports: HashMap<String, PathBuf> = HashMap::new();
         let mut prefix_rel_paths: HashMap<String, String> = HashMap::new();
         let mut child_ceilings: Vec<(PathBuf, ImportCeilingRecord)> = Vec::new();
+        let mut child_overrides: Vec<(PathBuf, Vec<ConstOverrideRecord>)> = Vec::new();
 
         for item in &prog.items {
             let Item::Import(imp) = item else { continue };
@@ -1040,6 +1051,23 @@ impl<'a> ModuleLoader<'a> {
                         imp.path
                     ),
                     help: None,
+                });
+                continue;
+            }
+
+            if !imp.const_overrides.is_empty() && (target_in_bridge || target_is_ext) {
+                self.errors.push(AuditError {
+                    rule: AuditRule::TypeSafety,
+                    file: current_rel.clone(),
+                    span: Some(imp.span),
+                    message: format!(
+                        "cannot use 'with (...)' compile-time const overrides on bridge/extension import '{}'",
+                        imp.path
+                    ),
+                    help: Some(
+                        "compile-time 'with (...)' overrides apply only to pure Aware modules (such as 'lib/' or local '.aware' files)"
+                            .to_string(),
+                    ),
                 });
                 continue;
             }
@@ -1251,9 +1279,22 @@ impl<'a> ModuleLoader<'a> {
                 continue;
             }
 
-            // Deduplication (diamond / repeated imports) while recording every caller's ceiling.
+            let override_recs: Vec<ConstOverrideRecord> = imp
+                .const_overrides
+                .iter()
+                .map(|ov| ConstOverrideRecord {
+                    const_name: ov.name.clone(),
+                    value: ov.value.clone(),
+                    span: ov.span,
+                    importer_abs: abs_path.to_path_buf(),
+                    importer_rel: current_rel.clone(),
+                })
+                .collect();
+
+            // Deduplication (diamond / repeated imports) while recording every caller's ceiling and overrides.
             if let Some(existing) = self.modules.get_mut(&target_abs) {
                 existing.ceilings.push(ceiling);
+                existing.const_overrides.extend(override_recs);
                 continue;
             }
 
@@ -1303,12 +1344,20 @@ impl<'a> ModuleLoader<'a> {
             };
 
             self.discover_file(&target_abs, &child_prog, false);
-            child_ceilings.push((target_abs, ceiling));
+            child_ceilings.push((target_abs.clone(), ceiling));
+            if !override_recs.is_empty() {
+                child_overrides.push((target_abs, override_recs));
+            }
         }
 
         for (target_abs, ceiling) in child_ceilings {
             if let Some(child) = self.modules.get_mut(&target_abs) {
                 child.ceilings.push(ceiling);
+            }
+        }
+        for (target_abs, recs) in child_overrides {
+            if let Some(child) = self.modules.get_mut(&target_abs) {
+                child.const_overrides.extend(recs);
             }
         }
 
@@ -1373,6 +1422,7 @@ impl<'a> ModuleLoader<'a> {
                 own_enums,
                 own_comps,
                 ceilings: Vec::new(),
+                const_overrides: Vec::new(),
             },
         );
         self.load_order.push(abs_path.to_path_buf());
@@ -1382,6 +1432,176 @@ impl<'a> ModuleLoader<'a> {
         let mut merged_items = Vec::new();
         let mut imported_fn_meta = Vec::new();
         let mut std_struct_names = HashSet::new();
+
+        // Seed default top-level Int const values for every loaded module so `with (CONST = N)`
+        // overrides can reference literal or importer-defined Int constants (including transitively).
+        let mut module_const_types: HashMap<(PathBuf, String), Type> = HashMap::new();
+        let mut module_int_consts: HashMap<(PathBuf, String), i64> = HashMap::new();
+        for (mpath, m) in &self.modules {
+            for item in &m.program.items {
+                if let Item::Const(c) = item {
+                    module_const_types.insert((mpath.clone(), c.name.clone()), c.ty.clone());
+                    let int_val = match &c.value {
+                        Expr::IntLit(n, _) => Some(*n),
+                        Expr::Unary {
+                            op: UnaryOp::Neg,
+                            operand,
+                            ..
+                        } => match operand.as_ref() {
+                            Expr::IntLit(n, _) => n.checked_neg(),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(v) = int_val {
+                        module_int_consts.insert((mpath.clone(), c.name.clone()), v);
+                    }
+                }
+            }
+        }
+
+        // Resolve `with (CONST = VALUE)` overrides top-down (importers before children).
+        let mut resolved_overrides: HashMap<PathBuf, HashMap<String, i64>> = HashMap::new();
+        for mod_path in self.load_order.iter().rev().cloned().collect::<Vec<_>>() {
+            let Some(m) = self.modules.get(&mod_path).cloned() else {
+                continue;
+            };
+            if m.const_overrides.is_empty() {
+                continue;
+            }
+            let mut per_mod: HashMap<String, i64> = HashMap::new();
+            for rec in &m.const_overrides {
+                match module_const_types.get(&(mod_path.clone(), rec.const_name.clone())) {
+                    Some(Type::Int) => {}
+                    Some(other_ty) => {
+                        self.errors.push(AuditError {
+                            rule: AuditRule::TypeSafety,
+                            file: rec.importer_rel.clone(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "import 'with' override '{}' in '{}' must target an 'Int' constant, found '{}'",
+                                rec.const_name, m.rel_path, other_ty
+                            ),
+                            help: None,
+                        });
+                        continue;
+                    }
+                    None => {
+                        self.errors.push(AuditError {
+                            rule: AuditRule::TypeSafety,
+                            file: rec.importer_rel.clone(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "cannot override unknown constant '{}' in '{}'",
+                                rec.const_name, m.rel_path
+                            ),
+                            help: Some(format!(
+                                "run 'awarec api {}' to inspect available constants",
+                                m.rel_path
+                            )),
+                        });
+                        continue;
+                    }
+                }
+
+                let resolved_val = match &rec.value {
+                    ArrayLen::Lit(0) => {
+                        self.errors.push(AuditError {
+                            rule: AuditRule::TypeSafety,
+                            file: rec.importer_rel.clone(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "import 'with' override '{}' must be a positive integer (> 0)",
+                                rec.const_name
+                            ),
+                            help: None,
+                        });
+                        continue;
+                    }
+                    ArrayLen::Lit(n) => *n as i64,
+                    ArrayLen::Const(ref_name) => {
+                        let lookup_key = if let Some((prefix, sym)) = ref_name.split_once("::") {
+                            self.modules
+                                .get(&rec.importer_abs)
+                                .and_then(|im| im.direct_imports.get(prefix))
+                                .map(|tpath| (tpath.clone(), sym.to_string()))
+                        } else {
+                            Some((rec.importer_abs.clone(), ref_name.clone()))
+                        };
+                        match lookup_key.and_then(|k| {
+                            module_const_types
+                                .get(&k)
+                                .map(|ty| (ty.clone(), module_int_consts.get(&k).copied()))
+                        }) {
+                            Some((Type::Int, Some(v))) if v > 0 => v,
+                            Some((Type::Int, Some(v))) => {
+                                self.errors.push(AuditError {
+                                    rule: AuditRule::TypeSafety,
+                                    file: rec.importer_rel.clone(),
+                                    span: Some(rec.span),
+                                    message: format!(
+                                        "import 'with' override '{} = {}' must be positive (> 0), found {}",
+                                        rec.const_name, ref_name, v
+                                    ),
+                                    help: None,
+                                });
+                                continue;
+                            }
+                            Some((other_ty, _)) => {
+                                self.errors.push(AuditError {
+                                    rule: AuditRule::TypeSafety,
+                                    file: rec.importer_rel.clone(),
+                                    span: Some(rec.span),
+                                    message: format!(
+                                        "import 'with' override '{} = {}' requires an 'Int' constant, found '{}'",
+                                        rec.const_name, ref_name, other_ty
+                                    ),
+                                    help: None,
+                                });
+                                continue;
+                            }
+                            None => {
+                                self.errors.push(AuditError {
+                                    rule: AuditRule::TypeSafety,
+                                    file: rec.importer_rel.clone(),
+                                    span: Some(rec.span),
+                                    message: format!(
+                                        "unknown constant '{}' in import 'with' override for '{}'",
+                                        ref_name, rec.const_name
+                                    ),
+                                    help: None,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                if let Some(&prev) = per_mod.get(&rec.const_name) {
+                    if prev != resolved_val {
+                        self.errors.push(AuditError {
+                            rule: AuditRule::TypeSafety,
+                            file: rec.importer_rel.clone(),
+                            span: Some(rec.span),
+                            message: format!(
+                                "conflicting import 'with' override for '{}' in '{}': {} vs {}",
+                                rec.const_name, m.rel_path, prev, resolved_val
+                            ),
+                            help: Some(
+                                "use the same compile-time value across all imports of this module"
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                per_mod.insert(rec.const_name.clone(), resolved_val);
+                module_int_consts.insert((mod_path.clone(), rec.const_name.clone()), resolved_val);
+            }
+            if !per_mod.is_empty() {
+                resolved_overrides.insert(mod_path, per_mod);
+            }
+        }
 
         // Collect all global ECS component names across all loaded modules.
         let mut global_comps: HashSet<String> = HashSet::new();
@@ -1481,11 +1701,22 @@ impl<'a> ModuleLoader<'a> {
                         let mut nc = c.clone();
                         nc.name = mangle_mod_symbol(m.id, &m.stem, &c.name);
                         nc.ty = rewriter.rewrite_type(&c.ty, c.span);
-                        nc.value = rewriter.rewrite_expr(&c.value, &[]);
+                        nc.value = if let Some(&ov_val) = resolved_overrides
+                            .get(&mod_path)
+                            .and_then(|map| map.get(&c.name))
+                        {
+                            Expr::IntLit(ov_val, c.span)
+                        } else {
+                            rewriter.rewrite_expr(&c.value, &[])
+                        };
                         merged_items.push(Item::Const(nc));
                     }
                     Item::Component(c) => {
                         let mut nc = c.clone();
+                        if let Some(ArrayLen::Const(name)) = &c.capacity {
+                            nc.capacity =
+                                Some(ArrayLen::Const(rewriter.resolve_const_len_name(name, c.span)));
+                        }
                         for f in &mut nc.fields {
                             f.ty = rewriter.rewrite_type(&f.ty, f.span);
                         }
@@ -1493,6 +1724,10 @@ impl<'a> ModuleLoader<'a> {
                     }
                     Item::LeaseComponent(c) => {
                         let mut nc = c.clone();
+                        if let Some(ArrayLen::Const(name)) = &c.capacity {
+                            nc.capacity =
+                                Some(ArrayLen::Const(rewriter.resolve_const_len_name(name, c.span)));
+                        }
                         for f in &mut nc.fields {
                             f.ty = rewriter.rewrite_type(&f.ty, f.span);
                         }
@@ -5363,6 +5598,26 @@ impl<'a> Auditor<'a> {
         for item in &self.program.items {
             match item {
                 Item::Component(c) | Item::LeaseComponent(c) => {
+                    if let Some(cap) = &c.capacity {
+                        self.validate_array_len(cap, c.span);
+                        if matches!(item, Item::LeaseComponent(_)) {
+                            if let Some(n) = self.resolve_fixed_str_cap(cap) {
+                                if n > i32::MAX as usize {
+                                    self.push_error(
+                                        AuditRule::TypeSafety,
+                                        self.source_path.clone(),
+                                        Some(c.span),
+                                        format!(
+                                            "lease component '{}' capacity {} exceeds maximum supported lease pool size ({})",
+                                            c.name,
+                                            n,
+                                            i32::MAX
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for f in &c.fields {
                         self.validate_type_array_lens(&f.ty, f.span);
                         self.reject_slice_type(&f.ty, &format!("component field '{}.{}'", c.name, f.name), f.span);

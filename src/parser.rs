@@ -30,18 +30,27 @@ pub struct ConstDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ConstOverride {
+    pub name: String,
+    pub value: ArrayLen,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub path: String,
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub has_reads_clause: bool,
     pub has_writes_clause: bool,
+    pub const_overrides: Vec<ConstOverride>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentDecl {
     pub name: String,
+    pub capacity: Option<ArrayLen>,
     pub fields: Vec<Field>,
     pub span: Span,
 }
@@ -579,6 +588,8 @@ impl Parser {
         let mut writes: Vec<String> = Vec::new();
         let mut has_reads_clause = false;
         let mut has_writes_clause = false;
+        let mut const_overrides: Vec<ConstOverride> = Vec::new();
+        let mut has_with_clause = false;
 
         loop {
             match self.peek_kind() {
@@ -596,6 +607,41 @@ impl Parser {
                     has_writes_clause = true;
                     writes = self.parse_contract_list("w")?;
                 }
+                TokenKind::Ident(kw) if kw == "with" => {
+                    if has_with_clause {
+                        return Err(self.error_here("duplicate 'with' clause in import"));
+                    }
+                    has_with_clause = true;
+                    self.advance();
+                    self.expect(&TokenKind::LParen, "expected '(' after 'with'")?;
+                    if self.check(&TokenKind::RParen) {
+                        return Err(self.error_here(
+                            "expected at least one 'CONST = VALUE' override inside 'with (...)'",
+                        ));
+                    }
+                    loop {
+                        let (cname, cspan) =
+                            self.expect_ident("expected constant name in 'with (...)'")?;
+                        self.expect(
+                            &TokenKind::Eq,
+                            "expected '=' after constant name in 'with (...)'",
+                        )?;
+                        let val = self.parse_array_len()?;
+                        let val_end = self.tokens[self.pos.saturating_sub(1)].span;
+                        const_overrides.push(ConstOverride {
+                            name: cname,
+                            value: val,
+                            span: cspan.merge(val_end),
+                        });
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "expected ')' after 'with (...)' overrides")?;
+                }
                 _ => break,
             }
         }
@@ -609,6 +655,7 @@ impl Parser {
             writes,
             has_reads_clause,
             has_writes_clause,
+            const_overrides,
             span: start_span.merge(end_span),
         })
     }
@@ -689,6 +736,13 @@ impl Parser {
         };
 
         let (name, _) = self.expect_ident("expected component name")?;
+        let capacity = if self.eat(&TokenKind::Lt) {
+            let cap = self.parse_array_len()?;
+            self.expect(&TokenKind::Gt, "expected '>' after component capacity")?;
+            Some(cap)
+        } else {
+            None
+        };
         self.expect(&TokenKind::LBrace, "expected '{' after component name")?;
 
         let mut fields = Vec::new();
@@ -710,6 +764,7 @@ impl Parser {
         let end_tok = self.expect(&TokenKind::RBrace, "expected '}' to close component")?;
         Ok(ComponentDecl {
             name,
+            capacity,
             fields,
             span: start_span.merge(end_tok.span),
         })

@@ -57,6 +57,8 @@ include!(concat!(env!("OUT_DIR"), "/win32_assets.rs"));
 const TEMPLATE_GEMINI_CHEATSHEET: &str = r#"# Aware AI Cheat Sheet
 
 > Compact project quick-reference for the **Aware Programming Language Specification** (`awarec`).
+>
+> **AI Startup Rule:** Run `awarec api` first to inspect module signatures, `r`/`w` contracts, and capacity constants instead of reading full `lib/` and `std/` source files upfront. Only open source files when debugging or editing a specific module.
 
 ## Essential Commands
 
@@ -74,8 +76,8 @@ awarec lock                        # Recompute bridge.lock SHA-256 hashes & expo
 - **Types:** `Int` (`i64`), `Float` (`f64`), `Bool`, `String` (view), `Str<N>` (fixed zero-heap string), `[T; N]`, `List<T>`, `Void`.
 - **Bindings & Casts:** `let x = 10;` / `let mut y = 2.0;` (inferred); explicit numeric casts only (`x as Float`, `y as Int`, `to_float(x)`, `to_int(y)`).
 - **Data Layout:**
-  - `comp Name { field: Type, }` — packed SoA table (`Name[i].field`).
-  - `lease comp Name { field: Type, }` — timing-wheel pool with expiring handles.
+  - `comp Name { field: Type, }` — packed SoA table (`Name[i].field`; default cap `1024`, override at compile time via `comp Name<10000>` or `comp Name<MAX_CONST>`).
+  - `lease comp Name { field: Type, }` — timing-wheel pool with expiring handles (default cap `256`, override via `lease comp Name<4096>`).
   - `struct Name { field: Type, }` — stack value type (`r [] w []`).
   - `enum Name { A, B(Int), }` + exhaustive `match val { Name::A => { ... }, Name::B(n) => { ... }, }`.
   - `const LIMIT: Int = 64;` — top-level compile-time constant (readable with `r []`).
@@ -84,7 +86,7 @@ awarec lock                        # Recompute bridge.lock SHA-256 hashes & expo
   fn step(dt: Float, in cfg: Config, inout buf: [Float]) -> Void r [Pos, Vel] w [Pos] { ... }
   ```
 - **Loops & Fault Policies:** `while (cond) { ... }`, `for i in 0..n { ... }` (`for _ in 0..n` when unused), `parallel_for i in 0..n { ... }` (pure `r [] w []`, writes at `[i]` only), `try <rollback|clamp|skip|halt> (CompA, ...) { ... }` (omit `catch` by default; avoid `try rollback` in loops).
-- **Imports:** `import "mod.aware" r [...] w [...];` namespaces symbols as `mod::fn_name(...)`. Built-ins: `std/str.aware` (`str::`), `std/vec.aware` (`vec::`), `std/rng.aware` (`rng::`), `std/fs.aware` (`fs::`), and locked bridges in `os_bridge/` (`io`, `fs`, `proc`, `sdl3`, `gfx3d`, `audio`, `net`).
+- **Imports:** `import "mod.aware" r [...] w [...] with (CONST = N);` namespaces symbols as `mod::fn_name(...)` (`with (...)` optionally overrides compile-time `Int` capacity constants like `import "lib/pool/pool.aware" with (POOL_MAX_CAP = 10000);`). Built-ins: `std/str.aware` (`str::`), `std/vec.aware` (`vec::`), `std/rng.aware` (`rng::`), `std/fs.aware` (`fs::`), and locked bridges in `os_bridge/` (`io`, `fs`, `proc`, `sdl3`, `gfx3d`, `audio`, `net`).
 
 ## The 6 AI-Audit Rules (Hard Compile Errors)
 

@@ -14,7 +14,7 @@ fn cli_v0420_line_directives_and_runtime_trap_messages() {
         .expect("failed to run awarec init");
     assert!(init_out.status.success());
 
-    // 0. Verify version matches Cargo.toml (0.44.3)
+    // 0. Verify version matches Cargo.toml (0.44.4)
     let ver_out = Command::new(bin)
         .arg("--version")
         .output()

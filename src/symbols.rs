@@ -107,6 +107,7 @@ pub struct CompSig {
     pub file: String,
     pub module: String,
     pub is_lease: bool,
+    pub capacity: Option<String>,
     pub fields: Vec<FieldSig>,
     pub decl_span: Span,
     pub name_span: Span,
@@ -115,15 +116,19 @@ pub struct CompSig {
 impl CompSig {
     pub fn format_compact(&self) -> String {
         let kw = if self.is_lease { "lease comp" } else { "comp" };
+        let cap_suffix = match &self.capacity {
+            Some(cap) => format!("<{cap}>"),
+            None => String::new(),
+        };
         if self.fields.is_empty() {
-            return format!("{kw} {} {{}}", self.name);
+            return format!("{kw} {}{cap_suffix} {{}}", self.name);
         }
         let fields: Vec<String> = self
             .fields
             .iter()
             .map(|f| format!("{}: {}", f.name, f.ty))
             .collect();
-        format!("{kw} {} {{ {} }}", self.name, fields.join(", "))
+        format!("{kw} {}{cap_suffix} {{ {} }}", self.name, fields.join(", "))
     }
 }
 
@@ -546,6 +551,7 @@ impl FileIndex {
                         file: file_display.to_string(),
                         module: module_stem.clone(),
                         is_lease: false,
+                        capacity: c.capacity.as_ref().map(|cap| cap.to_string()),
                         fields,
                         decl_span: c.span,
                         name_span,
@@ -587,6 +593,7 @@ impl FileIndex {
                         file: file_display.to_string(),
                         module: module_stem.clone(),
                         is_lease: true,
+                        capacity: c.capacity.as_ref().map(|cap| cap.to_string()),
                         fields,
                         decl_span: c.span,
                         name_span,
@@ -731,6 +738,10 @@ impl FileIndex {
             match item {
                 Item::Import(imp) => {
                     index.collect_contract_refs(tokens, &imp.reads, &imp.writes, imp.span, &top_level_kinds);
+                    for ov in &imp.const_overrides {
+                        let rhs_span = span_after_token_kind(tokens, ov.span, &TokenKind::Eq);
+                        index.collect_array_len_ref(tokens, &ov.value, rhs_span);
+                    }
                 }
                 Item::Struct(s) => {
                     for f in &s.fields {
@@ -739,6 +750,9 @@ impl FileIndex {
                     }
                 }
                 Item::Component(c) | Item::LeaseComponent(c) => {
+                    if let Some(cap) = &c.capacity {
+                        index.collect_array_len_ref(tokens, cap, c.span);
+                    }
                     for f in &c.fields {
                         let ty_span = span_after_token_kind(tokens, f.span, &TokenKind::Colon);
                         index.collect_type_refs(tokens, &f.ty, ty_span, &top_level_kinds);
