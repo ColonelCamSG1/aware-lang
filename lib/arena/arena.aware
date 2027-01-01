@@ -68,7 +68,7 @@ fn range_remaining(in a: RangeArena) -> Int r [] w [] {
 }
 
 fn alloc_range(inout a: RangeArena, count: Int) -> RangeResult r [] w [] {
-    if (count < 0 || a.len + count > a.cap) {
+    if (count < 0 || count > a.cap - a.len) {
         return RangeResult {
             ok: false,
             start: ARENA_INVALID,

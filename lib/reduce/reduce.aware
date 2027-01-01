@@ -2,9 +2,11 @@
 // Zero externs, zero atomics, zero heap allocations, pure `r [] w []` contracts.
 // Each worker slot is spaced by `REDUCE_STRIDE = 8` (64 bytes for 8-byte `Int`/`Float`)
 // to avoid false sharing across CPU cache lines.
-// Use the provided helpers (`set`/`add`/`get`, `set_float`/`add_float`/`get_float`) so you
-// never have to compute the stride manually; direct `parallel_for` writes should target
-// `slot_index(worker_id)` (`worker_id * REDUCE_STRIDE`) and merge via `sum`/`min_val`/`max_val`.
+// Concurrency model: fork-join `parallel_for` epochs (no hardware atomics).
+// Outside `parallel_for`, use the provided helpers (`set`/`add`/`get`, `set_float`/`add_float`/`get_float`).
+// Inside `parallel_for` (for E0307-safe index-only writes and multi-threaded dispatch above the 256-item
+// cutoff), iterate `parallel_for idx in 0..reduce::REDUCE_SLOTS_LEN` with `if (idx % reduce::REDUCE_STRIDE == 0)`
+// writing directly to `r.slots[idx]`, then merge deterministically after the loop via `sum`/`min_val`/`max_val`.
 
 const REDUCE_MAX_WORKERS: Int = 64;
 const REDUCE_STRIDE: Int = 8;

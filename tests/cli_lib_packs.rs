@@ -991,6 +991,25 @@ fn main() -> Int r [] w [OsConsole] {
         return 21;
     }
 
+    // RangeArena rejects near-INT64_MAX counts without signed overflow or corrupting `len`
+    let mut ov_ra = arena::new_range(16);
+    let seed_r = arena::alloc_range(ov_ra, 5);
+    let max_i64 = 9223372036854775807;
+    let ov1 = arena::alloc_range(ov_ra, max_i64);
+    let ov2 = arena::alloc_range(ov_ra, max_i64 - 2);
+    if (!seed_r.ok
+        || ov1.ok
+        || ov1.start != arena::ARENA_INVALID
+        || ov1.count != 0
+        || ov2.ok
+        || ov2.start != arena::ARENA_INVALID
+        || ov2.count != 0
+        || ov_ra.len != 5
+        || arena::range_remaining(ov_ra) != 11)
+    {
+        return 22;
+    }
+
     os_println("PASS: lib/arena");
     return 0;
 }
@@ -1091,11 +1110,14 @@ fn main() -> Int r [] w [OsConsole] {
         return 8;
     }
 
-    // Direct strided parallel_for write + deterministic ordered merge
+    // Direct strided multi-threaded parallel_for write (0..REDUCE_SLOTS_LEN >= 256 cutoff) + deterministic merge
     reduce::reset(r, 0);
-    parallel_for s in 0..32 {
-        if (s % reduce::REDUCE_STRIDE == 0) {
-            r.slots[s] = ((s / reduce::REDUCE_STRIDE) + 1) * 10;
+    parallel_for idx in 0..reduce::REDUCE_SLOTS_LEN {
+        if (idx % reduce::REDUCE_STRIDE == 0) {
+            let w = idx / reduce::REDUCE_STRIDE;
+            if (w < r.worker_count) {
+                r.slots[idx] = (w + 1) * 10;
+            }
         }
     }
     let pmn = reduce::min_val(r);
