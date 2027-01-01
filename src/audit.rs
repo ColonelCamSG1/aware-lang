@@ -13414,6 +13414,9 @@ impl<'a> LivenessTracker<'a> {
             let vid = VarId(idx);
             if !self.ever_read_vars.contains(&vid) {
                 unread_vars.insert(vid);
+                if var.name.starts_with("__") {
+                    continue;
+                }
                 let fn_disp = demangle_mod_symbol(&self.func.name);
                 if self.mutated_list_vars.contains(&vid) {
                     errors.push(AuditError {

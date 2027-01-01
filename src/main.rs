@@ -62,8 +62,8 @@ const TEMPLATE_GEMINI_CHEATSHEET: &str = r#"# Aware AI Cheat Sheet
 
 ## Common AI Gotchas
 
-- **`in`/`inout` in signatures only (`E0201`):** Put `in`/`inout` only on `fn` parameters (`fn step(inout p: Pool)`), never at call sites (`step(p)`, not `step(inout p)`).
-- **`parallel_for` & unused `reduce::set*` bindings (`E0307` / `E0302`):** `parallel_for` cannot read/write `comp` tables directly—use plain arrays/slices with pure `r [] w []`. Avoid unused bindings like `let __ok_0 = reduce::set(...);` (`E0302`); check the `Bool` result or call `reduce::set(...)` as a statement.
+- **`in`/`inout` in signatures only & aggregate types only (`E0201` / `E0307`):** Put `in`/`inout` only on `fn` parameters (`fn step(inout p: Pool)`), never at call sites (`step(p)`, not `step(inout p)`). `in`/`inout` only accept structs, fixed arrays (`[T; N]`), or slices (`[T]`)—not scalar `Int`/`Float`/`Bool`.
+- **`parallel_for` purity & `reduce::set*` (`E0307`):** `parallel_for` cannot read/write `comp` tables directly and rejects `reduce::set(red, w, val)` with `E0307` because `red` is an outer mutable struct. Write to a plain array (`arr[w] = val`) inside a pure `r [] w []` `parallel_for` loop and call `reduce::set` outside the loop.
 - **Flat `os_bridge/` exports (`E0307`):** Call `os_bridge/` functions bare (`os_println(...)`, `os_log(...)`), **not** namespaced (`io::os_println(...)` fails with `E0307`). Only `std/`, `lib/`, and local modules use `mod::fn(...)`.
 
 ## Essential Commands

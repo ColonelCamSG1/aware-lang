@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.44.5 Alpha ]
+                       [ v0.44.6 Alpha ]
 
 ---
 
@@ -88,7 +88,7 @@ Extracts to `%LOCALAPPDATA%\Aware`, adds it to your User `PATH`, and verifies `a
 curl -fsSL https://raw.githubusercontent.com/ColonelCamSG1/aware-lang/main/install.sh | sh
 ```
 
-Extracts to `~/.aware` (and symlinks `~/.local/bin/awarec` when `~/.local/bin` is on your `PATH`), then verifies `awarec --version`. Refuses to silently downgrade/shadow a newer local `awarec` (e.g., `~/.cargo/bin/awarec`) unless `AWARE_FORCE_DOWNGRADE=1` is set; pin a specific tag with `AWARE_VERSION=v0.44.5`.
+Extracts to `~/.aware` (and symlinks `~/.local/bin/awarec` when `~/.local/bin` is on your `PATH`), then verifies `awarec --version`. Refuses to silently downgrade/shadow a newer local `awarec` (e.g., `~/.cargo/bin/awarec`) unless `AWARE_FORCE_DOWNGRADE=1` is set; pin a specific tag with `AWARE_VERSION=v0.44.6`.
 
 ### Prerequisites
 

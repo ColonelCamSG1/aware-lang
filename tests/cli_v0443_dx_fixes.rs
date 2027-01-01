@@ -193,5 +193,66 @@ fn main() -> Int r [] w [] {
         "E0301 must not flag unused functions in lib/reduce:\n{orphan_json}"
     );
 
+    // 4. Rule 2 (`E0302`) respects `__` prefix on intentionally unused locals & params,
+    //    while still flagging normal unread variables (suggesting `__name`, never `____name`).
+    fs::write(
+        dir.join("double_underscore_ok.aware"),
+        r#"import "lib/reduce/reduce.aware";
+
+fn helper(__ignored_param: Int, val: Int) -> Int r [] w [] {
+    let __h_gen = val + 1;
+    let mut r = reduce::new(2);
+    let __ok = reduce::set(r, 0, val);
+    return reduce::sum(r);
+}
+
+fn main() -> Int r [] w [] {
+    let __unused_local = 123;
+    return helper(99, 0);
+}
+"#,
+    )
+    .unwrap();
+    let du_chk = Command::new(bin)
+        .args(["check", "--json", "double_underscore_ok.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to check double_underscore_ok.aware");
+    assert!(
+        du_chk.status.success() && String::from_utf8_lossy(&du_chk.stdout).trim() == "[]",
+        "__-prefixed unused locals/params must pass E0302 cleanly:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&du_chk.stdout),
+        String::from_utf8_lossy(&du_chk.stderr)
+    );
+    let du_run = Command::new(bin)
+        .args(["run", "double_underscore_ok.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run double_underscore_ok.aware");
+    assert!(du_run.status.success());
+
+    fs::write(
+        dir.join("unread_normal.aware"),
+        r#"fn main() -> Int r [] w [] {
+    let h_gen = 7;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let unread_chk = Command::new(bin)
+        .args(["check", "--json", "unread_normal.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to check unread_normal.aware");
+    assert!(!unread_chk.status.success());
+    let unread_json = String::from_utf8_lossy(&unread_chk.stdout);
+    assert!(
+        unread_json.contains(r#""code":"E0302""#)
+            && unread_json.contains("__h_gen")
+            && !unread_json.contains("____"),
+        "expected E0302 suggesting __h_gen, got:\n{unread_json}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

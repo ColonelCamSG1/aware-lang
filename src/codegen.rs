@@ -4458,6 +4458,9 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
         for p in &f.params {
             let resolved_pty = self.resolve_type(&p.ty);
             root.insert(p.name.clone(), resolved_pty.clone());
+            if p.name.starts_with("__") {
+                let _ = writeln!(self.out, "    (void)aware_v_{};", p.name);
+            }
             if p.mode != ParamMode::Value {
                 if matches!(&resolved_pty, Type::Slice(_)) {
                     self.slice_params.insert(p.name.clone(), p.mode);
@@ -4594,6 +4597,10 @@ static inline void aware_prop_fprint_escaped_str(FILE *fp, AwareString s) {{
                 };
                 self.write_indent();
                 let _ = writeln!(self.out, "{c_ty} aware_v_{name} = {val_code};");
+                if name.starts_with("__") {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "(void)aware_v_{name};");
+                }
                 if let Some(top) = self.var_scopes.last_mut() {
                     top.insert(name.clone(), resolved_ty);
                 }
