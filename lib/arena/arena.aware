@@ -1,10 +1,12 @@
 // Pure Aware Baseline Pack — Checkpoint Scratch Arena (`lib/arena/arena.aware`)
 // Zero externs, zero heap allocations, pure `r [] w []` contracts.
-// Supports nested `save`/`restore` checkpoints matching Aware's `brief`/`loan` mental model.
-// Use `push`/`get`/`set` for `Int` scratch values or `alloc_range` to reserve contiguous
-// index ranges into caller-owned typed arrays (`[T; N]` / parallel SoA buffers).
+// Supports nested `save`/`restore` checkpoints matching Aware's `brief`/`loan` mental model:
+//   - `RangeArena`: zero-storage range allocator (`new_range`, `range_save`, `range_restore`,
+//     `range_clear`, `range_remaining`, `alloc_range`) for caller-owned typed arrays / SoA buffers.
+//   - `Arena`: bounds-checked `Int` scratch buffer up to `ARENA_MAX_CAP = 1024`
+//     (`new`, `save`, `restore`, `clear`, `remaining`, `push`, `get`, `set`).
 
-const ARENA_MAX_CAP: Int = 256;
+const ARENA_MAX_CAP: Int = 1024;
 const ARENA_INVALID: Int = -1;
 
 struct PushResult {
@@ -23,11 +25,66 @@ struct RangeResult {
     count: Int,
 }
 
+struct RangeArena {
+    cap: Int,
+    len: Int,
+}
+
 struct Arena {
     cap: Int,
     len: Int,
     data: [Int; ARENA_MAX_CAP],
 }
+
+// --- RangeArena (zero-storage range allocator for caller-owned typed arrays) ---
+
+fn new_range(capacity: Int) -> RangeArena r [] w [] {
+    return RangeArena {
+        cap: max(1, capacity),
+        len: 0,
+    };
+}
+
+fn range_save(in a: RangeArena) -> Int r [] w [] {
+    return a.len;
+}
+
+fn range_restore(inout a: RangeArena, mark: Int) -> Bool r [] w [] {
+    if (mark < 0 || mark > a.len) {
+        return false;
+    }
+    a.len = mark;
+    return true;
+}
+
+fn range_clear(inout a: RangeArena) -> Void r [] w [] {
+    if (!range_restore(a, 0)) {
+        a.len = 0;
+    }
+}
+
+fn range_remaining(in a: RangeArena) -> Int r [] w [] {
+    return a.cap - a.len;
+}
+
+fn alloc_range(inout a: RangeArena, count: Int) -> RangeResult r [] w [] {
+    if (count < 0 || a.len + count > a.cap) {
+        return RangeResult {
+            ok: false,
+            start: ARENA_INVALID,
+            count: 0,
+        };
+    }
+    let start = a.len;
+    a.len += count;
+    return RangeResult {
+        ok: true,
+        start: start,
+        count: count,
+    };
+}
+
+// --- Arena (bounds-checked Int scratch buffer) ---
 
 fn new(capacity: Int) -> Arena r [] w [] {
     let clamped_cap = clamp(capacity, 1, ARENA_MAX_CAP);
@@ -95,24 +152,4 @@ fn set(inout a: Arena, index: Int, val: Int) -> Bool r [] w [] {
     }
     a.data[index] = val;
     return true;
-}
-
-fn alloc_range(inout a: Arena, count: Int) -> RangeResult r [] w [] {
-    if (count < 0 || a.len + count > a.cap) {
-        return RangeResult {
-            ok: false,
-            start: ARENA_INVALID,
-            count: 0,
-        };
-    }
-    let start = a.len;
-    for i in 0..count {
-        a.data[start + i] = 0;
-    }
-    a.len += count;
-    return RangeResult {
-        ok: true,
-        start: start,
-        count: count,
-    };
 }

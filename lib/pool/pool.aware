@@ -2,7 +2,7 @@
 // Zero externs, zero heap allocations, pure `r [] w []` contracts.
 // Keeps dense caller-owned arrays / SoA tables synchronized via swap-remove indices.
 
-const POOL_MAX_CAP: Int = 256;
+const POOL_MAX_CAP: Int = 1024;
 const POOL_INVALID: Int = -1;
 
 struct Handle {

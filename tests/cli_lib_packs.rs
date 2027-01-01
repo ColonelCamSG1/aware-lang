@@ -849,6 +849,13 @@ fn main() -> Int r [] w [OsConsole] {
         return 12;
     }
 
+    // 6. Capacity limit raised to 1024 with safe clamping
+    let p_lo = pool::new(0);
+    let p_hi = pool::new(2048);
+    if (pool::POOL_MAX_CAP != 1024 || p_lo.cap != 1 || p_hi.cap != 1024) {
+        return 13;
+    }
+
     os_println("PASS: lib/pool");
     return 0;
 }
@@ -882,18 +889,16 @@ fn main() -> Int r [] w [OsConsole] {
     );
     assert!(!String::from_utf8_lossy(&pool_run.stderr).contains("unaudited"));
 
-    // 8. Verify `lib/arena/arena.aware`: nested save/restore, clear, invalid restore, bounds, capacity
+    // 8. Verify `lib/arena/arena.aware`: RangeArena + Arena Int scratch, 1024 cap clamping, nested save/restore
     fs::write(
         dir.join("test_arena.aware"),
         r#"import "lib/arena/arena.aware";
 
 fn main() -> Int r [] w [OsConsole] {
-    let mut a = arena::new(4);
-    let mut floats: [Float; 4] = [0.0; 4];
-
-    // 1. Push and read/write with bounds checks
+    // A. `Arena` bounds-checked Int scratch storage + 1024 capacity limit
+    let mut a = arena::new(3);
     let p0 = arena::push(a, 11);
-    if (!p0.ok || p0.index != 0 || a.len != 1 || arena::remaining(a) != 3) {
+    if (!p0.ok || p0.index != 0 || a.len != 1 || arena::remaining(a) != 2) {
         return 1;
     }
     let g0 = arena::get(a, 0);
@@ -903,62 +908,87 @@ fn main() -> Int r [] w [OsConsole] {
     if (!arena::set(a, 0, 22) || arena::get(a, 0).value != 22) {
         return 3;
     }
-    // Out-of-bounds get/set fail cleanly
     if (arena::get(a, -1).ok || arena::get(a, 1).ok || arena::set(a, -1, 0) || arena::set(a, 1, 0)) {
         return 4;
     }
 
-    // 2. Nested save/restore scopes + caller-owned typed array slice via alloc_range
     let outer_mark = arena::save(a);
-    let r = arena::alloc_range(a, 2);
-    if (!r.ok || r.start != 1 || r.count != 2 || a.len != 3) {
+    let p1 = arena::push(a, 33);
+    let inner_mark = arena::save(a);
+    let p2 = arena::push(a, 99);
+    let overflow_push = arena::push(a, 123);
+    if (!p1.ok || p1.index != 1 || !p2.ok || p2.index != 2 || a.len != 3 || arena::remaining(a) != 0) {
         return 5;
     }
-    floats[r.start] = 1.5;
-    floats[r.start + 1] = 2.5;
-    if (abs(floats[1] + floats[2] - 4.0) > 0.001) {
+    if (overflow_push.ok || overflow_push.index != arena::ARENA_INVALID) {
         return 6;
     }
-
-    let inner_mark = arena::save(a);
-    let p3 = arena::push(a, 99);
-    if (!p3.ok || p3.index != 3 || a.len != 4 || arena::remaining(a) != 0) {
+    if (!arena::restore(a, inner_mark) || a.len != 2 || arena::get(a, 2).ok) {
         return 7;
     }
-
-    // 3. Hitting capacity fails cleanly for both push and alloc_range
-    let overflow_push = arena::push(a, 123);
-    let overflow_range = arena::alloc_range(a, 1);
-    let neg_range = arena::alloc_range(a, -1);
-    if (overflow_push.ok
-        || overflow_push.index != arena::ARENA_INVALID
-        || overflow_range.ok
-        || overflow_range.start != arena::ARENA_INVALID
-        || overflow_range.count != 0
-        || neg_range.ok)
-    {
+    if (arena::restore(a, -1) || arena::restore(a, 3) || a.len != 2) {
         return 8;
     }
-
-    // 4. Inner restore rewinds cleanly; rewound slot becomes out-of-bounds
-    if (!arena::restore(a, inner_mark) || a.len != 3 || arena::get(a, 3).ok) {
+    if (!arena::restore(a, outer_mark) || a.len != 1 || arena::get(a, 0).value != 22 || arena::get(a, 1).ok) {
         return 9;
     }
-
-    // 5. Invalid / forward restore is rejected and never grows len forward
-    if (arena::restore(a, -1) || arena::restore(a, 4) || a.len != 3) {
+    arena::clear(a);
+    if (a.len != 0 || arena::remaining(a) != 3 || arena::get(a, 0).ok) {
         return 10;
     }
 
-    // 6. Outer restore rewinds back to outer_mark (preserving slot 0)
-    if (!arena::restore(a, outer_mark) || a.len != 1 || arena::get(a, 0).value != 22 || arena::get(a, 1).ok) {
+    let a_lo = arena::new(0);
+    let a_hi = arena::new(2048);
+    if (arena::ARENA_MAX_CAP != 1024 || a_lo.cap != 1 || a_hi.cap != 1024) {
         return 11;
     }
 
-    // 7. clear() resets len to 0
-    arena::clear(a);
-    if (a.len != 0 || arena::remaining(a) != 4 || arena::get(a, 0).ok) {
+    // B. `RangeArena` zero-storage range allocator for caller-owned typed arrays + large capacities
+    let mut ra = arena::new_range(4);
+    let mut floats: [Float; 4] = [0.0; 4];
+    let r_outer = arena::range_save(ra);
+    let s1 = arena::alloc_range(ra, 2);
+    if (!s1.ok || s1.start != 0 || s1.count != 2 || ra.len != 2 || arena::range_remaining(ra) != 2) {
         return 12;
+    }
+    floats[s1.start] = 1.5;
+    floats[s1.start + 1] = 2.5;
+    if (abs(floats[0] + floats[1] - 4.0) > 0.001) {
+        return 13;
+    }
+
+    let r_inner = arena::range_save(ra);
+    let s2 = arena::alloc_range(ra, 2);
+    let s_over = arena::alloc_range(ra, 1);
+    let s_neg = arena::alloc_range(ra, -1);
+    if (!s2.ok || s2.start != 2 || s2.count != 2 || arena::range_remaining(ra) != 0) {
+        return 14;
+    }
+    if (s_over.ok || s_over.start != arena::ARENA_INVALID || s_over.count != 0 || s_neg.ok) {
+        return 15;
+    }
+    if (!arena::range_restore(ra, r_inner) || ra.len != 2) {
+        return 16;
+    }
+    if (arena::range_restore(ra, -1) || arena::range_restore(ra, 3) || ra.len != 2) {
+        return 17;
+    }
+    if (!arena::range_restore(ra, r_outer) || ra.len != 0) {
+        return 18;
+    }
+    let s3 = arena::alloc_range(ra, 3);
+    if (!s3.ok || ra.len != 3) {
+        return 19;
+    }
+    arena::range_clear(ra);
+    if (ra.len != 0 || arena::range_remaining(ra) != 4) {
+        return 20;
+    }
+
+    // RangeArena accepts caller-managed capacities larger than ARENA_MAX_CAP
+    let big_ra = arena::new_range(4096);
+    if (big_ra.cap != 4096 || arena::range_remaining(big_ra) != 4096) {
+        return 21;
     }
 
     os_println("PASS: lib/arena");
@@ -994,40 +1024,61 @@ fn main() -> Int r [] w [OsConsole] {
     );
     assert!(!String::from_utf8_lossy(&arena_run.stderr).contains("unaudited"));
 
-    // 9. Verify `lib/reduce/reduce.aware`: reset, set/add, OOB rejection, deterministic merges + parallel_for
+    // 9. Verify `lib/reduce/reduce.aware`: cache-line stride isolation, ReduceInt + ReduceFloat, parallel_for
     fs::write(
         dir.join("test_reduce.aware"),
         r#"import "lib/reduce/reduce.aware";
 
+fn approx(a: Float, b: Float) -> Bool r [] w [] {
+    return abs(a - b) < 0.001;
+}
+
 fn main() -> Int r [] w [OsConsole] {
-    let mut r = reduce::new(4);
-    if (r.worker_count != 4 || reduce::sum(r) != 0) {
+    // 1. Verify cache-line stride constants and worker slot isolation
+    if (reduce::REDUCE_MAX_WORKERS != 64
+        || reduce::REDUCE_STRIDE != 8
+        || reduce::REDUCE_SLOTS_LEN != 512
+        || reduce::slot_index(0) != 0
+        || reduce::slot_index(1) != 8
+        || reduce::slot_index(3) != 24)
+    {
         return 1;
     }
 
-    // 1. reset sets all active worker slots
-    reduce::reset(r, 10);
-    let g3 = reduce::get(r, 3);
-    if (reduce::sum(r) != 40 || !g3.ok || g3.value != 10) {
+    let mut r = reduce::new(4);
+    if (r.worker_count != 4 || reduce::sum(r) != 0) {
         return 2;
     }
 
-    // 2. Per-worker set and add
+    reduce::reset(r, 10);
+    let g3 = reduce::get(r, 3);
+    if (reduce::sum(r) != 40 || !g3.ok || g3.value != 10) {
+        return 3;
+    }
+
+    // Adjacent workers map to slots[0] and slots[8], leaving padding slots[1..8] untouched
     if (!reduce::set(r, 0, 5)
         || !reduce::add(r, 1, 15)
         || !reduce::set(r, 2, -4)
         || !reduce::add(r, 3, 2))
     {
-        return 3;
+        return 4;
     }
-    // Slots: [5, 25, -4, 12] -> sum = 38, min = -4, max = 25
+    for pad in 1..8 {
+        if (r.slots[pad] != 0) {
+            return 5;
+        }
+    }
+    if (r.slots[0] != 5 || r.slots[8] != 25 || r.slots[16] != -4 || r.slots[24] != 12) {
+        return 6;
+    }
     let mn = reduce::min_val(r);
     let mx = reduce::max_val(r);
     if (reduce::sum(r) != 38 || !mn.ok || mn.value != -4 || !mx.ok || mx.value != 25) {
-        return 4;
+        return 7;
     }
 
-    // 3. Out-of-range worker_id rejection
+    // Out-of-range worker_id rejection
     let g_lo = reduce::get(r, -1);
     let g_hi = reduce::get(r, 4);
     if (reduce::set(r, -1, 1)
@@ -1037,26 +1088,70 @@ fn main() -> Int r [] w [OsConsole] {
         || g_lo.ok
         || g_hi.ok)
     {
-        return 5;
+        return 8;
     }
 
-    // 4. Deterministic parallel_for worker-slot write + ordered merge
+    // Direct strided parallel_for write + deterministic ordered merge
     reduce::reset(r, 0);
-    parallel_for i in 0..4 {
-        r.slots[i] = (i + 1) * 10;
+    parallel_for s in 0..32 {
+        if (s % reduce::REDUCE_STRIDE == 0) {
+            r.slots[s] = ((s / reduce::REDUCE_STRIDE) + 1) * 10;
+        }
     }
-    // Slots: [10, 20, 30, 40] -> sum = 100, min = 10, max = 40
     let pmn = reduce::min_val(r);
     let pmx = reduce::max_val(r);
     if (reduce::sum(r) != 100 || !pmn.ok || pmn.value != 10 || !pmx.ok || pmx.value != 40) {
-        return 6;
+        return 9;
     }
 
-    // 5. Capacity clamping (0 -> 1, 999 -> REDUCE_MAX_WORKERS)
+    // 2. ReduceFloat mirror with cache-line stride isolation
+    let mut rf = reduce::new_float(4);
+    reduce::reset_float(rf, 1.5);
+    let gf3 = reduce::get_float(rf, 3);
+    if (!approx(reduce::sum_float(rf), 6.0) || !gf3.ok || !approx(gf3.value, 1.5)) {
+        return 10;
+    }
+    if (!reduce::set_float(rf, 0, 2.25)
+        || !reduce::add_float(rf, 1, 3.5)
+        || !reduce::set_float(rf, 2, -1.25)
+        || !reduce::add_float(rf, 3, 0.5))
+    {
+        return 11;
+    }
+    // Slots: [2.25, 5.0, -1.25, 2.0] -> sum = 8.0, min = -1.25, max = 5.0
+    for pad in 1..8 {
+        if (!approx(rf.slots[pad], 0.0)) {
+            return 12;
+        }
+    }
+    let fmn = reduce::min_val_float(rf);
+    let fmx = reduce::max_val_float(rf);
+    if (!approx(reduce::sum_float(rf), 8.0)
+        || !fmn.ok
+        || !approx(fmn.value, -1.25)
+        || !fmx.ok
+        || !approx(fmx.value, 5.0))
+    {
+        return 13;
+    }
+    let gf_lo = reduce::get_float(rf, -1);
+    let gf_hi = reduce::get_float(rf, 4);
+    if (reduce::set_float(rf, -1, 1.0)
+        || reduce::set_float(rf, 4, 1.0)
+        || reduce::add_float(rf, -1, 1.0)
+        || reduce::add_float(rf, 4, 1.0)
+        || gf_lo.ok
+        || gf_hi.ok)
+    {
+        return 14;
+    }
+
+    // 3. Capacity clamping
     let r_lo = reduce::new(0);
     let r_hi = reduce::new(999);
-    if (r_lo.worker_count != 1 || r_hi.worker_count != reduce::REDUCE_MAX_WORKERS) {
-        return 7;
+    let rf_hi = reduce::new_float(999);
+    if (r_lo.worker_count != 1 || r_hi.worker_count != 64 || rf_hi.worker_count != 64) {
+        return 15;
     }
 
     os_println("PASS: lib/reduce");

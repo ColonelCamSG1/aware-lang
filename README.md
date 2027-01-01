@@ -60,9 +60,9 @@ Aware (`.aware`) is a statically typed, data-oriented, AI-auditable programming 
 - `lib/str/str.aware`: self-contained text helpers (`trim`, `split`, `replace`, `starts_with`, `ends_with`, `parse_int_or`, `parse_float_or`) (`r [] w []`).
 - `lib/path/path.aware`: cross-platform path helpers handling `/` and `\` (`join`, `parent`, `filename`, `extension`) (`r [] w []`).
 - `lib/json/json.aware`: fixed-capacity arena JSON `parse` and `stringify` for flat/nested objects, arrays, strings, numbers, bools, and `null`, with fallback getters (`get_str`/`get_int`/`get_float`/`get_bool`) and builders (`r [] w []`).
-- `lib/pool/pool.aware`: sparse-set generational handle table (`new`, `spawn`, `kill` returning swap-remove `(dst_idx, src_idx)`, `is_alive`, `get_dense_idx`, `handle_at`) for caller-owned dense/SoA arrays (`r [] w []`).
-- `lib/arena/arena.aware`: checkpoint scratch buffer (`new`, `save`, `restore`, `clear`, `remaining`, bounds-checked `push`/`get`/`set`, and `alloc_range` for caller-owned typed arrays) (`r [] w []`).
-- `lib/reduce/reduce.aware`: deterministic worker-local reduction table (`ReduceInt`: `new`, `reset`, `set`, `add`, `get`, `sum`, `min_val`, `max_val`) for `parallel_for` / multi-worker gathering (`r [] w []`).
+- `lib/pool/pool.aware`: sparse-set generational handle table up to `1024` slots (`new`, `spawn`, `kill` returning swap-remove `(dst_idx, src_idx)`, `is_alive`, `get_dense_idx`, `handle_at`) for caller-owned dense/SoA arrays (`r [] w []`).
+- `lib/arena/arena.aware`: checkpoint scratch buffers (`RangeArena`: zero-storage `new_range`/`range_save`/`range_restore`/`range_clear`/`range_remaining`/`alloc_range` for caller-owned typed arrays; `Arena`: bounds-checked `Int` scratch up to `1024` via `new`/`save`/`restore`/`clear`/`remaining`/`push`/`get`/`set`) (`r [] w []`).
+- `lib/reduce/reduce.aware`: cache-line-strided (`REDUCE_STRIDE = 8`, 64-byte spacing) deterministic worker-local reduction tables (`ReduceInt` and `ReduceFloat`: `new*`, `reset*`, `set*`, `add*`, `get*`, `sum*`, `min_val*`, `max_val*`, `slot_index`) (`r [] w []`).
 - **Policy-Driven Fault Handling**
   - Component-scoped `try <policy> (CompA, ...)` blocks with built-in `rollback`, `clamp`, `skip`, and `halt` policies.
 - **Multi-Core Compute**
