@@ -818,8 +818,9 @@ pub fn audit_project_file_with_options(
     }
 
     // Resolve, namespace (`filename::`), and merge multi-file imports relative to the entry file.
+    let loader_root = project_root.as_deref().or_else(|| abs_source.parent());
     let mut loader = ModuleLoader {
-        project_root: project_root.as_deref(),
+        project_root: loader_root,
         bridge_lock: bridge_lock.as_ref(),
         visiting: Vec::new(),
         modules: HashMap::new(),
@@ -873,7 +874,7 @@ pub fn audit_project_file_with_options(
         .map(|m| (m.mangled_name.clone(), m.source_file.clone()))
         .collect();
 
-    // Tree-shake unreachable `std/` library functions when building an executable with `main`
+    // Tree-shake unreachable `std/` and `lib/` library functions when building an executable with `main`
     // so generated C11 stays minimal and free of `-Wunused-function` warnings.
     let has_main = merged_program
         .items
@@ -882,10 +883,10 @@ pub fn audit_project_file_with_options(
     if has_main {
         merged_program.items.retain(|item| match item {
             Item::Fn(f) => {
-                let is_std_fn = fn_source_files
+                let is_library_fn = fn_source_files
                     .get(&f.name)
-                    .is_some_and(|p| is_under_std(p));
-                !is_std_fn || reachable_fns.contains(&f.name)
+                    .is_some_and(|p| is_under_std(p) || is_under_lib(p));
+                !is_library_fn || reachable_fns.contains(&f.name)
             }
             _ => true,
         });
@@ -1500,7 +1501,7 @@ impl<'a> ModuleLoader<'a> {
                     Item::Struct(s) => {
                         let mut ns = s.clone();
                         ns.name = mangle_mod_symbol(m.id, &m.stem, &s.name);
-                        if !m.is_entry && is_under_std(&m.rel_path) {
+                        if !m.is_entry && (is_under_std(&m.rel_path) || is_under_lib(&m.rel_path)) {
                             std_struct_names.insert(ns.name.clone());
                         }
                         for f in &mut ns.fields {
@@ -2693,7 +2694,9 @@ impl<'a> Auditor<'a> {
             let Some(&f) = self.fn_decls.get(&meta.mangled_name) else {
                 continue;
             };
-            if is_under_std(&meta.source_file) && !self.reachable_fns.contains(&meta.mangled_name) {
+            if (is_under_std(&meta.source_file) || is_under_lib(&meta.source_file))
+                && !self.reachable_fns.contains(&meta.mangled_name)
+            {
                 continue;
             }
             let mut used_reads: BTreeSet<String> = f.reads.iter().cloned().collect();
@@ -3507,7 +3510,7 @@ impl<'a> Auditor<'a> {
             if let Item::Fn(f) = item {
                 if !self.reachable_fns.contains(&f.name) {
                     let fn_file = self.fn_source_file(&f.name);
-                    if is_under_std(&fn_file) {
+                    if is_under_std(&fn_file) || is_under_lib(&fn_file) {
                         continue;
                     }
                     let root_desc = if self.is_approved_bridge_file {
@@ -7000,19 +7003,63 @@ impl<'a> Auditor<'a> {
                     }
                 }
                 self.check_list_types_expr(object, env);
-                if let Some(Type::Named(sname)) = env.infer_expr_type(object) {
-                    if self.structs.contains_key(&sname)
-                        && !self
-                            .struct_field_types
-                            .contains_key(&(sname.clone(), field.clone()))
-                    {
-                        self.push_error(
-                            AuditRule::TypeSafety,
-                            self.source_path.clone(),
-                            Some(*span),
-                            format!("unknown field '{field}' on struct '{sname}'"),
-                        );
+                match env.infer_expr_type(object) {
+                    Some(Type::String) => {
+                        if field == "len" {
+                            self.push_error_with_help(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                "field access '.len' is not supported on 'String'; use 'str::str_len()' from 'std/str.aware' (or '.len()')",
+                                "replace '.len' with 'str::str_len(s)' (importing 'std/str.aware') or call '.len()'",
+                            );
+                        } else {
+                            self.push_error_with_help(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "unknown field '.{field}' on 'String' ('String' has no fields)"
+                                ),
+                                "use 'std/str.aware' helpers (such as 'str::str_len()') or string methods like '.len()'",
+                            );
+                        }
                     }
+                    Some(Type::FixedStr(cap)) => {
+                        if field == "len" {
+                            self.push_error_with_help(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!(
+                                    "field access '.len' is not supported on 'Str<{cap}>'; use '.len()' or 'str::str_len()'"
+                                ),
+                                "call '.len()' as a method instead of accessing '.len' as a field",
+                            );
+                        } else {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!("unknown field '.{field}' on 'Str<{cap}>'"),
+                            );
+                        }
+                    }
+                    Some(Type::Named(sname)) => {
+                        if self.structs.contains_key(&sname)
+                            && !self
+                                .struct_field_types
+                                .contains_key(&(sname.clone(), field.clone()))
+                        {
+                            self.push_error(
+                                AuditRule::TypeSafety,
+                                self.source_path.clone(),
+                                Some(*span),
+                                format!("unknown field '{field}' on struct '{sname}'"),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
             Expr::StructLit { name, fields, span } => {
@@ -7365,9 +7412,9 @@ impl<'a> Auditor<'a> {
         }
 
         // Program-wide unread struct fields (initialized/written in reachable code, never read anywhere).
-        // Imported `std/` library structs (e.g., `StrVec.data`) are exempt so callers that only use a
-        // subset of a std type's API do not get spurious unread-field errors; all user-defined structs
-        // remain strictly checked.
+        // Imported `std/` and `lib/` library structs (e.g., `StrVec.data`, `Pool.sparse`) are exempt so
+        // callers that only use a subset of a library type's API do not get spurious unread-field errors;
+        // all user-defined structs remain strictly checked.
         let mut reported_struct_fields: HashSet<(String, String)> = HashSet::new();
         for (sname, field, span, file) in &self.global_struct_field_writes.clone() {
             if !self.std_struct_names.contains(sname)
