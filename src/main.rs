@@ -60,6 +60,12 @@ const TEMPLATE_GEMINI_CHEATSHEET: &str = r#"# Aware AI Cheat Sheet
 >
 > **AI Startup Rule:** Run `awarec api` first to inspect module signatures, `r`/`w` contracts, and capacity constants instead of reading full `lib/` and `std/` source files upfront. Only open source files when debugging or editing a specific module.
 
+## Common AI Gotchas
+
+- **`in`/`inout` in signatures only (`E0201`):** Put `in`/`inout` only on `fn` parameters (`fn step(inout p: Pool)`), never at call sites (`step(p)`, not `step(inout p)`).
+- **`parallel_for` & unused `reduce::set*` bindings (`E0307` / `E0302`):** `parallel_for` cannot read/write `comp` tables directly—use plain arrays/slices with pure `r [] w []`. Avoid unused bindings like `let __ok_0 = reduce::set(...);` (`E0302`); check the `Bool` result or call `reduce::set(...)` as a statement.
+- **Flat `os_bridge/` exports (`E0307`):** Call `os_bridge/` functions bare (`os_println(...)`, `os_log(...)`), **not** namespaced (`io::os_println(...)` fails with `E0307`). Only `std/`, `lib/`, and local modules use `mod::fn(...)`.
+
 ## Essential Commands
 
 ```bash

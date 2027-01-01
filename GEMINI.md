@@ -4,6 +4,11 @@ Aware is a statically typed, data-oriented, AI-auditable programming language de
 
 > **AI Agent Startup Rule:** Run `awarec api` (or `awarec api lib/ std/ os_bridge/`) first to inspect module signatures, `r`/`w` effects, and compile-time capacity constants instead of reading full `lib/` and `std/` source files upfront. Only open a module's `.aware` source file when debugging or editing that specific module.
 
+### Common AI Gotchas
+- **`in`/`inout` in signatures only (`E0201`):** Place `in`/`inout` modifiers only in `fn` parameter declarations (e.g., `fn step(inout p: Pool)`), never at call sites (`step(p)`, not `step(inout p)`).
+- **`parallel_for` & unused `reduce::set*` bindings (`E0307` / `E0302`):** `parallel_for` cannot read or write `comp` tables directly—use plain arrays/slices with pure `r [] w []`. Avoid unused bindings like `let __ok_0 = reduce::set(...);` (`E0302`); check the returned `Bool` or call `reduce::set(...)` as a statement.
+- **Flat `os_bridge/` exports (`E0307`):** Call `os_bridge/` functions bare (e.g., `os_println(...)`, `os_log(...)`), **not** namespaced (`io::os_println(...)` fails with `E0307`). Only `std/`, `lib/`, and local modules use `mod::fn(...)` prefixes.
+
 ---
 
 ## 1. Toolchain & Compilation Model

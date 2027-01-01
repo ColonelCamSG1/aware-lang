@@ -33,6 +33,7 @@ fn assert_compact_gemini_cheatsheet(dir: &std::path::Path) {
         "ext/<name>/",
         "awarec api",
         "AI Startup Rule",
+        "Common AI Gotchas",
         "awarec check --json",
         "awarec run",
         "awarec doctor",
@@ -71,7 +72,7 @@ fn cli_doctor_runs_cleanly_in_project_and_empty_dir() {
     );
     let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
     assert!(
-        empty_stdout.contains("awarec doctor (v0.44.4)")
+        empty_stdout.contains("awarec doctor (v0.44.5)")
             && empty_stdout.contains("[PASS] C compiler")
             && empty_stdout.contains("[PASS] SDL3")
             && empty_stdout.contains("[INFO] workspace"),
@@ -374,13 +375,13 @@ fn cli_init_scaffolds_embedded_lib_packs_and_add_command_is_removed() {
     let dir = env::temp_dir().join(format!("awarec_v0440_init_libs_{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
 
-    // 1. Verify version is bumped to 0.44.4 and `awarec add` is completely removed
+    // 1. Verify version is bumped to 0.44.5 and `awarec add` is completely removed
     let ver_out = Command::new(bin)
         .arg("--version")
         .output()
         .expect("failed to run awarec --version");
     assert!(ver_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&ver_out.stdout), "awarec 0.44.4\n");
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout), "awarec 0.44.5\n");
 
     let help_out = Command::new(bin)
         .arg("--help")
