@@ -6,7 +6,7 @@
     ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ 
     
     A data-oriented, AI-auditable language, Coded by AI
-                       [ v0.43.0 Alpha ]
+                       [ v0.44.0 Alpha ]
 
 ---
 
@@ -88,7 +88,7 @@ Extracts to `%LOCALAPPDATA%\Aware`, adds it to your User `PATH`, and verifies `a
 curl -fsSL https://raw.githubusercontent.com/ColonelCamSG1/aware-lang/main/install.sh | sh
 ```
 
-Extracts to `~/.aware` (and symlinks `~/.local/bin/awarec` when `~/.local/bin` is on your `PATH`), then verifies `awarec --version`. Refuses to silently downgrade/shadow a newer local `awarec` (e.g., `~/.cargo/bin/awarec`) unless `AWARE_FORCE_DOWNGRADE=1` is set; pin a specific tag with `AWARE_VERSION=v0.43.0`.
+Extracts to `~/.aware` (and symlinks `~/.local/bin/awarec` when `~/.local/bin` is on your `PATH`), then verifies `awarec --version`. Refuses to silently downgrade/shadow a newer local `awarec` (e.g., `~/.cargo/bin/awarec`) unless `AWARE_FORCE_DOWNGRADE=1` is set; pin a specific tag with `AWARE_VERSION=v0.44.0`.
 
 ### Prerequisites
 
@@ -164,16 +164,12 @@ awarec --version
 # Verify C compiler, pkg-config, SDL3, OpenGL/Vulkan dev, and project bridge status
 awarec doctor
 
-# Scaffold a starter project (creates main.aware, std/, os_bridge/, bridge.lock, compact GEMINI.md)
+# Scaffold a starter project (creates main.aware, std/, lib/pool, lib/arena, lib/reduce, os_bridge/, bridge.lock, compact GEMINI.md)
 awarec init my_app
 awarec init my_cli --template cli        # Pure Aware CLI + std/rng.aware unit test
 awarec init my_2d --template app2d       # 2D window + HUD + input + audio starter
 awarec init my_3d --template game3d      # 3D gfx3d + audio + fixed-timestep loop starter
 cd my_app
-
-# Scaffold optional pure-Aware lib/ packs directly from the awarec binary
-awarec add pool arena reduce
-awarec add all --force
 
 # Compile and run ./main.aware immediately
 awarec run

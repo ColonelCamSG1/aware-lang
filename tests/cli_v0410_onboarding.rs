@@ -15,6 +15,9 @@ fn assert_compact_gemini_cheatsheet(dir: &std::path::Path) {
         "brief",
         "loan",
         "alive",
+        "Already included in this project by `awarec init`",
+        "std/",
+        "os_bridge/",
         "lib/<name>/",
         "lib/math/math.aware",
         "lib/config/config.aware",
@@ -38,6 +41,10 @@ fn assert_compact_gemini_cheatsheet(dir: &std::path::Path) {
             "expected GEMINI.md cheat sheet to mention '{needle}'"
         );
     }
+    assert!(
+        !content.contains("awarec add"),
+        "GEMINI.md cheat sheet should not mention removed `awarec add` command"
+    );
 }
 
 #[test]
@@ -63,7 +70,7 @@ fn cli_doctor_runs_cleanly_in_project_and_empty_dir() {
     );
     let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
     assert!(
-        empty_stdout.contains("awarec doctor (v0.43.0)")
+        empty_stdout.contains("awarec doctor (v0.44.0)")
             && empty_stdout.contains("[PASS] C compiler")
             && empty_stdout.contains("[PASS] SDL3")
             && empty_stdout.contains("[INFO] workspace"),
@@ -355,6 +362,169 @@ fn main() -> Int r [Bullet] w [Bullet] {
         loan_stdout.contains(r#""hint":"#)
             && loan_stdout.contains("loan { let data = file_read(path); ... }"),
         "expected unguarded loan JSON diagnostic with loan block hint, got:\n{loan_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_init_scaffolds_embedded_lib_packs_and_add_command_is_removed() {
+    let bin = env!("CARGO_BIN_EXE_awarec");
+    let dir = env::temp_dir().join(format!("awarec_v0440_init_libs_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    // 1. Verify version is bumped to 0.44.0 and `awarec add` is completely removed
+    let ver_out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("failed to run awarec --version");
+    assert!(ver_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout), "awarec 0.44.0\n");
+
+    let help_out = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("failed to run awarec --help");
+    assert!(help_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&help_out.stdout).contains("awarec add"),
+        "help text must not list removed `awarec add`"
+    );
+
+    let add_out = Command::new(bin)
+        .args(["add", "pool"])
+        .output()
+        .expect("failed to execute removed awarec add");
+    assert!(
+        !add_out.status.success(),
+        "removed `awarec add` command must exit non-zero"
+    );
+
+    // 2. `awarec init` drops lib/pool, lib/arena, and lib/reduce directly into the project
+    let init_out = Command::new(bin)
+        .args(["init", dir.to_str().unwrap()])
+        .output()
+        .expect("failed to run awarec init");
+    assert!(init_out.status.success());
+    assert_compact_gemini_cheatsheet(&dir);
+    for rel in [
+        "lib/pool/pool.aware",
+        "lib/arena/arena.aware",
+        "lib/reduce/reduce.aware",
+    ] {
+        assert!(
+            dir.join(rel).is_file(),
+            "expected '{rel}' to be created by awarec init"
+        );
+    }
+
+    // 3. Re-running `awarec init` without --force skips overwriting existing lib/ files
+    let pool_path = dir.join("lib/pool/pool.aware");
+    let custom_marker = "// custom user pool edit\n";
+    fs::write(&pool_path, custom_marker).unwrap();
+    let rerun = Command::new(bin)
+        .args(["init", dir.to_str().unwrap()])
+        .output()
+        .expect("failed to re-run awarec init");
+    assert!(rerun.status.success());
+    assert_eq!(fs::read_to_string(&pool_path).unwrap(), custom_marker);
+
+    // Restoring with --force brings back the embedded lib/pool/pool.aware
+    let forced = Command::new(bin)
+        .args(["init", dir.to_str().unwrap(), "--force"])
+        .output()
+        .expect("failed to run awarec init --force");
+    assert!(forced.status.success());
+    assert!(fs::read_to_string(&pool_path).unwrap().contains("POOL_MAX_CAP"));
+
+    // 4. `awarec check --json` passes with `[]` (and `awarec run` succeeds) using all three scaffolded lib/ packs
+    fs::write(
+        dir.join("main.aware"),
+        r#"import "lib/pool/pool.aware";
+import "lib/arena/arena.aware";
+import "lib/reduce/reduce.aware";
+
+fn main() -> Int r [] w [OsConsole] {
+    let mut p = pool::new(8);
+    let sp = pool::spawn(p);
+    let idx = pool::get_dense_idx(p, sp.handle);
+    let h0 = pool::handle_at(p, 0);
+    let kr = pool::kill(p, sp.handle);
+    if (!sp.ok || sp.dense_idx != 0 || idx != 0 || h0.id != sp.handle.id || h0.gen != sp.handle.gen || !kr.ok || kr.dst_idx != kr.src_idx || pool::is_alive(p, sp.handle)) {
+        return 1;
+    }
+
+    let mut a = arena::new(8);
+    let mk = arena::save(a);
+    let pr = arena::push(a, 7);
+    let gr = arena::get(a, 0);
+    if (!pr.ok || pr.index != 0 || !gr.ok || gr.value != 7 || !arena::set(a, 0, 9) || arena::remaining(a) != 7 || !arena::restore(a, mk)) {
+        return 2;
+    }
+    arena::clear(a);
+
+    let mut ra = arena::new_range(16);
+    let rmk = arena::range_save(ra);
+    let rr = arena::alloc_range(ra, 4);
+    if (!rr.ok || rr.start != 0 || rr.count != 4 || arena::range_remaining(ra) != 12 || !arena::range_restore(ra, rmk)) {
+        return 3;
+    }
+    arena::range_clear(ra);
+
+    let mut ri = reduce::new(2);
+    reduce::reset(ri, 1);
+    if (reduce::slot_index(0) != 0 || !reduce::set(ri, 0, 3) || !reduce::add(ri, 1, 4)) {
+        return 4;
+    }
+    let gi = reduce::get(ri, 1);
+    let rmn = reduce::min_val(ri);
+    let rmx = reduce::max_val(ri);
+    if (reduce::sum(ri) != 8 || !gi.ok || gi.value != 5 || !rmn.ok || rmn.value != 3 || !rmx.ok || rmx.value != 5) {
+        return 5;
+    }
+
+    let mut rf = reduce::new_float(2);
+    reduce::reset_float(rf, 1.0);
+    if (!reduce::set_float(rf, 0, 2.0) || !reduce::add_float(rf, 1, 3.0)) {
+        return 6;
+    }
+    let gf = reduce::get_float(rf, 1);
+    let fmn = reduce::min_val_float(rf);
+    let fmx = reduce::max_val_float(rf);
+    if (abs(reduce::sum_float(rf) - 6.0) > 0.001 || !gf.ok || abs(gf.value - 4.0) > 0.001 || !fmn.ok || abs(fmn.value - 2.0) > 0.001 || !fmx.ok || abs(fmx.value - 4.0) > 0.001) {
+        return 7;
+    }
+
+    os_println("PASS: init embedded libs");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let check_out = Command::new(bin)
+        .args(["check", "--json", "main.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run awarec check --json");
+    assert!(
+        check_out.status.success(),
+        "check --json failed on init-scaffolded lib packs:\n{}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&check_out.stdout), "[]\n");
+
+    let run_out = Command::new(bin)
+        .args(["run", "main.aware"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run main.aware");
+    assert!(
+        run_out.status.success()
+            && String::from_utf8_lossy(&run_out.stdout).contains("PASS: init embedded libs"),
+        "run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
     );
 
     let _ = fs::remove_dir_all(&dir);
