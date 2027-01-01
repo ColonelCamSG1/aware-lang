@@ -52,7 +52,7 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/awarec" "$STAGE/awarec"
           chmod +x "$STAGE/awarec"
-          cp -r std os_bridge bridge.lock LICENSE README.md "$STAGE/"
+          cp -r std lib os_bridge bridge.lock LICENSE README.md "$STAGE/"
           tar -czf "${{ matrix.archive }}" -C "$STAGE" .
 
       - name: Package Windows archive
@@ -65,6 +65,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\awarec.exe" "$stage\awarec.exe"
           Copy-Item -Recurse std "$stage\std"
+          Copy-Item -Recurse lib "$stage\lib"
           Copy-Item -Recurse os_bridge "$stage\os_bridge"
           Copy-Item bridge.lock, LICENSE, README.md "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "${{ matrix.archive }}" -Force
