@@ -856,6 +856,22 @@ fn main() -> Int r [] w [OsConsole] {
         return 13;
     }
 
+    // 7. Overflow-free generation wraparound at INT64_MAX + predictable -fwrapv signed wrapping
+    let mut pw = pool::new(2);
+    let sw = pool::spawn(pw);
+    let max_i64 = 9223372036854775807;
+    pw.gen[sw.handle.id] = max_i64;
+    let h_max = pool::Handle { id: sw.handle.id, gen: max_i64 };
+    let kw = pool::kill(pw, h_max);
+    let sw2 = pool::spawn(pw);
+    if (!kw.ok || !sw2.ok || sw2.handle.id != sw.handle.id || sw2.handle.gen != 1 || pool::is_alive(pw, h_max)) {
+        return 14;
+    }
+    let wrapped = max_i64 + 1;
+    if (wrapped >= 0) {
+        return 15;
+    }
+
     os_println("PASS: lib/pool");
     return 0;
 }

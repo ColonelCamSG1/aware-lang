@@ -728,6 +728,7 @@ pub fn compile_c_to_binary_with_options(
     let mut cmd = Command::new(&cc);
     cmd.arg("-std=c11")
         .arg("-O2")
+        .arg("-fwrapv")
         .arg("-Wall")
         .arg("-Wextra");
 

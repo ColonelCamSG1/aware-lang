@@ -136,9 +136,10 @@ fn kill(inout p: Pool, h: Handle) -> KillResult r [] w [] {
     p.sparse[h.id] = POOL_INVALID;
     p.live_count = last;
 
-    p.gen[h.id] += 1;
-    if (p.gen[h.id] <= 0) {
+    if (p.gen[h.id] == 9223372036854775807) {
         p.gen[h.id] = 1;
+    } else {
+        p.gen[h.id] += 1;
     }
 
     p.free_list[p.free_count] = h.id;
